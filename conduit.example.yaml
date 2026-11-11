@@ -29,9 +29,17 @@ listen:
 
 # /metrics (Prometheus), /healthz, /status (JSON) and POST /cache/purge?site=<id>[&prefix=/p]
 # (drops a site's cached responses, or those whose path and query start with the prefix,
-# as clients send them). No authentication: keep it on loopback or a management network.
+# as clients send them). Without `management` there is no authentication: keep it on
+# loopback or a management network.
 admin:
   listen: "127.0.0.1:9180"          # unset: no admin listener
+  # tls: { cert: /etc/conduit/admin.crt, key: /etc/conduit/admin.key }
+  # Accounts, API tokens, revisions and audit (docs/management.md). Create the first admin
+  # with `conduit manage user add <name> --role admin` before logging in.
+  # management:
+  #   database: /var/lib/conduit/management.db
+  #   monitoring: open                # or authenticated: /metrics and /healthz need a token
+  #   config_ownership: shared        # or exclusive: direct file edits are not applied
 
 defaults:
   connect_timeout: 10s

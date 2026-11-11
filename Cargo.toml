@@ -12,9 +12,12 @@ keywords = ["reverse-proxy", "pingora", "http", "tls", "acme"]
 categories = ["network-programming", "web-programming::http-server"]
 
 [features]
-default = ["mimalloc"]
+default = ["mimalloc", "management"]
 # mimalloc keeps resident memory lower and steadier than glibc malloc's per-thread arenas.
 mimalloc = ["dep:mimalloc"]
+# Authenticated management API on the admin listener (accounts, sessions, revisions, audit),
+# stored in a bundled SQLite. Off: a headless-only binary that rejects `admin.management`.
+management = ["dep:rusqlite", "dep:similar", "dep:granit-parser"]
 
 [dependencies]
 pingora = { version = "0.9.1", default-features = false, features = ["openssl", "proxy", "lb", "cache"] }
@@ -63,6 +66,13 @@ bcrypt = "0.19"
 # Last-Modified / If-Modified-Since dates for the file server.
 httpdate = "1"
 base64 = "0.22"
+# Management storage (feature `management`): SQLite compiled in, no system library.
+rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+# Line diffs of configuration revisions in the management API.
+similar = { version = "3.2.1", default-features = false, features = ["text"], optional = true }
+# YAML event parser with source spans (already in the tree through serde-saphyr), to redact
+# secrets in place without reformatting the document.
+granit-parser = { version = "2.1", optional = true }
 
 # Decoders for the end-to-end tests, with the features Pingora already builds them with.
 [dev-dependencies]

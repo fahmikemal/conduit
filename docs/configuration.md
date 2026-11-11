@@ -10,10 +10,12 @@ Implementation reference: commit `03cae2b` (10 November 2026). The
 [HTTP/2 validation](audit/HTTP2_UPSTREAM_VALIDATION.md) describe the evidence behind these
 contracts. Native builds must first run `bash scripts/prepare-vendor.sh`.
 
-The optional Web UI, SQLite management store, admin OIDC and configuration editing API are
-planned in the [management roadmap](roadmap.md). They are not configuration options in the
-current release; the admin listener described below still requires its existing private-network
-deployment policy.
+The management foundation (milestone 4: `admin.management`, `admin.tls`, local accounts,
+API tokens, roles, configuration revisions and audit, stored in SQLite) is described in
+[`admin`](#admin) and operated as in the [management guide](management.md). The Web UI and
+admin OIDC remain planned in the [management roadmap](roadmap.md). Without
+`admin.management` the admin listener is unauthenticated, as before, and needs its
+private-network deployment policy.
 
 Contents:
 
@@ -200,7 +202,27 @@ offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `listen` | unset (off) | Address of the operator endpoints (`/metrics`, `/healthz`, `/status`, cache purge), e.g. `127.0.0.1:9180`. There is no authentication: bind it to loopback or a management network. See [section 17](#17-admin-endpoints-and-metrics). |
+| `listen` | unset (off) | Address of the operator endpoints (`/metrics`, `/healthz`, `/status`, cache purge), e.g. `127.0.0.1:9180`. Without `management` there is no authentication: bind it to loopback or a management network. See [section 17](#17-admin-endpoints-and-metrics). |
+| `tls` | unset | `{ cert, key }` (PEM paths): serve the admin listener over HTTPS. Read at start; a new certificate needs a restart or graceful upgrade. Required for `management` on a non-loopback address. |
+| `management` | unset (headless) | Turns on the authenticated management API, local accounts, API tokens, configuration revisions and audit. Absent: no database is created or opened and nothing changes. Keys below. |
+
+`admin.management`:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `database` | required | SQLite file, created with mode `0600`; its directory must exist. It holds configuration snapshots, so protect it (and its backups) like the configuration file. |
+| `monitoring` | `open` | `open`: `/metrics` and `/healthz` stay unauthenticated so existing scrapers keep working. `authenticated`: they need a session or API token (viewer role). `/status` and `/cache/purge` always need one. |
+| `config_ownership` | `shared` | `shared`: direct edits of the file still apply through the watcher and are recorded as `external` revisions. `exclusive`: only the API and `conduit manage config apply` change it; a direct edit is not applied and is reported as drift. |
+| `session_lifetime` | `12h` | Absolute lifetime of a browser session (at most `30d`). |
+| `session_idle_timeout` | `30m` | A session unused this long ends; not more than `session_lifetime`. |
+| `audit_retention` | `365d` | Audit records older than this are deleted (between `1d` and `3650d`). |
+| `revision_retention` | `200` | Revisions whose full YAML is kept for rollback and diffs (10 to 100000); older ones keep their metadata. |
+| `allow_insecure_http` | `false` | Allow management over plain HTTP on a non-loopback address. Passwords and session cookies then cross the network unencrypted. |
+| `allowed_hosts` | `[]` | Host names management answers for besides IP addresses and `localhost`. Other `Host` headers get `421`, which stops DNS rebinding. Open monitoring endpoints answer any host. |
+
+All `admin` settings apply at start or graceful upgrade; a reload or managed change that alters
+them reports `admin` as pending restart. A binary built without the `management` feature
+refuses a configuration with `admin.management`.
 
 ### `defaults`
 
@@ -1719,7 +1741,10 @@ counted rather than slowing traffic. CrowdSec can read the log with
 
 ## 17. Admin endpoints and metrics
 
-On `admin.listen`, without authentication:
+On `admin.listen`. Without `admin.management` none needs authentication. With it, `/status`
+needs the viewer role, `POST /cache/purge` the admin role (and is audited), `/metrics` and
+`/healthz` follow `management.monitoring`, and the management API lives under `/api/v1`
+([management guide](management.md#http-api)).
 
 | Endpoint | Description |
 |----------|-------------|

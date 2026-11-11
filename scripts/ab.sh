@@ -9,7 +9,8 @@
 #   scripts/ab.sh base=target/ab/conduit-base new=target/release/conduit
 #   scripts/ab.sh steal=target/release/conduit nosteal=target/release/conduit,work_stealing=false
 #
-# key=value pairs are added to the `server:` section of that variant's config.
+# key=value pairs are added to the `server:` section of that variant's config, except
+# `management=on`, which enables admin.management (a fresh database per variant).
 # Environment: ROUNDS (5), N (requests per scenario, 40000; handshake gets N/5), C (64),
 #   SIZE (body bytes, 2048), SCENARIOS ("http https h2 handshake"; also "rate": plain HTTP
 #   held at RATE req/s for N/RATE seconds, latency counted from each request's scheduled
@@ -77,12 +78,19 @@ wait_port "$UP"
 # config <variant index>: the bench site of scripts/bench.sh, access log on.
 config() {
   local i=$1 extra=${extras[$1]} server="threads: 2, pid_file: $work/conduit.pid, upgrade_sock: $work/upgrade.sock, shutdown_grace: 1s, shutdown_timeout: 1s"
+  local admin="listen: \"127.0.0.1:$ADMIN\""
   local IFS=,
-  for kv in $extra; do server+=", ${kv%%=*}: ${kv#*=}"; done
+  for kv in $extra; do
+    if [ "$kv" = management=on ]; then
+      admin+=", management: { database: $work/management-$i.db }"
+    else
+      server+=", ${kv%%=*}: ${kv#*=}"
+    fi
+  done
   cat > "$work/conduit-$i.yaml" <<EOF
 server: { $server }
 listen: { http: ["127.0.0.1:$CON"], https: ["127.0.0.1:$CON_TLS"] }
-admin: { listen: "127.0.0.1:$ADMIN" }
+admin: { $admin }
 access_log: { path: $work/logs/access.log }
 tls:
   certs: [{ name: bench, cert: $work/cert.pem, key: $work/key.pem }]

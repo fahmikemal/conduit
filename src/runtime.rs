@@ -235,6 +235,9 @@ pub struct Runtime {
     /// Files whose modification makes the reloader rebuild everything.
     pub watched: Vec<PathBuf>,
     pub loaded_at: SystemTime,
+    /// SHA-256 of the configuration text this runtime was compiled from; all zero until the
+    /// loader sets it (management matches it to a revision).
+    pub config_sha256: [u8; 32],
 }
 
 pub struct Built {
@@ -548,6 +551,7 @@ pub fn build(
             server_header,
             watched,
             loaded_at: SystemTime::now(),
+            config_sha256: [0; 32],
         },
         certs,
         warnings,

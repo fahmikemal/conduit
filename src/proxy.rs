@@ -25,7 +25,7 @@ use pingora::{Error, ErrorSource, ErrorType, Result};
 
 use crate::accesslog::{AccessLog, Entry};
 use crate::cache;
-use crate::config::{AdminSection, ListenSection, UpgradeMode};
+use crate::config::{AccessLogSection, AdminSection, ListenSection, ServerSection, UpgradeMode};
 use crate::files::{self, Accepted, Found, Lookup};
 use crate::metrics;
 use crate::pathnorm;
@@ -37,6 +37,7 @@ use crate::tls::{CertStore, ClientCert, ClientStatus};
 use crate::upstream::{Lease, Pool};
 
 /// Outcome of the latest configuration load, for `/status`.
+#[derive(Clone)]
 pub struct ReloadStatus {
     pub at: SystemTime,
     pub ok: bool,
@@ -52,6 +53,8 @@ pub struct Shared {
     /// Settings that only change with a restart or graceful upgrade.
     pub listen: ListenSection,
     pub admin: AdminSection,
+    pub server: ServerSection,
+    pub access_log_settings: AccessLogSection,
     pub started: SystemTime,
     pub last_reload: Mutex<ReloadStatus>,
     /// Set by the ACME service after storing a certificate; the reloader picks it up.

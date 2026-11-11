@@ -82,6 +82,14 @@ enum Cmd {
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
     },
+    /// Accounts, API tokens, configuration revisions, audit and backups (`admin.management`)
+    #[cfg(feature = "management")]
+    Manage {
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[command(subcommand)]
+        cmd: conduit::management::cli::ManageCmd,
+    },
 }
 
 /// Opt this process in or out of transparent huge pages (`server.transparent_huge_pages`).
@@ -117,6 +125,8 @@ fn main() -> ExitCode {
             upgrade,
         } => run(&config, daemon, upgrade),
         Cmd::Check { config } => check(&config),
+        #[cfg(feature = "management")]
+        Cmd::Manage { config, cmd } => conduit::management::cli::run(&config, cmd),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -129,6 +139,7 @@ fn main() -> ExitCode {
 
 fn check(path: &Path) -> Result<(), String> {
     let cfg = config::load(path)?;
+    config::check_admin(&cfg.admin)?;
     let built = runtime::build(&cfg, Some(path.to_path_buf()), None)?;
     println!(
         "config ok: {} sites, {} host names, {} upstream pools",
@@ -174,13 +185,15 @@ fn check(path: &Path) -> Result<(), String> {
 }
 
 fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
-    let cfg = config::load(path)?;
+    let (cfg, text) = config::load_text(path)?;
+    config::check_admin(&cfg.admin)?;
     if cfg.server.transparent_huge_pages {
         huge_pages(true);
     }
     metrics::init();
     cache::apply(&cfg.cache);
-    let built = runtime::build(&cfg, Some(path.to_path_buf()), None)?;
+    let mut built = runtime::build(&cfg, Some(path.to_path_buf()), None)?;
+    built.runtime.config_sha256 = reload::sha256(&text);
     for w in &built.warnings {
         warn!("{w}");
     }
@@ -205,6 +218,8 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         config_path: path.to_path_buf(),
         listen: cfg.listen.clone(),
         admin: cfg.admin.clone(),
+        server: cfg.server.clone(),
+        access_log_settings: cfg.access_log.clone(),
         started: SystemTime::now(),
         last_reload: Mutex::new(ReloadStatus {
             at: SystemTime::now(),
@@ -219,6 +234,7 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         pool_per_worker: !cfg.server.work_stealing && cfg.server.threads > 1,
     });
     reload::record(&shared, None);
+    let core = reload::ReloadCore::new(shared.clone(), Some(text));
 
     let s = &cfg.server;
     let conf = ServerConf {
@@ -268,10 +284,25 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         proxy.add_listener(listener(addr, write_buffer).tls(settings));
     }
     server.add_service(proxy).add_dependency(&bootstrap);
+    #[cfg(feature = "management")]
+    let management = cfg.admin.management.as_ref().map(|m| {
+        conduit::management::Management::new(m.clone(), cfg.admin.tls.is_some(), core.clone())
+    });
     if let Some(addr) = &cfg.admin.listen {
-        server
-            .add_service(admin::service(shared.clone(), addr))
-            .add_dependency(&bootstrap);
+        let svc = admin::service(
+            shared.clone(),
+            addr,
+            #[cfg(feature = "management")]
+            management.clone(),
+        )?;
+        server.add_service(svc).add_dependency(&bootstrap);
+    }
+    #[cfg(feature = "management")]
+    if let Some(m) = management {
+        server.add_service(background_service(
+            "management",
+            conduit::management::Service { management: m },
+        ));
     }
     server.add_service(background_service(
         "health",
@@ -287,7 +318,7 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
     ));
     server.add_service(background_service(
         "reload",
-        reload::Reloader::new(shared.clone(), cfg.tls.watch_interval.0),
+        reload::Reloader::new(core.clone(), cfg.tls.watch_interval.0),
     ));
     server.run(RunArgs::default());
     // Every runtime has stopped. Connections still open then (upgraded ones) were dropped and

@@ -68,6 +68,11 @@ rather than imitating nginx.
 - Reload on SIGHUP or file change without dropping connections. Graceful binary upgrades hand
   the listening sockets over (`systemctl reload`).
 - Prometheus `/metrics`, a JSON `/status`, and `/healthz` on a separate admin listener.
+- Optional management (`admin.management`): local accounts (Argon2id), browser sessions with
+  CSRF protection, API tokens, admin/viewer roles, revisioned configuration changes with
+  conflict rejection, idempotent retries, crash recovery and rollback, secret redaction, an
+  audit log and online backups in a bundled SQLite. Headless by default; see the
+  [management guide](docs/management.md).
 - A JSON access log, one line per request, with upstream timings and request IDs, plus a
   CrowdSec parser for it.
 - `conduit check` validates a config. Unknown keys are errors.
@@ -219,9 +224,11 @@ how each one stands against upstream are listed in [`vendor/README.md`](vendor/R
   depth, files, cache, TLS, headers, the access log, metrics, and a guide for nginx users.
 - [Technical documentation](docs/technical.md): every feature in detail, test
   results, benchmarks and their method, profiling notes, and the roadmap.
-- [Management and Web UI roadmap](docs/roadmap.md): planned optional Hallmark-designed UI,
-  headless default, SQLite/auth, Authentik/ZITADEL OIDC, conflict-safe configuration changes
-  and production release criteria. These management features are not implemented yet.
+- [Management guide](docs/management.md): turning management on, the first administrator,
+  roles, API tokens, revisioned configuration changes, recovery, backups and the HTTP API.
+- [Management and Web UI roadmap](docs/roadmap.md): milestone 4 (management foundation) is
+  implemented; the Hallmark-designed UI and Authentik/ZITADEL OIDC (milestones 5–6) are
+  planned, with their production release criteria.
 - [`conduit.example.yaml`](conduit.example.yaml): every configuration option.
 - [`vendor/README.md`](vendor/README.md): the pinned Pingora fork, required local H2 pool
   backport, build preparation and historical upstream survey.

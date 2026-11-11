@@ -18,6 +18,8 @@ pub mod fuzzing;
 pub mod httpc;
 pub mod limits;
 pub mod logger;
+#[cfg(feature = "management")]
+pub mod management;
 pub mod metrics;
 pub mod pathnorm;
 pub mod plugin;

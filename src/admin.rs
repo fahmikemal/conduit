@@ -2,7 +2,10 @@
 //! (liveness), `/status` (JSON: configuration, pools and backends, certificates) and
 //! `POST /cache/purge?site=<id>[&prefix=<path>]` (drops cached responses).
 //!
-//! The listener has no authentication; bind it to loopback or a management network.
+//! Without `admin.management` the listener has no authentication; bind it to loopback or a
+//! management network. With it, `/api/v1` is the management API and `/status` and
+//! `/cache/purge` need a session or API token (`/metrics` and `/healthz` per
+//! `management.monitoring`).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,14 +23,36 @@ use crate::timefmt;
 
 pub struct Admin {
     shared: Arc<Shared>,
+    #[cfg(feature = "management")]
+    management: Option<Arc<crate::management::Management>>,
 }
 
-pub fn service(shared: Arc<Shared>, addr: &str) -> Service<HttpServer<Admin>> {
-    let mut svc = Service::new("admin".into(), HttpServer::new_app(Admin { shared }));
-    // Each Pingora service gets its own runtime; scrapes need no more than one thread.
-    svc.threads = Some(1);
-    svc.add_tcp(addr);
-    svc
+pub fn service(
+    shared: Arc<Shared>,
+    addr: &str,
+    #[cfg(feature = "management")] management: Option<Arc<crate::management::Management>>,
+) -> Result<Service<HttpServer<Admin>>, String> {
+    let tls = shared.admin.tls.clone();
+    #[cfg(feature = "management")]
+    let threads = if management.is_some() { 2 } else { 1 };
+    #[cfg(not(feature = "management"))]
+    let threads = 1;
+    let app = Admin {
+        shared,
+        #[cfg(feature = "management")]
+        management,
+    };
+    let mut svc = Service::new("admin".into(), HttpServer::new_app(app));
+    // Each Pingora service gets its own runtime; scrapes need no more than one thread, and
+    // management's blocking work (hashing, SQLite) runs on blocking threads besides.
+    svc.threads = Some(threads);
+    match &tls {
+        Some(t) => svc
+            .add_tls(addr, &t.cert, &t.key)
+            .map_err(|e| format!("admin.tls: {e}"))?,
+        None => svc.add_tcp(addr),
+    }
+    Ok(svc)
 }
 
 fn unix(t: SystemTime) -> u64 {
@@ -240,6 +265,41 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
 #[async_trait]
 impl ServeHttp for Admin {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
+        #[cfg(feature = "management")]
+        if let Some(m) = &self.management {
+            use crate::management::api;
+            if session.req_header().uri.path().starts_with("/api/") {
+                return api::handle(m, session).await;
+            }
+            match api::guard_legacy(m, session).await {
+                None => {}
+                Some((reply, None)) => {
+                    session.set_keepalive(None);
+                    return reply;
+                }
+                Some((_, Some(id))) => {
+                    // An authorized purge: run it, then audit what happened.
+                    session.set_keepalive(None);
+                    let query = session.req_header().uri.query().unwrap_or("").to_string();
+                    let ip = session
+                        .client_addr()
+                        .and_then(|a| a.as_inet())
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_default();
+                    let reply = if session.req_header().method == Method::POST {
+                        self.purge(&query)
+                    } else {
+                        reply(
+                            StatusCode::METHOD_NOT_ALLOWED,
+                            "text/plain",
+                            b"POST only\n".to_vec(),
+                        )
+                    };
+                    api::audit_purge(m, &id, ip, query, reply.status().as_u16()).await;
+                    return reply;
+                }
+            }
+        }
         let req = session.req_header();
         if req.method == Method::POST && req.uri.path() == "/cache/purge" {
             // The body is not read; do not try to reuse the connection after it.

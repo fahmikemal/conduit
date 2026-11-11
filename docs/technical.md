@@ -992,7 +992,9 @@ headless by default, an optional Hallmark-designed UI, SQLite-backed management 
 local authentication and generic OIDC (including tested Authentik/ZITADEL integrations),
 and one revision-controlled change coordinator for UI/API/CLI and YAML imports. It specifies
 conflict rejection, durable apply/recovery, audit, and E2E/stability/performance release gates.
-These are planned requirements; they do not describe existing admin capabilities.
+Milestone 4 (the management foundation) is implemented: see the
+[management guide](management.md) and its [design](design/management-foundation.md).
+Milestones 5–6 (OIDC, the Web UI) remain planned requirements.
 
 - **Phase 1 (done 2026-11-08):** the HTTP/1.1 and HTTPS throughput target was changed to ≥0.75×
   tuned nginx or CPU per request ≤1.4×. Ten Pingora patches (three rounds and stage A) plus the new
@@ -1031,10 +1033,17 @@ These are planned requirements; they do not describe existing admin capabilities
   serialized admission and wildcard certs; HTTP/2 upstream with TLS/h2c, gRPC streams and
   trailers, protocol isolation, stream limits and the local Pingora pool backport. See
   [current local validation](#current-local-validation).
-- **Next, planned:** milestones 4–6 in the [management roadmap](roadmap.md#milestones):
-  authenticated management foundation, OIDC and monitoring UI, then configuration editing.
-  The configuration mutation API is part of that work; the current admin API already exposes
-  health/status/metrics/cache purge. UI design and implementation must use Hallmark.
+- **Milestone 4 (done 2026-11-11):** the management foundation behind `admin.management`:
+  SQLite storage with migrations, local accounts (Argon2id), sessions with CSRF and Origin/Host
+  checks, API tokens, admin/viewer roles, TLS on the admin listener, the change coordinator
+  (revisions, conflict rejection, idempotency, journalled states, durable writes, rollback,
+  startup reconciliation, shared/exclusive file ownership), secret redaction, audit with
+  retention, backups and `conduit manage`. All reloads now pass one gate (`ReloadCore`).
+  See the [management guide](management.md) and the
+  [validation record](audit/MANAGEMENT_M4_VALIDATION.md).
+- **Next, planned:** milestones 5–6 in the [management roadmap](roadmap.md#milestones): OIDC
+  and the monitoring UI, then configuration editing in the UI. UI design and implementation
+  must use Hallmark.
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,
   CrowdSec captcha, DNS-01. CrowdSec and AppSec are not developed
   further; what exists stays, and is optional during migration. Distribution packages

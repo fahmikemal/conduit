@@ -48,9 +48,83 @@ pub struct Config {
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
+    load_text(path).map(|(cfg, _)| cfg)
+}
+
+/// The configuration and the exact text it was parsed from (management fingerprints the
+/// bytes the running process actually compiled).
+pub fn load_text(path: &Path) -> Result<(Config, String), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let cfg = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((cfg, text))
+}
+
+/// Whether `addr` (`host:port`) only accepts connections from this machine.
+pub fn is_loopback(addr: &str) -> bool {
+    let host = match addr.rsplit_once(':') {
+        Some((h, _)) => h,
+        None => addr,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Checks on `admin` that `runtime::build` does not make (the admin listener is set up once
+/// at start, outside the reloadable runtime).
+pub fn check_admin(admin: &AdminSection) -> Result<(), String> {
+    let Some(m) = &admin.management else {
+        return Ok(());
+    };
+    if !cfg!(feature = "management") {
+        return Err(
+            "admin.management: this conduit was built without the `management` \
+                    feature"
+                .into(),
+        );
+    }
+    let Some(listen) = &admin.listen else {
+        return Err("admin.management needs admin.listen".into());
+    };
+    if m.database.trim().is_empty() {
+        return Err("admin.management.database is required".into());
+    }
+    let positive = |name: &str, d: &Dur| {
+        if d.0.is_zero() {
+            Err(format!("admin.management.{name} must be positive"))
+        } else {
+            Ok(())
+        }
+    };
+    positive("session_lifetime", &m.session_lifetime)?;
+    positive("session_idle_timeout", &m.session_idle_timeout)?;
+    if m.session_idle_timeout.0 > m.session_lifetime.0 {
+        return Err(
+            "admin.management.session_idle_timeout must not exceed session_lifetime".into(),
+        );
+    }
+    if m.session_lifetime.0 > Duration::from_secs(30 * 86_400) {
+        return Err("admin.management.session_lifetime must be at most 30d".into());
+    }
+    if m.audit_retention.0 < Duration::from_secs(86_400)
+        || m.audit_retention.0 > Duration::from_secs(10 * 365 * 86_400)
+    {
+        return Err("admin.management.audit_retention must be between 1d and 3650d".into());
+    }
+    if !(10..=100_000).contains(&m.revision_retention) {
+        return Err("admin.management.revision_retention must be between 10 and 100000".into());
+    }
+    if admin.tls.is_none() && !is_loopback(listen) && !m.allow_insecure_http {
+        return Err(format!(
+            "admin.management on {listen} (not loopback) needs admin.tls, or \
+             allow_insecure_http: true to send credentials unencrypted"
+        ));
+    }
+    Ok(())
 }
 
 pub fn parse(text: &str) -> Result<Config, String> {
@@ -93,7 +167,7 @@ fn from_map<'de, T: Deserialize<'de>, A: MapAccess<'de>>(map: A) -> Result<T, A:
     T::deserialize(MapAccessDeserializer::new(map))
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerSection {
     /// Worker threads shared by every listener.
@@ -151,12 +225,87 @@ pub struct ListenSection {
     pub https: Vec<String>,
 }
 
-/// Operator endpoints: `/metrics` (Prometheus), `/healthz`, `/status` (JSON).
+/// Operator endpoints: `/metrics` (Prometheus), `/healthz`, `/status` (JSON), and with
+/// `management` the authenticated management API under `/api/v1`.
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdminSection {
     /// e.g. `127.0.0.1:9180`. Off when unset. Never expose it publicly.
     pub listen: Option<String>,
+    /// Serve the admin listener over TLS. Read at start; a new certificate needs a restart
+    /// or graceful upgrade.
+    pub tls: Option<AdminTls>,
+    /// Accounts, sessions, configuration revisions and audit. Headless without it.
+    pub management: Option<ManagementSection>,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTls {
+    pub cert: String,
+    pub key: String,
+}
+
+/// Who may read `/metrics` and `/healthz` once management is on.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitoringAccess {
+    /// No credentials, as without management (existing scrapers keep working).
+    #[default]
+    Open,
+    /// A session or API token with at least the viewer role.
+    Authenticated,
+}
+
+/// Who writes the live configuration file once management is on.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigOwnership {
+    /// Direct edits still apply through the watcher and are recorded as external revisions.
+    #[default]
+    Shared,
+    /// Only the management API and CLI change it; direct edits are recorded and not applied.
+    Exclusive,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ManagementSection {
+    /// The SQLite file (created with mode 0600). Its directory must exist.
+    pub database: String,
+    pub monitoring: MonitoringAccess,
+    pub config_ownership: ConfigOwnership,
+    /// Absolute lifetime of a browser session.
+    pub session_lifetime: Dur,
+    /// A session unused this long ends.
+    pub session_idle_timeout: Dur,
+    /// Audit records older than this are deleted.
+    pub audit_retention: Dur,
+    /// Revisions whose full YAML is kept (for rollback and diffs); older ones keep metadata.
+    pub revision_retention: u32,
+    /// Allow management over plain HTTP on a non-loopback address. Credentials and session
+    /// cookies then cross the network unencrypted.
+    pub allow_insecure_http: bool,
+    /// Host names the admin listener answers management requests for, besides IP addresses
+    /// and `localhost` (e.g. `conduit-admin.example.com`). Other `Host` headers are refused,
+    /// which stops DNS rebinding from a hostile web page.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for ManagementSection {
+    fn default() -> Self {
+        ManagementSection {
+            database: String::new(),
+            monitoring: MonitoringAccess::Open,
+            config_ownership: ConfigOwnership::Shared,
+            session_lifetime: Dur(Duration::from_secs(12 * 3600)),
+            session_idle_timeout: Dur(Duration::from_secs(30 * 60)),
+            audit_retention: Dur(Duration::from_secs(365 * 86_400)),
+            revision_retention: 200,
+            allow_insecure_http: false,
+            allowed_hosts: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -220,7 +369,7 @@ impl Default for Defaults {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccessLogSection {
     /// File receiving one JSON object per request. Logging is off when unset.
