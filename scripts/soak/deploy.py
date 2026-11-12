@@ -97,7 +97,7 @@ def main():
             parser.error('SOAK_SECONDS must be positive')
         settings['SOAK_SECONDS'] = os.environ['SOAK_SECONDS']
     inputs = dict(conduit=binary, oha=oha)
-    for name in ('soak.sh','ws.py','report.py','grpc.py','probe.py','requirements.txt'):
+    for name in ('soak.sh','ws.py','report.py','grpc.py','probe.py','manage.py','requirements.txt'):
         inputs[name] = Path(__file__).parent/name
     for p in deps.rglob('*'):
         if p.is_file() and '__pycache__' not in p.parts:

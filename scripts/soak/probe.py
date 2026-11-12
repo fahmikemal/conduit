@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import json
+import os
 import socket
 import ssl
 import sys
@@ -29,8 +30,15 @@ def main():
                 fingerprint = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
     except Exception as exc:
         fingerprint = 'ERROR:' + type(exc).__name__
+    # With management on, /status needs the run's admin token.
+    headers = {}
+    token = os.path.join(os.environ.get('RUN', ''), 'admin.token')
+    if os.path.exists(token):
+        with open(token) as f:
+            headers['Authorization'] = 'Bearer ' + f.read().strip()
     try:
-        with urllib.request.urlopen('http://127.0.0.1:9180/status', timeout=5) as response:
+        request = urllib.request.Request('http://127.0.0.1:9180/status', headers=headers)
+        with urllib.request.urlopen(request, timeout=5) as response:
             reload_ok = json.load(response)['config']['last_reload']['ok']
     except Exception as exc:
         reload_ok = 'ERROR:' + type(exc).__name__

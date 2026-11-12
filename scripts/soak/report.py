@@ -266,6 +266,82 @@ fingerprints = {r["cert_sha256"] for r in probes if len(r["cert_sha256"]) == 64}
 print(f"Protocol probes: {len(probes)}, unexpected failures {len(bad_probes)}, certificate fingerprints {len(fingerprints)}")
 for item in bad_probes[:10]:
     print("  ", item)
+
+# Management: every change through it, a console tab polling, and the database staying bounded.
+# Thresholds for the database are about ten times what the run should need (a few hundred
+# changes, their audit records and the YAML of the newest RETENTION revisions: 1-2 MiB); the
+# hourly table shows the trend.
+DB_LIMIT_KB = WAL_LIMIT_KB = 16 * 1024
+mgmt = None
+if os.path.exists(path("ops.csv")):
+    ops = list(csv.DictReader(open(path("ops.csv"))))
+    by = collections.Counter((o["kind"], o["state"]) for o in ops)
+    bad_ops = [o for o in ops if o["state"] not in ("active", "recorded")]
+    secs = sorted(float(o["seconds"]) for o in ops)
+    print(f"\nManagement changes: {len(ops)}; " + ", ".join(f"{k} {s} {n}" for (k, s), n in sorted(by.items())))
+    if secs:
+        print(f"  seconds until running: median {statistics.median(secs):.2f}, worst {secs[-1]:.2f}")
+    for o in bad_ops[:10]:
+        print(f"  {fmt(int(o['ts']))} {o['kind']} operation {o['operation']}: {o['state']} {o['error']}")
+    final = json.load(open(path("management.json"))) if os.path.exists(path("management.json")) else {}
+    if final:
+        print(f"  database after the run: {final['db_kb']} KiB, WAL {final['wal_kb']} KiB, integrity {final['integrity_check']}")
+        print(f"  operations by kind and state: {final['operations_by_kind_state']}")
+        print(f"  revisions {final['revisions']} ({final['revisions_kept']} keep their YAML), by source {final['revisions_by_source']}")
+        print(f"  audit records: {sum(n for _, _, n in final['audit_by_action_outcome'])}; sessions: {final['sessions']}")
+    # Retention runs when a process starts and hourly: the newest RETENTION revisions keep their
+    # YAML, plus the ones made since the last pass (and the running one).
+    retention = int(re.search(r"\bretention=(\d+)", events[0][1]).group(1))
+    db_rows = [r for r in rows if (r.get("revisions") or "").isdigit()]
+    over_retention = []
+    j = -1  # the last sample at least 3,660 s before the current one
+    for r in db_rows:
+        t = int(r["ts"])
+        while j + 1 < len(db_rows) and int(db_rows[j + 1]["ts"]) <= t - 3660:
+            j += 1
+        made = int(r["revisions"]) - (int(db_rows[j]["revisions"]) if j >= 0 else 0)
+        if int(r["revisions_kept"]) > retention + made + 1:
+            over_retention.append((t, r["revisions_kept"], retention + made + 1))
+    missing_db = sum(1 for r in rows if not (r.get("revisions") or "").isdigit())
+    max_db = max((int(r["db_kb"]) for r in db_rows), default=0)
+    max_wal = max((int(r["wal_kb"]) for r in db_rows), default=0)
+    print(f"  retention {retention}; samples over the bound: {len(over_retention)} {over_retention[:3]}; "
+          f"max database {max_db} KiB, max WAL {max_wal} KiB; samples without a database reading: {missing_db}")
+    by_hour = collections.defaultdict(list)
+    for r in db_rows:
+        by_hour[(int(r["ts"]) - start) // 3600].append(r)
+    print("  hour   db_kb  wal_kb  revisions  kept   audit  sessions")
+    for h in sorted(by_hour):
+        x = by_hour[h][-1]
+        print(f"  {h:>4} {x['db_kb']:>7} {x['wal_kb']:>7} {x['revisions']:>10} {x['revisions_kept']:>5} {x['audit']:>7} {x['sessions']:>9}")
+    poll_stats = json.load(open(path("mgmt.json"))) if os.path.exists(path("mgmt.json")) else {}
+    poll_unexpected = []
+    for line in open(path("mgmt-events.log")) if os.path.exists(path("mgmt-events.log")) else []:
+        t = float(line.split(" ", 1)[0])
+        if not any(k == "upgrade" and a - 1 <= t <= b + 30 for a, b, k in disruptions):
+            poll_unexpected.append(line.strip())
+    answered = sum(v for k, v in poll_stats.items() if re.search(r" (200|304)$", k))
+    print(f"  console polling: {answered:,} answered, {poll_stats.get('errors', 0)} failed "
+          f"({len(poll_unexpected)} outside an upgrade), {poll_stats.get('logins', 0)} sign-ins, "
+          f"{poll_stats.get('session_ended', 0)} ended sessions; {dict(sorted(poll_stats.items()))}")
+    for line in poll_unexpected[:10]:
+        print("   ", line)
+    file_changes = sum(1 for o in ops if o["kind"] == "file")
+    external = dict((s, n) for s, n in final.get("revisions_by_source", [])).get("external", 0)
+    mgmt = {
+        "every change applied": bool(ops) and not bad_ops and {o["kind"] for o in ops} == {"file", "api", "cli", "rollback"},
+        "every operation active": bool(final) and not final["operations_not_active"]
+            and all(s == "active" for _, s, _ in final["operations_by_kind_state"]),
+        "every file edit recorded": external == file_changes,
+        "management storage bounded": bool(db_rows) and not over_retention and max_db <= DB_LIMIT_KB
+            and max_wal <= WAL_LIMIT_KB and final.get("integrity_check") == "ok",
+        "console polling": answered > 0 and not poll_unexpected,
+    }
+    print(f"  file edits {file_changes}, external revisions {external}")
+elif re.search(r"\bretention=", events[0][1]):
+    # A run with management on that recorded no change at all.
+    mgmt = {"every change applied": False}
+
 if "--strict" in sys.argv[2:]:
     checks = {
         "end marker": any(w == "end" for _, w in events),
@@ -281,6 +357,7 @@ if "--strict" in sys.argv[2:]:
         "gRPC origin protocol integrity": bool(origin and origin["protocol_errors"] == 0),
         "HTTP2 protocol probes": bool(probes) and not bad_probes,
         "certificate rotation observed": len(fingerprints) >= 2,
+        **(mgmt or {}),
     }
     result = {"passed": all(checks.values()), "checks": checks,
               "requests": total_req, "grpc": grpc, "origin": origin,

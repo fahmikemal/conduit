@@ -15,7 +15,12 @@
 #   grpc.py validates bidirectional framed echoes and status trailers on both H2 upstreams.
 #   ws.py  40 long-lived WebSockets (half over TLS) echoing every second, plus a short-lived
 #          one every 0.5 s.
-# Events: reload every 5 min, backend :9002 refused for 30 s every 10 min, access log rotated
+#   manage.py poll  a console tab: /status every 5 s with ETag, summary and configuration every
+#          10 s, revisions, audit and session every minute, the console page every 5 min.
+# Management is on (SQLite in $RUN, console, an admin account and token). Every configuration
+# change of the run goes through it, rotating file edit + SIGHUP, API patch + apply, CLI
+# `config edit` and API rollback; each change waits for its operation to be active.
+# Events: configuration change every 5 min, backend :9002 refused for 30 s every 10 min, access log rotated
 # every 30 min, certificate rotated every hour, graceful upgrades at SOAK_UPGRADE_AT hours
 # (default 2 and 6, so the last process runs 18 hours). Flaps fall in the middle of every
 # other oha window and upgrades in the middle of one in between, so report.py can tell which
@@ -37,6 +42,9 @@ OHA=$HERE/oha
 CFG=$RUN/conduit.yaml
 every() { echo $(($1 / SCALE > 5 ? $1 / SCALE : 5)); }
 WINDOW=$(every 300)
+# Revisions that keep their YAML: the default 200, fewer in a scaled smoke so retention runs.
+RETENTION=$((200 / SCALE > 10 ? 200 / SCALE : 10))
+export RUN OUT BIN CFG
 START=$(date +%s)
 END=$((START + ${SOAK_SECONDS:-$((HOURS * 3600))}))
 mkdir -p "$OUT/oha" "$RUN/www" "$RUN/nginx"
@@ -134,6 +142,10 @@ listen:
   https: ["127.0.0.1:8443"]
 admin:
   listen: "127.0.0.1:9180"
+  management:
+    database: $RUN/management.db
+    console: true
+    revision_retention: $RETENTION
 access_log:
   path: $RUN/access.log
 defaults:
@@ -185,6 +197,15 @@ YAML
 python3 -c 'import sys; sys.path.insert(0, "python"); import h2, hpack, hyperframe' || exit 1
 nginx -t -c "$RUN/nginx.conf" -p "$RUN/nginx" || exit 1
 "$BIN" check -c "$CFG" || exit 1
+# The administrator the poller signs in as, and the token changes are made with; both stay in
+# $RUN, owner-only.
+(
+    umask 077
+    head -c 24 /dev/urandom | base64 >"$RUN/admin.pass"
+    "$BIN" manage -c "$CFG" user add soak --role admin --password-stdin <"$RUN/admin.pass" &&
+        "$BIN" manage -c "$CFG" token create --name soak --role admin >"$RUN/admin.token"
+) >>"$OUT/manage-setup.log" 2>&1 || { echo "management setup failed" >&2; exit 1; }
+AUTH="Authorization: Bearer $(cat "$RUN/admin.token")"
 
 sudo -n nft delete table inet soak 2>/dev/null
 sudo -n nft add table inet soak
@@ -212,7 +233,7 @@ for port in (9001, 9002, 9003, 9443, 9100, 9101, 9102):
 READY
 # As deploy/conduit.service runs it: daemonized, returning once the child is ready.
 "$BIN" run -d -c "$CFG" || { event "conduit did not start"; exit 1; }
-event "start target_seconds=$((END - START)) pid=$(cat "$RUN/conduit.pid") hours=$HOURS upgrade_at=${UPGRADE_AT// /,} sha256=$(sha256sum "$BIN" | cut -c1-16)"
+event "start target_seconds=$((END - START)) pid=$(cat "$RUN/conduit.pid") hours=$HOURS upgrade_at=${UPGRADE_AT// /,} retention=$RETENTION sha256=$(sha256sum "$BIN" | cut -c1-16)"
 
 for _ in $(seq 100); do
     curl -sf --max-time 1 http://127.0.0.1:9180/healthz >/dev/null && break
@@ -246,8 +267,9 @@ python3 -I "$HERE/ws.py" client 8080 8443 "$END" "$OUT/ws.csv" "$OUT/ws-events.l
     2>>"$OUT/ws-client.log" &
 python3 "$HERE/grpc.py" client --until "$END" --stats "$OUT/grpc.json" \
     --events "$OUT/grpc-events.log" 2>>"$OUT/grpc-client.log" &
-# Fixture origins were started before the ten load clients.
-LOAD=$(jobs -p | tail -n 10)
+python3 -I "$HERE/manage.py" poll "$END" 2>>"$OUT/mgmt-client.log" &
+# Fixture origins were started before the eleven load clients.
+LOAD=$(jobs -p | tail -n 11)
 
 echo 'ts,h2c,h2tls,cert_sha256,reload_ok' > "$OUT/protocol.csv"
 probe_protocol() {
@@ -271,10 +293,12 @@ sample() {
         $1 == "conduit_access_log_dropped_total" {d = $2}
         $1 == "conduit_upstream_reuse_lost_total" {r = $2}
         END {printf "%s,%s", d + 0, r + 0}')
-    echo "$(date +%s),$pid,$rss,$fds,$thr,$cpu,$up,$ws,$cli,$tw,$m" >>"$OUT/samples.csv"
+    local db
+    db=$(python3 -I "$HERE/manage.py" db 2>>"$OUT/mgmt-client.log") || db=",,,,,,"
+    echo "$(date +%s),$pid,$rss,$fds,$thr,$cpu,$up,$ws,$cli,$tw,$m,$db" >>"$OUT/samples.csv"
     probe_protocol
 }
-[ -s "$OUT/samples.csv" ] || echo "ts,pid,rss_kb,fds,threads,cpu_ticks,upstream_conns,ws_conns,client_conns,time_wait,log_dropped,reuse_lost" >"$OUT/samples.csv"
+[ -s "$OUT/samples.csv" ] || echo "ts,pid,rss_kb,fds,threads,cpu_ticks,upstream_conns,ws_conns,client_conns,time_wait,log_dropped,reuse_lost,db_kb,wal_kb,revisions,revisions_kept,audit,sessions,ops_not_active" >"$OUT/samples.csv"
 
 # Counts the lines of a finished access log and keeps the ones with an error or a 4xx/5xx
 # status, so failed requests can be traced on conduit's side.
@@ -312,7 +336,7 @@ upgrade() {
     for _ in $(seq 300); do [ -d "/proc/$old" ] || break; sleep 0.1; done
     local exit_s served
     exit_s=$(awk -v a="$quit" -v b="$EPOCHREALTIME" 'BEGIN {printf "%.1f", b - a}')
-    served=$(curl -sf --max-time 5 http://127.0.0.1:9180/status |
+    served=$(curl -sf --max-time 5 -H "$AUTH" http://127.0.0.1:9180/status |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
     event "upgrade old=$old new=$(cat "$RUN/conduit.pid") served_by=$served old_gone=$([ -d "/proc/$old" ] && echo no || echo yes) quit=${quit%.*} exit_s=$exit_s"
     if [ -d "/proc/$old" ] || [ "$served" != "$(cat "$RUN/conduit.pid")" ]; then
@@ -320,6 +344,18 @@ upgrade() {
         return 1
     fi
 }
+
+# One configuration change: it changes the peer reuse signature (http2_max_streams 32 <-> 64)
+# while existing gRPC streams remain open, by the file and SIGHUP, the API, the CLI or an API
+# rollback in turn, and waits until conduit runs it.
+change() {
+    local kinds=(file api cli rollback) r
+    r=$(python3 -I "$HERE/manage.py" change "${kinds[$1]}" "$changes" 2>>"$OUT/mgmt-client.log")
+    event "reload via=${kinds[$1]} state=${r% *} revision=${r#* }"
+}
+busy() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+CHANGE=
+changes=0
 
 next_sample=$START
 next_flap=$((START + $(every 600) + $(every 150)))
@@ -343,20 +379,10 @@ while [ "$(date +%s)" -lt "$END" ]; do
         flap &
         next_flap=$((next_flap + $(every 600)))
     fi
-    if [ "$now" -ge "$next_reload" ]; then
-        # Change the peer reuse signature while existing gRPC streams remain open.
-        python3 - "$CFG" <<'RELOAD'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-s = p.read_text()
-old, new = (32, 64) if 'http2_max_streams: 32' in s else (64, 32)
-tmp = p.with_suffix('.tmp')
-tmp.write_text(s.replace(f'http2_max_streams: {old}', f'http2_max_streams: {new}'))
-tmp.replace(p)
-RELOAD
-        kill -HUP "$(cat "$RUN/conduit.pid")"
-        event "reload"
+    if [ "$now" -ge "$next_reload" ] && ! busy "$CHANGE"; then
+        change $((changes % 4)) &
+        CHANGE=$!
+        changes=$((changes + 1))
         next_reload=$((next_reload + $(every 300)))
     fi
     if [ "$now" -ge "$next_log" ]; then
@@ -369,6 +395,8 @@ RELOAD
         next_cert=$((next_cert + $(every 3600)))
     fi
     if [ "${#upgrades[@]}" -gt 0 ] && [ "$now" -ge "${upgrades[0]}" ]; then
+        # A change in flight finishes first, so each change is judged on its own.
+        busy "$CHANGE" && wait "$CHANGE"
         upgrade || { event "abort upgrade failed"; exit 1; }
         upgrades=("${upgrades[@]:1}")
     fi
@@ -378,9 +406,12 @@ done
 # shellcheck disable=SC2086
 wait $LOAD
 sleep 15 # a flap or log rotation still running
+busy "$CHANGE" && wait "$CHANGE"
 sample
 cleanup
 trap - EXIT
 keep_log "$RUN/access.log"
+# The database once conduit has closed it: operations by state, revisions, integrity.
+python3 -I "$HERE/manage.py" final >"$OUT/management.json" 2>>"$OUT/mgmt-client.log"
 event "end"
 python3 -I "$HERE/report.py" "$OUT" --strict >"$OUT/report.txt" 2>&1
