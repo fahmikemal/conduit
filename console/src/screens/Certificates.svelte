@@ -8,6 +8,7 @@
   import { href, route, setQuery } from "../lib/router.svelte";
   import { isAdmin } from "../lib/session.svelte";
   import type { AcmeSite, Certificate } from "../lib/types";
+  import { rowPick } from "../lib/rowpick";
 
   const s = status();
 
@@ -86,7 +87,7 @@
           <thead>
             <tr><th scope="col">Name</th><th scope="col">Hosts</th><th scope="col">Source</th><th scope="col">Expires</th><th scope="col">State</th></tr>
           </thead>
-          <tbody>
+          <tbody use:rowPick>
             {#each rows as r (r.name)}
               <tr class:sel={r.name === selectedName}>
                 <td><button type="button" class="rowbtn" aria-pressed={r.name === selectedName} onclick={() => setQuery("c", r.name)}>{r.name}</button></td>

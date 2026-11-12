@@ -6,6 +6,7 @@ import { fromInput, plan, toInput, type Field, type Section } from "../src/lib/f
 import { bytesParts, setting, span, when } from "../src/lib/format";
 import { attention, backendState, balanceLabel, certLabel, protocolLabel } from "../src/lib/health";
 import type { Backend, ConfigState, Pool, Status } from "../src/lib/types";
+import { sparkSegments } from "../src/lib/spark";
 
 describe("yamlPath", () => {
   const doc = ["server:", "  threads: 2", "upstreams:", "  web:", "    backends:", "      - http://10.0.0.10:3000", "      - http://10.0.0.11:3000", "    retries: 1", "crowdsec:", "  api_key: x"];
@@ -219,5 +220,29 @@ describe("health", () => {
     const c = { pending_restart: ["listen.https"], revision: 14, drift: null, in_sync: true } as unknown as ConfigState;
     const a = attention(s, c);
     expect(a.map((x) => x.key)).toEqual(["down:web:10.0.0.11:3000", "acme:registry", "restart:listen.https"]);
+  });
+});
+
+describe("sparkSegments", () => {
+  const ys = (seg: string) => seg.split(" ").map((p) => Number(p.split(",")[1]));
+  test("a steady series is a level line through the middle, whatever its size", () => {
+    for (const v of [2655, 2, 0, 0.004]) {
+      const [seg] = sparkSegments([v, v, v, v], 120, 32);
+      expect(new Set(ys(seg))).toEqual(new Set([16]));
+    }
+  });
+  test("noise in a busy series stays a ripple", () => {
+    const [seg] = sparkSegments([2650, 2660, 2655, 2652], 120, 32);
+    const y = ys(seg);
+    expect(Math.max(...y) - Math.min(...y)).toBeLessThan(2);
+  });
+  test("a real change uses the box, inside its padding", () => {
+    const [seg] = sparkSegments([0, 0, 1, 0], 120, 32);
+    expect(Math.min(...ys(seg))).toBe(3);
+    expect(Math.max(...ys(seg))).toBe(29);
+  });
+  test("gaps split the line, and fewer than two values draw nothing", () => {
+    expect(sparkSegments([1, 2, null, 3, 4], 120, 32)).toHaveLength(2);
+    expect(sparkSegments([5], 120, 32)).toEqual([]);
   });
 });

@@ -152,7 +152,11 @@ listener serves no assets.
 Serving: `index.html` with `Cache-Control: no-store`, hashed assets `immutable`; CSP
 `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src
 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
-(no inline script or style); `Host` and `Origin` rules of the management API apply.
+(no inline script or style); `Host` and `Origin` rules of the management API apply. The
+configuration editor (CodeMirror 6, its own chunk, loaded by the editor route only) styles
+itself through style-mod, which would write a `<style>` element the CSP refuses; the build
+(`console/vite.config.ts`) makes it use a constructed style sheet instead, which CSP does not
+govern (Chrome 73, Firefox 101, Safari 16.4 and later), and stops if style-mod changes.
 
 ## Quality gates
 

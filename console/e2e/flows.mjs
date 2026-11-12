@@ -6,8 +6,6 @@ import path from "node:path";
 
 const [base, out] = process.argv.slice(2);
 const state = process.env.CONSOLE_STATE;
-// A size no earlier run left in place, so the first edit always changes a line.
-const size = `${13 + (Date.now() % 80)}m`;
 fs.mkdirSync(out, { recursive: true });
 const browser = await launch();
 const results = [];
@@ -62,20 +60,34 @@ async function waitValid(page, timeout = 15000) {
   await page.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent.trim().startsWith("Apply as revision")), { timeout });
 }
 
-/** Edit the open editor's draft: the first match of `from` (a regex source) becomes `to`. */
+/**
+ * Run `fn(view, ...args)` in the page on the editor's CodeMirror view, found the way
+ * EditorView.findFromDOM finds it (the console exposes nothing for tests). `fn` is sent as
+ * source, so it can use nothing from this file.
+ */
+async function withView(page, fn, ...args) {
+  await page.waitForSelector(".editor .cm-content");
+  return page.evaluate(`(${fn})(document.querySelector(".editor .cm-content").cmTile.root.view, ...${JSON.stringify(args)})`);
+}
+
+/** The open editor's document. */
+function docText(page) {
+  return withView(page, (view) => view.state.doc.toString());
+}
+
+/** Edit the open editor's draft: the first match of `from` (a regex source) is selected and `to` typed over it. */
 async function editDraft(page, from, to) {
-  await page.waitForSelector(".editor textarea");
-  await page.evaluate(
-    (f, t) => {
-      const ta = document.querySelector(".editor textarea");
-      const next = ta.value.replace(new RegExp(f, "m"), t);
-      if (next === ta.value) throw new Error("no match for " + f);
-      ta.value = next;
-      ta.dispatchEvent(new Event("input", { bubbles: true }));
+  await withView(
+    page,
+    (view, f) => {
+      const m = new RegExp(f, "m").exec(view.state.doc.toString());
+      if (!m) throw new Error("no match for " + f);
+      view.dispatch({ selection: { anchor: m.index, head: m.index + m[0].length }, scrollIntoView: true });
+      view.focus();
     },
     from,
-    to,
   );
+  await page.keyboard.type(to);
 }
 
 /** The active configuration, read with the page's session. */
@@ -189,6 +201,9 @@ await step("sign in", async () => {
 
 await step("edit → validate → apply", async () => {
   await page.goto(base + "/console/configuration/edit", { waitUntil: "networkidle0" });
+  // A size the document does not have, so the edit always changes a line.
+  const t = Date.now() % 80;
+  const size = fresh((await current(page)).document, "max_object_size", [`${13 + t}m`, `${93 + t}m`]);
   await editDraft(page, "max_object_size: \\w+", `max_object_size: ${size}`);
   await waitText(page, "1 line changed");
   await clickText(page, "button", "Validate");
@@ -204,16 +219,26 @@ await step("edit → validate → apply", async () => {
 await step("invalid configuration is explained", async () => {
   await page.goto(base + "/console/configuration/edit", { waitUntil: "networkidle0" });
   await editDraft(page, "max_object_size: \\w+", "max_object_size: lots");
-  await clickText(page, "button", "Validate");
+  // Ctrl+Enter validates from the editor.
+  await page.keyboard.down("Control");
+  await page.keyboard.press("Enter");
+  await page.keyboard.up("Control");
   await waitText(page, "Not a valid configuration");
+  await page.waitForSelector(".editor .cm-line.cm-err");
   await page.screenshot({ path: path.join(out, "flow-invalid.png"), fullPage: true });
+  await page.$eval(".editor .cm-content", (e) => e.blur());
   await clickText(page, "button", "Go to line");
-  const atLine = await page.evaluate(() => {
-    const ta = document.querySelector(".editor textarea");
-    const line = ta.value.slice(0, ta.selectionStart).split("\n").length;
-    return { focused: document.activeElement === ta, text: ta.value.split("\n")[line - 1] };
-  });
+  const atLine = await withView(page, (view) => ({ focused: view.hasFocus, text: view.state.doc.lineAt(view.state.selection.main.head).text }));
   if (!atLine.focused || !atLine.text.includes("lots")) throw new Error("cursor not on the error line: " + JSON.stringify(atLine));
+  // Ctrl+F opens the search panel; Escape closes it, then leaves the editor.
+  await page.keyboard.down("Control");
+  await page.keyboard.press("f");
+  await page.keyboard.up("Control");
+  await page.waitForSelector(".editor .cm-search input[name=search]");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".editor .cm-search"));
+  await page.keyboard.press("Escape");
+  if (await withView(page, (view) => view.hasFocus)) throw new Error("Escape should leave the editor");
   await clickText(page, "button", "Discard");
   await waitText(page, "No changes");
 });
@@ -258,16 +283,17 @@ await step("two editors: the same line is a marked conflict, never applied blind
   await clickText(page, "button", "Validate");
   await clickText(page, "button", `Base on ${theirs}`);
   await waitText(page, `Your draft and revision ${theirs} change the same lines`);
-  const marked = await page.$eval(".editor textarea", (t) => t.value);
+  const marked = await docText(page);
   if (!marked.includes("<<<<<<< your draft") || !marked.includes(`>>>>>>> revision ${theirs}`)) throw new Error("no conflict markers");
+  await page.waitForSelector(".editor .cm-line.cm-conflict");
   await page.screenshot({ path: path.join(out, "flow-conflict.png"), fullPage: true });
   await clickText(page, "button", "Validate");
   await waitText(page, "Conflict markers left in the draft");
   // Resolve: keep the draft's side.
-  await page.evaluate(() => {
-    const ta = document.querySelector(".editor textarea");
-    ta.value = ta.value.replace(/^<{7} your draft\n([\s\S]*?)^={7}\n[\s\S]*?^>{7} .*\n/m, "$1");
-    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  await withView(page, (view) => {
+    const text = view.state.doc.toString();
+    const kept = text.replace(/^<{7} your draft\n([\s\S]*?)^={7}\n[\s\S]*?^>{7} .*\n/m, "$1");
+    view.dispatch({ changes: { from: 0, to: text.length, insert: kept }, userEvent: "input" });
   });
   await clickText(page, "button", "Validate");
   await waitValid(page);
@@ -331,17 +357,17 @@ await step("a draft survives an expired session, for the same account only", asy
   await waitText(page, "Session ended");
   await page.type("#si-user", "root");
   await page.type("#si-pass", "admin password 1");
-  await Promise.all([page.waitForSelector(".editor textarea"), page.click("button[type=submit]")]);
+  await Promise.all([page.waitForSelector(".editor .cm-content"), page.click("button[type=submit]")]);
   await waitText(page, "1 line changed");
-  if (!(await page.$eval(".editor textarea", (t) => t.value)).includes(`max_object_size: ${kept}`)) throw new Error("draft lost");
+  if (!(await docText(page)).includes(`max_object_size: ${kept}`)) throw new Error("draft lost");
   // Another account signing in on this page does not get it.
   await endSessionOf(page, other.page);
   await page.waitForSelector("#si-user", { timeout: 20000 });
   await page.type("#si-user", "bob");
   await page.type("#si-pass", "viewer password 1");
-  await Promise.all([page.waitForSelector(".editor textarea"), page.click("button[type=submit]")]);
+  await Promise.all([page.waitForSelector(".editor .cm-content"), page.click("button[type=submit]")]);
   await waitText(page, "No changes");
-  if ((await page.$eval(".editor textarea", (t) => t.value)).includes(`max_object_size: ${kept}`)) throw new Error("draft shown to another account");
+  if ((await docText(page)).includes(`max_object_size: ${kept}`)) throw new Error("draft shown to another account");
   await page.goto(base + "/console/account", { waitUntil: "networkidle0" });
   await clickText(page, "button", "Sign out");
   await page.waitForSelector("#si-user");
@@ -442,7 +468,9 @@ if (state) {
     const mine = fresh(doc0, "max_object_size", ["20m", "21m"]);
     await editDraft(page, "max_object_size: \\w+", `max_object_size: ${mine}`);
     const note = `# edited by hand ${Date.now()}`;
-    fs.appendFileSync(file, note + "\n");
+    // As an editor would: on a line of its own, even when the file has no final newline
+    // (a document applied without one is written without one).
+    fs.appendFileSync(file, (fs.readFileSync(file, "utf8").endsWith("\n") ? "" : "\n") + note + "\n");
     await clickText(page, "button", "Validate");
     // Validation may come before the watcher records the edit; the apply may not.
     try {
@@ -477,6 +505,17 @@ await step("roll back with in-place confirmation", async () => {
   await page.screenshot({ path: path.join(out, "flow-rollback-armed.png") });
   await clickText(page, "button", `Roll back to ${target} now`);
   await waitText(page, `Rolled back to ${target}`, 20000);
+});
+
+await step("a row is picked by a click anywhere on it", async () => {
+  await page.goto(base + "/console/certificates", { waitUntil: "networkidle0" });
+  const name = await page.$eval("tbody.pick tr:last-child .rowbtn", (b) => b.textContent.trim());
+  await page.click("tbody.pick tr:last-child td.st");
+  await page.waitForFunction((n) => new URLSearchParams(location.search).get("c") === n, {}, name);
+  await page.goto(base + "/console/cache", { waitUntil: "networkidle0" });
+  const site = await page.$eval("tbody.pick tr:first-child a.rowlink", (a) => a.textContent.trim());
+  await page.click("tbody.pick tr:first-child td[data-l=TTL]");
+  await page.waitForFunction((x) => location.pathname.endsWith("/sites") && new URLSearchParams(location.search).get("s") === x, {}, site);
 });
 
 await step("purge a cached site", async () => {

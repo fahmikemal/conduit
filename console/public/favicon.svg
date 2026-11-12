@@ -1,7 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-  <rect width="32" height="32" rx="7" fill="#1C1410"/>
-  <g transform="translate(4.8 4.8) scale(0.224)" fill="none" stroke-width="12" stroke-linecap="round">
-    <path d="M88 12H50A38 38 0 0 0 50 88H88" stroke="#FFF6EE"/>
-    <path d="M72 34H50A16 16 0 0 0 50 66H72" stroke="#FF7A3D"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="6 6 88 88" width="32" height="32">
+  <!-- The Conduit mark (assets/brand/conduit-mark.svg), no tile. Its colours follow the
+       browser's light or dark scheme, which is what the tab strip uses: Ink and Ember on
+       light, Cream and Ember Bright on dark (conduit-mark-reverse.svg). -->
+  <style>
+    .lane { stroke: #1C1410; }
+    .lane-in { stroke: #F25C1F; }
+    @media (prefers-color-scheme: dark) {
+      .lane { stroke: #FFF6EE; }
+      .lane-in { stroke: #FF7A3D; }
+    }
+  </style>
+  <g fill="none" stroke-width="8" stroke-linecap="round">
+    <path class="lane" d="M90 10H50A40 40 0 0 0 50 90H90"/>
+    <path class="lane" d="M80 24H50A26 26 0 0 0 50 76H80"/>
+    <path class="lane-in" d="M70 38H50A12 12 0 0 0 50 62H70"/>
   </g>
 </svg>

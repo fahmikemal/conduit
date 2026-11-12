@@ -71,10 +71,36 @@ viewport. `.cd` is the page container; every `.box` is its own container.
 
 | Rule | Width |
 |---|---|
-| Two-column pages (`.cols`) | Page 1000px and up; one column below |
+| Rail and sidebar | One screen tall and kept in view while the page scrolls, Account at the bottom edge; they scroll on their own only on a very short window (changed 12 November 2026: they grew with the page, so Account ended up below long pages) |
+| Phone menu | Opens as one screen over the page: the app bar's row, the destinations (scrolling on a very short screen), Account at the bottom edge (changed 12 November 2026) |
+| Screen height | `100dvh` where a full screen is meant (sign-in, shell), so a phone's browser bars never make a one-screen page scroll |
+| Page content | Fills the window at every width, no maximum (changed 12 November 2026: the mockup's 1320px cap left the right side of wide screens empty) |
+| Two-column pages (`.cols`) | Page 1000px and up; one column below. The side column grows with wide pages: 24% of the page (28% for `.wide`, 22% for `.rev`), never under its mockup width |
+| Form fields (`.fields`) | Two columns in a box 760px and up; lists keep the whole row |
+
+The sign-in card's chip shows the running version (`v 0.1.0`) instead of the host name, and
+the favicon is the Conduit mark without a tile, in the brand's light colours (Ink, Ember) or
+dark ones (Cream, Ember Bright) as the browser's colour scheme says (both changed 12 November 2026).
 | Tables become stacked rows | Box 640px and under |
 | Figure strip: four across | Box 700px and up; two by two below |
 | Route map: three lanes | Box 860px and up; stacked per upstream below |
+
+Focus (changed 12 November 2026): a focused field shows one stronger border in `--ember-text`
+(the border plus a 1px ring of the same colour, no gap), not a second outline around it; the
+document editor shows focus as its gutter edge turning `--ember-text`; the page title, which
+takes focus on navigation for screen readers, shows none. Buttons and links keep the 2px
+`:focus-visible` ring, which appears only for keyboard use.
+
+Editor (changed 12 November 2026): the document is edited in CodeMirror 6 instead of a plain
+text area, drawn from the mockup's code lines: line numbers and the mark column (40px,
+18px), a changed line tinted `--ember-soft` with `~` across the gutter and the text, a
+conflict-marker line `--warn-soft` with the warning shape, the line validation failed on
+`--bad-soft` with the failed shape. YAML is highlighted with three tokens beside the ones
+above, keys `--syn-key` (`#2B5B84`, dark `#8DB9E2`), quoted strings `--syn-str` (`#6A3FA0`,
+`#C7AAF2`), anchors and tags `--syn-tag` (`#8A3566`, `#E89AC4`), all at least 5.8:1 on the
+surface and every tint; values stay `--ink`, comments and punctuation `--muted`, and a
+`<redacted:N>` placeholder sits on `--sunk`. Search and go-to-line open as a panel on
+`--sunk` above the text with the console's controls.
 
 Nothing scrolls sideways except code and diffs.
 
@@ -82,7 +108,7 @@ Nothing scrolls sideways except code and diffs.
 
 - **Box**: the one container. Surface fill, hairline border, 12px radius, no shadow. Never a
   box inside a box.
-- **Table**: columns when wide. When stacked, the first cell is the row's identity, `.st` is
+- **Table**: columns when wide. A row that opens or selects something (sites, certificates, cache) takes a click anywhere on it, not only on its name; its name stays the control for the keyboard (changed 12 November 2026). When stacked, the first cell is the row's identity, `.st` is
   its state at the top right, `.c1` and `.c2` share the second line, `.hide-s` drops out, and
   a cell with `data-l` shows that label before its value.
 - **State**: always a shape and a word, colour third. Circle is fine, square is failed,
@@ -131,7 +157,7 @@ Nothing scrolls sideways except code and diffs.
 | `security.html` | Security | viewer | `GET /status` (CrowdSec) | Blocked counts per plugin: metrics summary (5b) |
 | `cache.html` | Cache | viewer, purge: admin | `GET /status` (cache), cache purge by site and prefix | Per-site TTL in the status |
 | `configuration.html` | Configuration | viewer, rollback: admin | `GET /config`, `/revisions`, `/revisions/{id}`, `POST …/rollback` | |
-| `editor.html` | Configuration editor (6a) | admin | `POST /config/validate`, `/config/apply` | YAML editor component |
+| `editor.html` | Configuration editor (6a) | admin | `POST /config/validate`, `/config/apply` | |
 | `access.html` | Access | admin | `/users`, `/tokens` | |
 | `audit.html` | Audit | admin | `GET /audit` | Filters by actor, action, outcome, time (5b) |
 | `account.html` | Account | any | `POST /auth/password`, `/auth/logout` | Own session list and revoke (5b) |

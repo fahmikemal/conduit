@@ -7,6 +7,7 @@
   import { status } from "../lib/live.svelte";
   import { href } from "../lib/router.svelte";
   import { isAdmin } from "../lib/session.svelte";
+  import { rowPick } from "../lib/rowpick";
 
   const s = status();
   const c = $derived(s.data?.cache ?? null);
@@ -54,11 +55,11 @@
         <thead>
           <tr><th scope="col">Site</th><th scope="col">Default TTL</th><th scope="col">Stale on error</th><th scope="col">Hosts</th>{#if isAdmin()}<th scope="col" class="num">Purge</th>{/if}</tr>
         </thead>
-        <tbody>
+        <tbody use:rowPick>
           {#each cached as x (x.id)}
             {@const cs = x.cache_settings}
             <tr>
-              <td><a class="id strong" href={href("sites", { s: x.id })}>{x.id}</a></td>
+              <td><a class="id strong rowlink" href={href("sites", { s: x.id })}>{x.id}</a></td>
               <td data-l="TTL">{cs?.default_ttl_seconds == null ? "from upstream" : setting(cs.default_ttl_seconds)}</td>
               <td data-l="Stale" class:muted={!cs?.stale_if_error_seconds}>{cs?.stale_if_error_seconds ? setting(cs.stale_if_error_seconds) : "off"}</td>
               <td class="id hide-s">{x.hosts.join(", ")}</td>

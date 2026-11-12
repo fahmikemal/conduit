@@ -32,6 +32,7 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
 
   container: cd / inline-size;
   min-height: 100vh;
+  min-height: 100dvh;   /* the visible height on a phone, without the browser's bars */
   font-family: var(--sans);
   font-size: 16px;
   line-height: 1.4;
@@ -83,7 +84,7 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
 .ico { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 
 /* shell: app bar + menu → icon rail → sidebar */
-.shell { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; min-height: 100vh; }
+.shell { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; min-height: 100vh; min-height: 100dvh; }
 .side { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
 .cd a.brand { flex: 1 1 auto; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 4px; color: var(--ink); text-decoration: none; font-size: 24px; line-height: 1; font-weight: 600; letter-spacing: -0.05em; }
 .brand svg { color: var(--mark); fill: none; stroke-width: 8; stroke-linecap: round; }
@@ -92,6 +93,13 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
 .navs { display: none; flex: 1 1 100%; flex-direction: column; gap: 10px; padding: 6px 0 4px; }
 .side-foot { display: none; flex: 1 1 100%; flex-direction: column; padding: 6px 0; border-top: 1px solid var(--line); }
 .side.open .navs, .side.open .side-foot { display: flex; }
+/* The open phone menu is one screen: the app bar's row on top, the destinations below it
+   (scrolling only on a very short screen), Account at the bottom edge. */
+@container cd (max-width: 719px) {
+  .side.open { position: fixed; inset: 0; z-index: 20; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr) auto; align-items: center; overflow: hidden; }
+  .side.open .navs { grid-column: 1 / -1; align-self: stretch; overflow-y: auto; overscroll-behavior: contain; }
+  .side.open .side-foot { grid-column: 1 / -1; }
+}
 .navg { display: flex; flex-direction: column; gap: 2px; }
 .navl { padding: 4px 10px 2px; font-size: 13px; color: var(--muted); }
 .cd a.nav { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 10px; border-radius: 8px; color: var(--ink); text-decoration: none; white-space: nowrap; }
@@ -107,7 +115,7 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
 .top { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 4px 8px 4px 16px; border-bottom: 1px solid var(--line); }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; }
 @container cd (max-width: 480px) { .live { display: none; } }
-.page { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 1320px; padding: 20px 16px 40px; }
+.page { display: flex; flex-direction: column; gap: 16px; width: 100%; padding: 20px 16px 40px; }
 .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
 .head-t { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; }
 .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -118,6 +126,9 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
   .cd h1 { font-size: 28px; }
   .shell { grid-template-columns: 68px minmax(0, 1fr); align-content: stretch; }
   .side { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 14px; padding: 12px; border-bottom: 0; border-right: 1px solid var(--line); }
+  /* The rail and the sidebar stay in view, one screen tall, Account at its bottom edge,
+     however long the page; they scroll on their own only on a very short window. */
+  .side { position: sticky; top: 0; align-self: start; height: 100vh; height: 100dvh; overflow-y: auto; }
   .menu-btn { display: none; }
   .cd a.brand { flex: none; justify-content: center; padding: 0; }
   .brand span, .lb, .navl { display: none; }
@@ -129,10 +140,12 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
   .page { gap: 20px; padding: 28px 28px 48px; }
   .cols, .stack { gap: 20px; }
 }
+/* The page fills the window at every width; on wide screens the side column grows with it
+   (cqi: a share of the page container), so the main column never turns sparse. */
 @container cd (min-width: 1000px) {
-  .cols { grid-template-columns: minmax(0, 1fr) minmax(320px, 380px); }
-  .cols.rev { grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); }
-  .cols.wide { grid-template-columns: minmax(0, 1fr) minmax(360px, 440px); }
+  .cols { grid-template-columns: minmax(0, 1fr) minmax(320px, max(380px, 24cqi)); }
+  .cols.rev { grid-template-columns: minmax(280px, max(340px, 22cqi)) minmax(0, 1fr); }
+  .cols.wide { grid-template-columns: minmax(0, 1fr) minmax(360px, max(440px, 28cqi)); }
 }
 @container cd (min-width: 1100px) {
   .shell { grid-template-columns: 216px minmax(0, 1fr); }
@@ -324,7 +337,7 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
 @container cd (max-width: 560px) { .stepper li:not(.now):not(.bad) .t { display: none; } }
 
 /* sign in */
-.center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; min-height: 100vh; padding: 24px 16px; }
+.center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; min-height: 100vh; min-height: 100dvh; padding: 24px 16px; }
 .card { width: 100%; max-width: 400px; }
 .rule { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); }
 .rule::before, .rule::after { content: ""; flex: 1 1 0; height: 1px; background: var(--line); }

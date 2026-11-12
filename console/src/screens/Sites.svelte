@@ -9,6 +9,7 @@
   import { href, route, setQuery } from "../lib/router.svelte";
   import { isAdmin } from "../lib/session.svelte";
   import type { SiteStatus } from "../lib/types";
+  import { rowPick } from "../lib/rowpick";
 
   const s = status();
   const filter = $derived(route.query.get("q") ?? "");
@@ -58,7 +59,7 @@
           <thead>
             <tr><th scope="col">Site</th><th scope="col">Hosts</th><th scope="col">Target</th><th scope="col">Plugins</th><th scope="col">Options</th></tr>
           </thead>
-          <tbody>
+          <tbody use:rowPick>
             {#each sites as x (x.id)}
               <tr class:sel={x.id === selectedId}>
                 <td><button type="button" class="rowbtn" aria-pressed={x.id === selectedId} onclick={() => select(x.id)}>{x.id}</button></td>

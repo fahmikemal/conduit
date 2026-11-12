@@ -14,7 +14,7 @@ const paths = {
   configuration: "/console/configuration", editor: "/console/configuration/edit", form: "/console/configuration/form?section=site&id=app", audit: "/console/audit",
   access: "/console/access", account: "/console/account",
 };
-const widths = (widthsArg ?? "1440,1024,375").split(",").map(Number);
+const widths = (widthsArg ?? "2560,1920,1440,1024,375").split(",").map(Number);
 const themes = (themesArg ?? "light,dark").split(",");
 const user = process.env.CONSOLE_USER ?? "root";
 const pass = process.env.CONSOLE_PASS ?? "admin password 1";

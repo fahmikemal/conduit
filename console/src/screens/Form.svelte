@@ -182,6 +182,7 @@
       <section class="box" aria-labelledby="h-fields">
         <div class="box-h"><h2 id="h-fields">{s.title}</h2>{#if !creating}<span class="chip id">{id}</span>{/if}</div>
         <form class="box-b form" onsubmit={reviewChanges} oninput={edited} onchange={edited} novalidate>
+          <div class="fields">
           {#if creating && s.map}
             <div class="field">
               <label for="f-name">Name</label>
@@ -192,7 +193,7 @@
           {#each s.fields as f (f.key)}
             {@const fid = inputId(f.key)}
             {@const err = errors[f.key]}
-            <div class="field">
+            <div class="field" class:full={f.type === "list" || f.type === "backends"}>
               <label for={fid}>{f.label}{#if f.required}<span class="muted" aria-hidden="true"> *</span>{/if}</label>
               {#if f.type === "bool"}
                 <select class="in" id={fid} bind:value={inputs[f.key]} aria-invalid={!!err} aria-describedby="{fid}-h">
@@ -226,6 +227,7 @@
               {#if err}<span class="err" id="{fid}-h">{err}</span>{:else}<span class="hint" id="{fid}-h">{f.help}{f.type === "list" || f.type === "backends" ? (f.help ? " · " : "") + "one per line" : ""}</span>{/if}
             </div>
           {/each}
+          </div>
           <datalist id="dl-pools">{#each pools as p (p)}<option value={p}></option>{/each}</datalist>
           <datalist id="dl-certs">{#each certs as x (x)}<option value={x}></option>{/each}</datalist>
           {#if s.elsewhere.length}

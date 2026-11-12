@@ -9,6 +9,7 @@
   import { clearDraft, dirty, draft, startDraft } from "../lib/draft.svelte";
   import { plural } from "../lib/format";
   import { changedLines, markerLines, merge3 } from "../lib/linediff";
+  import type { Marks, YamlEditor } from "../lib/yaml-editor";
   import { config } from "../lib/live.svelte";
   import { href, navigate, route } from "../lib/router.svelte";
   import { isAdmin, session } from "../lib/session.svelte";
@@ -26,49 +27,76 @@
   const behind = $derived(draft.base !== null && latest !== null && latest !== draft.base);
   const fileName = $derived((c.data?.file.path ?? "conduit.yaml").split("/").pop() ?? "conduit.yaml");
 
-  // Gutter: line numbers and change marks against the draft's base.
+  // Line marks: changed against the draft's base, conflict markers, the line that failed.
   const baseLines = $derived(draft.original.split("\n"));
   const lines = $derived(draft.text.split("\n"));
   const changed = $derived(changedLines(baseLines, lines));
+  const marks = $derived.by(() => {
+    const m: Marks = new Map();
+    for (const i of changed) m.set(i + 1, "chg");
+    for (const i of markerLines(lines)) m.set(i + 1, "conflict");
+    // A conflict's first marker line is where the cursor goes, not a failed line.
+    if (errorAt && m.get(errorAt.line) !== "conflict") m.set(errorAt.line, "err");
+    return m;
+  });
 
-  let textarea = $state<HTMLTextAreaElement>();
-  let gutter = $state<HTMLPreElement>();
-  function syncScroll(): void {
-    if (gutter && textarea) gutter.scrollTop = textarea.scrollTop;
-  }
+  // The editor (CodeMirror) is its own chunk, loaded with this screen.
+  let host = $state<HTMLDivElement>();
+  let ed = $state.raw<YamlEditor | null>(null);
+  let loadFailed = $state(false);
+  $effect(() => {
+    if (!host) return;
+    const parent = host;
+    let gone = false;
+    let made: YamlEditor | null = null;
+    import("../lib/yaml-editor").then(
+      ({ createEditor }) => {
+        if (gone) return;
+        made = createEditor(parent, {
+          text: draft.text,
+          label: "Configuration document",
+          describedBy: "ed-hint",
+          onChange: (t) => (draft.text = t),
+          onSubmit: () => void validate(),
+        });
+        ed = made;
+      },
+      () => {
+        if (!gone) loadFailed = true;
+      },
+    );
+    return () => {
+      gone = true;
+      made?.destroy();
+      ed = null;
+    };
+  });
+  // Changes made outside the editor (Discard, a merge) reach it; its own come back as no-ops.
+  $effect(() => ed?.setText(draft.text));
+  $effect(() => ed?.setMarks(marks));
 
   // `?find=` (from a site's Edit button) puts the cursor on the first matching line.
   let found = false;
   $effect(() => {
     const q = route.query.get("find");
-    if (found || !q || !textarea || draft.base === null) return;
+    if (found || !q || !ed || draft.base === null) return;
     found = true;
     const i = draft.text.search(new RegExp(`^[\\s-]*${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "m"));
     if (i < 0) return;
-    const line = draft.text.slice(0, i).split("\n").length - 1;
-    const ta = textarea;
-    queueMicrotask(() => {
-      ta.focus();
-      const at = i + (draft.text.slice(i).length - draft.text.slice(i).trimStart().length);
-      ta.setSelectionRange(at, at);
-      ta.scrollTop = Math.max(0, line * parseFloat(getComputedStyle(ta).lineHeight) - 80);
-      syncScroll();
-    });
+    const rest = draft.text.slice(i);
+    ed.select(i + (rest.length - rest.trimStart().length), "start");
   });
 
-  /** Put the cursor at the start of line `n` (1-based) and bring it into view. */
+  /** Put the cursor on line `n` (1-based) at `column` and bring it into view. */
   function goToLine(n: number, column = 1): void {
-    const ta = textarea;
-    if (!ta) return;
+    if (!ed) return;
     const all = draft.text.split("\n");
     const line = Math.max(1, Math.min(n, all.length));
     let at = 0;
     for (let i = 0; i < line - 1; i++) at += (all[i] ?? "").length + 1;
     at += Math.max(0, Math.min(column - 1, (all[line - 1] ?? "").length));
-    ta.focus();
-    ta.setSelectionRange(at, at);
-    ta.scrollTop = Math.max(0, (line - 1) * parseFloat(getComputedStyle(ta).lineHeight) - ta.clientHeight / 3);
-    syncScroll();
+    ed.setText(draft.text);
+    ed.select(at);
   }
 
   const errorAt = $derived.by(() => {
@@ -76,21 +104,6 @@
     const m = /line (\d+)(?:, column (\d+))?/.exec(problem?.detail ?? "");
     return m ? { line: Number(m[1]), column: Number(m[2] ?? 1) } : null;
   });
-
-  function onKey(e: KeyboardEvent): void {
-    // Tab indents by two spaces; Escape leaves the field for keyboard users.
-    if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && textarea) {
-      e.preventDefault();
-      const { selectionStart: s, selectionEnd: end } = textarea;
-      textarea.setRangeText("  ", s, end, "end");
-      draft.text = textarea.value;
-    } else if (e.key === "Escape") {
-      textarea?.blur();
-    } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      void validate();
-    }
-  }
 
   // Validate → review → apply.
   const validation = $derived(draft.validation && draft.validatedText === draft.text ? draft.validation : null);
@@ -272,21 +285,18 @@
           {#if changed.size}<span class="tag t-ember">{plural(changed.size, "line")} changed</span>{:else}<span class="tag t-mute">No changes</span>{/if}
         </div>
         <div class="editor">
-          <pre class="gutter" bind:this={gutter} aria-hidden="true">{#each lines as _, i (i)}<span class:cur={changed.has(i)}>{i + 1}<span>{changed.has(i) ? "~" : ""}</span></span>{/each}</pre>
-          <textarea
-            bind:this={textarea}
-            bind:value={draft.text}
-            onscroll={syncScroll}
-            onkeydown={onKey}
-            aria-label="Configuration document"
-            aria-describedby="ed-hint"
-            spellcheck="false"
-            autocapitalize="none"
-            autocomplete="off"
-            wrap="off"></textarea>
+          <div bind:this={host}></div>
+          {#if loadFailed}
+            <div class="state" role="alert">
+              <span class="hl c-bad"><span class="g g-bad"></span>The editor did not load · reload the page</span>
+              <div class="acts"><button class="btn sm" type="button" onclick={() => location.reload()}>Reload</button></div>
+            </div>
+          {:else if !ed}
+            <div class="skel" role="status" aria-busy="true" aria-label="Loading the editor">{#each { length: 8 } as _, i (i)}<span></span>{/each}</div>
+          {/if}
         </div>
         <div class="box-f">
-          <span class="xs muted grow" id="ed-hint"><span class="id xs">&lt;redacted:N&gt;</span> keeps the stored secret · Ctrl+Enter validates</span>
+          <span class="xs muted grow" id="ed-hint"><span class="id xs">&lt;redacted:N&gt;</span> keeps the stored secret · Ctrl+Enter validates · Ctrl+F finds</span>
           <button class="btn sm quiet" type="button" onclick={discard} disabled={!dirty()}>Discard</button>
         </div>
       </section>

@@ -33,8 +33,9 @@ body { background: transparent; }
 .cd.dark { color-scheme: dark; }
 
 .vh { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.cd h1:focus { outline: none; }
-.cd h1:focus-visible { outline: 2px solid var(--ember-text); }
+/* The page title takes focus on navigation for screen readers; it is not a control, so it
+   shows no ring. */
+.cd h1:focus, .cd h1:focus-visible { outline: none; }
 .skip { position: absolute; left: 12px; top: -60px; z-index: 50; padding: 10px 14px; border-radius: 8px; background: var(--surface); color: var(--ink); font-weight: 600; }
 .skip:focus { top: 12px; }
 
@@ -57,9 +58,19 @@ body { background: transparent; }
 .card .box-b.roomy { padding: 24px; gap: 18px; }
 .card-h { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .form { display: flex; flex-direction: column; gap: 14px; }
+/* A form's fields: one column, two once the box is wide enough that inputs would stretch;
+   lists (hosts, backends) keep the whole row. */
+.fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px 24px; align-items: start; }
+@container box (min-width: 760px) {
+  .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fields .field.full { grid-column: 1 / -1; }
+}
 .in.lg { min-height: 44px; }
 select.in { padding-right: 32px; appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%; background-size: 5px 5px; background-repeat: no-repeat; cursor: pointer; }
 .in[aria-invalid="true"] { border-color: var(--bad); }
+/* A focused field shows one stronger border in its own outline, not a second ring around it. */
+.cd .in:focus, .cd .in:focus-visible { outline: none; border-color: var(--ember-text); box-shadow: 0 0 0 1px var(--ember-text); }
+.cd .in[aria-invalid="true"]:focus, .cd .in[aria-invalid="true"]:focus-visible { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad); }
 .field .err { font-size: 13px; color: var(--bad); }
 .field .hint { font-size: 13px; color: var(--muted); }
 button.chip { background: none; font: inherit; font-size: 13px; cursor: pointer; }
@@ -112,13 +123,55 @@ button.chip { background: none; font: inherit; font-size: 13px; cursor: pointer;
 .inline-form .field.narrow { flex: 0 1 140px; }
 .inline-form .acts { flex: 0 0 auto; }
 
-/* the editor: a gutter of line numbers and change marks beside a plain textarea */
-.editor { display: grid; grid-template-columns: auto minmax(0, 1fr); font-family: var(--mono); font-size: 13.5px; line-height: 1.7; }
-.editor .gutter { margin: 0; padding: 6px 0; overflow: hidden; color: var(--muted); text-align: right; user-select: none; border-right: 1px solid var(--line); background: var(--surface); }
-.editor .gutter span { display: grid; grid-template-columns: 34px 18px; padding-left: 6px; white-space: pre; }
-.editor .gutter span.cur { background: var(--ember-soft); color: var(--ink); }
-.editor textarea { display: block; width: 100%; min-height: 440px; height: 62vh; margin: 0; padding: 6px var(--pad) 6px 10px; border: 0; outline: 0; resize: vertical; background: var(--surface); color: var(--ink); font: inherit; line-height: inherit; white-space: pre; overflow: auto; tab-size: 2; }
-.editor textarea:focus-visible { box-shadow: inset 0 0 0 2px var(--ember-text); border-radius: 0; }
+/* The configuration editor (CodeMirror, lib/yaml-editor.ts). Its own base theme is scoped
+   one class deep; these rules are two deep (`.cd .editor`) so they win over it. Line numbers
+   and the mark column as the mockup's `.ln` (40px, 18px); a marked line is tinted across
+   the gutter and the text. Syntax colours are three tokens beside the mockup's: keys,
+   quoted strings, anchors and tags; comments and punctuation take --muted, values --ink. */
+.cd { --syn-key: #2B5B84; --syn-str: #6A3FA0; --syn-tag: #8A3566; }
+.cd.dark { --syn-key: #8DB9E2; --syn-str: #C7AAF2; --syn-tag: #E89AC4; }
+.editor { position: relative; font-family: var(--mono); font-size: 13.5px; line-height: 1.7; }
+.editor > .skel, .editor > .state { min-height: 440px; }
+.cd .editor .cm-editor { height: 62vh; min-height: 440px; resize: vertical; overflow: hidden; background: var(--surface); color: var(--ink); }
+.cd .editor .cm-editor.cm-focused { outline: none; }
+.cd .editor .cm-content:focus-visible { outline: none; }
+.cd .editor .cm-scroller { font-family: var(--mono); line-height: 1.7; }
+.cd .editor .cm-content { padding: 6px 0; caret-color: var(--ink); }
+.cd .editor .cm-line { padding: 0 var(--pad) 0 10px; }
+.cd .editor .cm-gutters { border-right: 1px solid var(--line); background: var(--surface); color: var(--muted); }
+/* Focus shows as the gutter's edge turning ember (with the caret), not as a frame. */
+.cd .editor .cm-editor.cm-focused .cm-gutters { border-right-color: var(--ember-text); }
+.cd .editor .cm-lineNumbers .cm-gutterElement { min-width: 40px; padding: 0 2px 0 6px; text-align: right; }
+.cd .editor .cm-marks .cm-gutterElement { display: flex; align-items: center; justify-content: center; width: 18px; }
+.cd .editor .cm-marks .g { width: 8px; height: 8px; }
+.cd .editor .cm-activeLineGutter { background: none; color: var(--ink); }
+.cd .editor .cm-chg { background: var(--ember-soft); color: var(--ink); }
+.cd .editor .cm-conflict { background: var(--warn-soft); color: var(--ink); }
+.cd .editor .cm-err { background: var(--bad-soft); color: var(--ink); }
+.cd .editor .cm-cursor, .cd .editor .cm-dropCursor { border-left: 2px solid var(--ink); }
+.cd .editor .cm-editor .cm-selectionLayer .cm-selectionBackground,
+.cd .editor .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground { background: color-mix(in srgb, var(--ember) 26%, transparent); }
+.cd .editor .cm-selectionMatch { background: color-mix(in srgb, var(--ink) 9%, transparent); }
+.cd .editor .cm-searchMatch { border-radius: 2px; background: color-mix(in srgb, var(--ink) 12%, transparent); box-shadow: 0 0 0 1px var(--edge); }
+.cd .editor .cm-searchMatch.cm-searchMatch-selected { background: color-mix(in srgb, var(--ember) 30%, transparent); box-shadow: 0 0 0 1px var(--ember-text); }
+.cd .editor .cm-secret { padding: 1px 2px; border-radius: 4px; background: var(--sunk); color: var(--muted); }
+.cd .editor .tok-propertyName { color: var(--syn-key); }
+.cd .editor .tok-string, .cd .editor .tok-string2 { color: var(--syn-str); }
+.cd .editor .tok-labelName, .cd .editor .tok-typeName, .cd .editor .tok-keyword, .cd .editor .tok-meta { color: var(--syn-tag); }
+.cd .editor .tok-comment, .cd .editor .tok-punctuation { color: var(--muted); }
+/* the search and go-to-line panels: the console's controls, on the sunk ground */
+.cd .editor .cm-panels { border-color: var(--line); background: var(--sunk); color: var(--ink); }
+.cd .editor .cm-panel.cm-search, .cd .editor .cm-panel.cm-dialog { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 48px 8px var(--pad); font-family: var(--sans); font-size: 14px; }
+.cd .editor .cm-panel.cm-dialog form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cd .editor .cm-panel.cm-search br { display: none; }
+.cd .editor .cm-panel input:not([type="checkbox"]) { min-height: 32px; margin: 0; padding: 0 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--surface); color: var(--ink); font: 14px var(--mono); }
+.cd .editor .cm-panel input:not([type="checkbox"]):focus { outline: none; border-color: var(--ember-text); box-shadow: 0 0 0 1px var(--ember-text); }
+.cd .editor .cm-panel.cm-search input[type="checkbox"] { margin: 0; accent-color: var(--ember-text); }
+.cd .editor .cm-panel.cm-search label, .cd .editor .cm-panel.cm-dialog label { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.cd .editor .cm-panel.cm-search button, .cd .editor .cm-panel.cm-dialog button { min-height: 32px; margin: 0; padding: 0 12px; border: 1px solid var(--edge); border-radius: 8px; background: var(--surface); background-image: none; color: var(--ink); font: 14px var(--sans); cursor: pointer; }
+.cd .editor .cm-panel.cm-search button:hover, .cd .editor .cm-panel.cm-dialog button:hover { background: var(--line); }
+.cd .editor .cm-panel.cm-search button[name="close"], .cd .editor .cm-panel.cm-dialog .cm-dialog-close { position: absolute; top: 8px; right: 8px; width: 32px; padding: 0; border: 0; background: none; color: var(--muted); font-size: 20px; line-height: 1; }
+.cd .editor .cm-panel.cm-search button[name="close"]:hover, .cd .editor .cm-panel.cm-dialog .cm-dialog-close:hover { background: var(--line); color: var(--ink); }
 .code .ln.ctx > :nth-child(3) { color: var(--ink); }
 
 /* audit: the When and Who columns stay on one line */
@@ -135,12 +188,12 @@ button.chip { background: none; font: inherit; font-size: 13px; cursor: pointer;
 .clip { display: inline-block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .rowbtn { white-space: nowrap; text-align: left; }
 
-/* the gutter takes the textarea's height, never its own */
-.editor .gutter { height: 0; min-height: 100%; }
-
 /* stacked rows: a cell's parts wrap as one line of text, long values stay short */
 .ev { min-width: 0; overflow-wrap: anywhere; }
 @container box (max-width: 640px) {
   .tbl td .clip { max-width: 14ch; }
   .tbl td.c1 { min-width: 0; overflow-wrap: anywhere; }
 }
+
+/* rows that open or select something take a click anywhere (lib/rowpick.ts) */
+.tbl tbody.pick tr { cursor: pointer; }

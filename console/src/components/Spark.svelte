@@ -1,30 +1,11 @@
 <script lang="ts">
   // A sparkline of the last hour; `null` values are gaps (no requests to measure).
+  import { sparkSegments } from "../lib/spark";
   let { values, hot = false, label }: { values: (number | null)[]; hot?: boolean; label: string } = $props();
 
   const W = 120;
   const H = 32;
-  const segments = $derived.by(() => {
-    const nums = values.filter((v): v is number => v !== null);
-    if (nums.length < 2) return [];
-    const max = Math.max(...nums);
-    const min = Math.min(...nums, 0);
-    const range = max - min || 1;
-    const step = W / Math.max(1, values.length - 1);
-    const out: string[] = [];
-    let cur: string[] = [];
-    values.forEach((v, i) => {
-      if (v === null) {
-        if (cur.length > 1) out.push(cur.join(" "));
-        cur = [];
-        return;
-      }
-      const y = H - 3 - ((v - min) / range) * (H - 6);
-      cur.push(`${(i * step).toFixed(1)},${y.toFixed(1)}`);
-    });
-    if (cur.length > 1) out.push(cur.join(" "));
-    return out;
-  });
+  const segments = $derived(sparkSegments(values, W, H));
 </script>
 
 {#if segments.length}

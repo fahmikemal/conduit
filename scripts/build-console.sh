@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the web console into console/dist (embedded by `cargo build --features console`).
-# Needs Bun or Node (npm) at build time only. Fails when the size budget is exceeded:
-# primary JS + CSS at most 200 KiB gzip, fonts at most 120 KiB.
+# Needs Bun or Node (npm) at build time only. Fails when the size budget is exceeded: the
+# JS + CSS every page loads (what index.html names) at most 200 KiB gzip, each chunk loaded
+# later (the configuration editor) at most 150 KiB gzip, fonts at most 120 KiB.
 set -euo pipefail
 cd "$(dirname "$0")/../console"
 
@@ -24,14 +25,24 @@ find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*
 
 gz_size() { gzip -9 -n -c "$1" | wc -c; }
 primary=0
+lazy=0
+lazy_max=0
 for f in dist/assets/*.js dist/assets/*.css; do
-  [ -e "$f" ] && primary=$((primary + $(gz_size "$f")))
+  [ -e "$f" ] || continue
+  n=$(gz_size "$f")
+  if grep -q "assets/$(basename "$f")" dist/index.html; then
+    primary=$((primary + n))
+  else
+    lazy=$((lazy + n))
+    [ "$n" -le "$lazy_max" ] || lazy_max=$n
+  fi
 done
 fonts=0
 for f in dist/assets/*.woff2; do
   [ -e "$f" ] && fonts=$((fonts + $(wc -c < "$f")))
 done
-printf 'console budget: JS+CSS %d KiB gzip (max 200), fonts %d KiB (max 120)\n' \
-  $((primary / 1024)) $((fonts / 1024))
-[ "$primary" -le $((200 * 1024)) ] || { echo "JS+CSS over budget" >&2; exit 1; }
+printf 'console budget: first load %d KiB gzip (max 200), later chunks %d KiB, largest %d KiB (max 150), fonts %d KiB (max 120)\n' \
+  $((primary / 1024)) $((lazy / 1024)) $((lazy_max / 1024)) $((fonts / 1024))
+[ "$primary" -le $((200 * 1024)) ] || { echo "first-load JS+CSS over budget" >&2; exit 1; }
+[ "$lazy_max" -le $((150 * 1024)) ] || { echo "a later chunk is over budget" >&2; exit 1; }
 [ "$fonts" -le $((120 * 1024)) ] || { echo "fonts over budget" >&2; exit 1; }

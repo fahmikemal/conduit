@@ -7,7 +7,9 @@ import { toast } from "./ui.svelte";
 export function failure(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 0) return e.code === "timeout" ? "conduit did not answer in time" : "conduit cannot be reached";
-    if (e.status === 403) return "Your role cannot do this";
+    // Only `forbidden` is about the role; other refusals (cross-origin, a proxy that
+    // rewrote Host, CSRF) say what is wrong in their message.
+    if (e.status === 403 && e.code === "forbidden") return "Your role cannot do this";
     return e.message;
   }
   return String(e);

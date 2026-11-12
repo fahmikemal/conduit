@@ -11,6 +11,10 @@ interface SessionAnswer {
   setup_required?: boolean;
   /** Signed out: the single sign-on provider, when configured. Signed in: an SSO account. */
   sso?: { label: string } | boolean | null;
+  /** Signed out: the running conduit's version, for the sign-in screen. */
+  version?: string;
+  /** Signed out: whether this client may sign in with a password (admin.management.password_login). */
+  password_login?: boolean;
   name?: string;
   role?: Role;
   kind?: string;
@@ -28,6 +32,10 @@ export const session = $state({
   ssoLabel: null as string | null,
   /** The signed-in account comes from the provider (no password here, role from there). */
   ssoAccount: false,
+  /** The running conduit's version, as the signed-out answer states it. */
+  version: "",
+  /** The password form may be used from here; off when sign-in is single sign-on only. */
+  passwordLogin: true,
 });
 
 export function isAdmin(): boolean {
@@ -47,6 +55,8 @@ function apply(a: SessionAnswer): void {
   } else {
     session.state = a.setup_required ? "setup" : session.state === "expired" ? "expired" : "anonymous";
     session.ssoLabel = typeof a.sso === "object" && a.sso ? a.sso.label : null;
+    session.version = a.version ?? "";
+    session.passwordLogin = a.password_login ?? true;
     setCsrf(null);
   }
 }
