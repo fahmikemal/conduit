@@ -4,7 +4,8 @@
       Echo server: answers the WebSocket handshake and echoes every message.
   ws.py client HTTP_PORT HTTPS_PORT END_EPOCH STATS_CSV EVENTS_LOG
       Through conduit (Host ws.soak.test): 40 long-lived connections, half over TLS, each
-      sending a message every second and checking the echo; plus a short-lived connection
+      sending a message every second and checking the echo, and at END_EPOCH closing with a
+      completed close handshake; plus a short-lived connection
       every 0.5 s (handshake, 3 messages, close). Every 30 s a line goes to STATS_CSV; every
       error or reconnect goes to EVENTS_LOG with its time.
 """
@@ -153,6 +154,12 @@ async def long_lived(i, port, tls, end, st):
                 await asyncio.sleep(1)
             writer.write(frame(8, struct.pack("!H", 1000), True))
             await writer.drain()
+            # Wait for the close to be answered: closing the socket with the answer unread
+            # makes the kernel send a reset, which conduit logs as a client read error at
+            # the end of a run. An unanswered close is a real failure and counts as one.
+            op, _ = await asyncio.wait_for(read_frame(reader), 5)
+            if op != 8:
+                raise ConnectionError(f"close answered with opcode {op}")
         except Exception as e:
             st.errors += 1
             st.reconnects += 1
@@ -186,27 +193,40 @@ async def client(http_port, https_port, end, stats_csv, events):
         for i in range(40)
     ]
 
+    running = set()
+
     async def shorts():
         n = 0
         while time.time() < end:
             n += 1
-            asyncio.create_task(short_lived(n, https_port if n % 2 else http_port, n % 2 == 1, st))
+            t = asyncio.create_task(short_lived(n, https_port if n % 2 else http_port, n % 2 == 1, st))
+            running.add(t)
+            t.add_done_callback(running.discard)
             await asyncio.sleep(0.5)
 
-    async def report():
-        new = not os.path.exists(stats_csv) or os.path.getsize(stats_csv) == 0
-        with open(stats_csv, "a", buffering=1) as f:
-            if new:
-                f.write("ts,open,msgs,errors,reconnects,short_ok,short_err\n")
-            while time.time() < end:
-                await asyncio.sleep(30)
-                f.write(
-                    f"{int(time.time())},{st.open},{st.msgs},{st.errors},{st.reconnects},"
-                    f"{st.short_ok},{st.short_err}\n"
-                )
+    new = not os.path.exists(stats_csv) or os.path.getsize(stats_csv) == 0
+    with open(stats_csv, "a", buffering=1) as f:
+        if new:
+            f.write("ts,open,msgs,errors,reconnects,short_ok,short_err\n")
 
-    tasks += [asyncio.create_task(shorts()), asyncio.create_task(report())]
-    await asyncio.gather(*tasks)
+        def row():
+            f.write(
+                f"{int(time.time())},{st.open},{st.msgs},{st.errors},{st.reconnects},"
+                f"{st.short_ok},{st.short_err}\n"
+            )
+
+        async def report():
+            # A line every 30 s while the run lasts; no sleep past its end.
+            while (left := end - time.time()) > 0:
+                await asyncio.sleep(min(30, left))
+                if time.time() < end:
+                    row()
+
+        tasks += [asyncio.create_task(shorts()), asyncio.create_task(report())]
+        await asyncio.gather(*tasks)
+        await asyncio.gather(*running)
+        # The final line, once every connection has closed: report.py reads its totals.
+        row()
 
 
 async def server(port):

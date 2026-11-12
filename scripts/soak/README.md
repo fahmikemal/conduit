@@ -60,6 +60,10 @@ The deployer does not stop an unrelated nginx system service or replace global P
   TLS upstream paths are used. The fixture uses the pinned pure-Python hyper-h2 stack.
   The client reconnects on GOAWAY, including when a shutdown PING shares the TCP read;
   these interrupted RPCs count as errors and are accepted only in upgrade windows.
+- Long-lived WebSockets end with a completed close handshake: the client reads the close
+  answer before closing its socket, so the end of a run leaves no client reset in conduit's
+  access log (until 12 November 2026 one could appear as a `ReadError` on a plain-HTTP
+  connection), and an unanswered close counts as an error.
 - Reloads alternate upstream stream limits 32/64 while existing streams remain active.
 - Backend resets, reloads, certificate/log rotation and graceful upgrades run periodically.
 - CSV records process RSS/FD/threads, protocol probes and certificate fingerprints.
