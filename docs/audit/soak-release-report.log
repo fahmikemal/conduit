@@ -1,0 +1,96 @@
+Run: Wed Nov 11 02:30:22 2026 → Thu Nov 12 02:30:51 2026 (24.0 h)
+   start target_seconds=86400 pid=2072463 hours=24 upgrade_at=2,6 sha256=474e0cbf143e0abb
+Events: access 48, certificate 24, end 1, flap 286, reload 288, start 1, upgrade 2
+   upgrade old=2072463 new=2121319 served_by=2121319 old_gone=yes quit=1794343023 exit_s=15.1
+   upgrade old=2121319 new=2213662 served_by=2213662 old_gone=yes quit=1794357422 exit_s=15.1
+
+Samples: 2852 (dead process seen in 0)
+hour         rss_kb            fds        threads upstream_conns       ws_conns   client_conns      time_wait  cpu%
+   0          53100            207             12             13             40            108           1688   21.9
+   1          52988            207             12             13             40            108           1727   22.0
+   2          53528            207             12             13             40            108           1827   21.9
+   3          53996            207             12             13             40            108           1788   21.8
+   4          53628            207             12             13             40            108           1773   22.0
+   5          54076            207             12             13             40            108           1738   21.9
+   6          53208            207             12             13             40            108           1731   22.1
+   7          53664            207             12             13             40            108           1706   22.1
+   8          53332            206             12             12             40            108           1722   22.1
+   9          53532            207             12             13             40            108           1740   22.2
+  10          53864            207             12             13             40            108           1719   22.1
+  11          52880            207             12             13             40            108           1821   22.1
+  12          42210            207             12             13             40            108           1697   22.2
+  13          42384            207             12             13             40            108           1516   22.2
+  14          41920            207             12             13             40            108           1712   22.2
+  15          42352            207             12             13             40            108           1637   22.5
+  16          42768            207             12             13             40            108           1784   22.4
+  17          42252            207             12             13             40            108           1610   22.5
+  18          41960            207             12             13             40            108           1725   22.5
+  19          41952            207             12             13             40            108           1586   22.8
+  20          42544            207             12             13             40            108           1722   22.1
+  21          42600            207             12             13             40            108           1754   22.0
+  22          43400            207             12             13             40            108           1850   22.0
+  23          41968            207             12             13             40            108           1742   22.0
+  24          37860             46             12              0              0              0           1251    0.0  (partial)
+rss_kb: hour 1 median 52988, hour 23 median 41968 (-11020)
+fds: hour 1 median 207, hour 23 median 207 (+0)
+threads: hour 1 median 12, hour 23 median 12 (+0)
+Per process:
+  pid 2072463: 2.1 h, RSS 54.7 MB at 15 min, 53.2 MB at the end, peak 55.7 MB, trend -0.07 MB/h; fds 204–213
+  pid 2121319: 4.0 h, RSS 52.8 MB at 15 min, 54.4 MB at the end, peak 57.5 MB, trend +0.16 MB/h; fds 204–212
+  pid 2213662: 17.9 h, RSS 54.1 MB at 15 min, 42.9 MB at the end, peak 57.5 MB, trend -0.76 MB/h; fds 197–214
+max RSS 57.5 MB, max fds 214
+access log lines dropped: 0, idle upstream reuse lost: 0
+
+Load (oha):
+  big      1,728,108 requests,      1 failed (0.0001%), p99 median 4.99 ms, worst 6.48 ms
+  churn    2,592,018 requests,      0 failed (0.0000%), p99 median 2.62 ms, worst 5.86 ms
+  h1      21,596,288 requests,      0 failed (0.0000%), p99 median 2.49 ms, worst 3.26 ms
+  h2      12,958,338 requests,     33 failed (0.0003%), p99 median 2.95 ms, worst 3.89 ms
+         plus 2,533 cancelled by oha at the end of its windows
+  h2c     12,958,338 requests,      1 failed (0.0000%), p99 median 2.82 ms, worst 3.85 ms
+  h2tls   12,958,338 requests,      0 failed (0.0000%), p99 median 2.90 ms, worst 3.92 ms
+  post     4,319,638 requests,     37 failed (0.0009%), p99 median 1.10 ms, worst 3.84 ms
+  tls     12,958,338 requests,      1 failed (0.0000%), p99 median 2.37 ms, worst 3.41 ms
+  total 82,069,404 requests
+
+Failed requests by the disruption in their window:
+  big    flap                1  {'error reading a body from connection': 1}
+  h2     flap                1  {'502': 1}
+  h2     upgrade            32  {'operation was canceled': 32}
+  h2c    upgrade             1  {'operation was canceled': 1}
+  post   flap               37  {'502': 37}
+  tls    upgrade             1  {'operation was canceled': 1}
+Windows with failures and no disruption: 0
+
+WebSocket: 3,448,720 echoes on long-lived connections, 80 errors (80 reconnects); short-lived 172,436 ok, 0 failed
+  WebSocket errors outside an upgrade (SIGQUIT until 30 s after the old process left): 0
+
+Access log: 82,251,454 lines over all rotations
+  124 with an error or a 4xx/5xx status (cause, site, status, error):
+       80 upgrade        ws     101  Cancelled
+       38 flap           web    502  WriteError
+        2 upgrade        grpctls 200  ReadError
+        2 upgrade        grpc   200  ReadError
+        1 flap           web    200  ReadError
+        1 NO EVENT       ws     101  ReadError
+
+conduit log: {'INFO': 755, 'WARN': 1263, 'ERROR': 41}; panics: 0
+      399 WARN pingora_proxy: Fail to proxy: Upstream ReadError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP cause:
+      397 WARN pingora_proxy: Fail to proxy: Upstream ConnectRefused context: Fail to connect to addr: 127.0.0.1:9002, s
+      143 WARN conduit::upstream: pool web: backend 127.0.0.1:9002 ejected for 10s after 3 consecutive errors
+
+      143 WARN conduit::upstream: pool web: backend 127.0.0.1:9002 failed its health checks
+
+      143 WARN pingora_load_balancing: Backend { addr: Inet(127.0.0.1:9002), weight: 1, ext: {} } becomes unhealthy,  Co
+       38 ERROR pingora_proxy: Fail to proxy: Upstream WriteError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP caus
+       37 WARN pingora_proxy::proxy_h1: send error, draining read buf: Upstream WriteError context: while writing body c
+        2 ERROR pingora_core::server::transfer_fd: No incoming socket transfer, sleep 1s and try again
+
+        1 ERROR pingora_proxy: Fail to proxy: Upstream ReadError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP cause
+        1 WARN pingora_proxy: Fail to proxy: Upstream H2Error context: Peer: addr: 127.0.0.1:9443, scheme: HTTPS, sni: 1
+
+gRPC: {'bytes': 6351026176, 'completed': True, 'connections': 6, 'early_responses': 3818, 'errors': 4, 'large_messages': 2862, 'messages': 343660, 'rpcs': 3818, 'sampled_at': 1794421820.6176937, 'status_7': 546}
+gRPC unexpected errors outside allowed shutdown failures: 0
+Protocol probes: 2852, unexpected failures 0, certificate fingerprints 25
+
+Strict checks: {'end marker': True, 'no abort': True, 'no panic/dead process': True, 'log dropped/reuse lost counters': True, 'all eight load streams': True, 'readable load results': True, 'load failures attributed to disruptions': True, 'WebSocket behavior': True, 'gRPC completed and framed replies verified': True, 'gRPC failures restricted to upgrade shutdown': True, 'gRPC origin protocol integrity': True, 'HTTP2 protocol probes': True, 'certificate rotation observed': True}

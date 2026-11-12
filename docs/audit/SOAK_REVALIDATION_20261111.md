@@ -1,8 +1,9 @@
 # Krynox soak revalidation — 11 November 2026
 
 The previous 24-hour run completed. Its binary predates the current HTTP/2-upstream
-release, so it is evidence for the older HTTP/1-upstream implementation. The next 24-hour
-run uses the latest validated release binary and the expanded native harness described in
+release, so it is evidence for the older HTTP/1-upstream implementation. The following
+24-hour run used the latest validated release binary and the expanded native harness
+described in
 [`scripts/soak/README.md`](../../scripts/soak/README.md).
 
 ## Completed older run
@@ -62,9 +63,55 @@ does not claim uninterrupted gRPC stream draining across an upgrade.
 The final smoke result and evidence hashes are recorded in
 [soak-validation.json](soak-validation.json), with the raw summary in
 [soak-smoke-report.log](soak-smoke-report.log). It uses the same release, pinned fixture
-dependencies and eight load streams as the next 24-hour run. Event intervals are scaled
+dependencies and eight load streams as the 24-hour release run below. Event intervals are scaled
 by 40, the traffic duration is 420 seconds, and two graceful upgrades are exercised.
 
-The new 24-hour result remains pending. A passing smoke establishes harness readiness;
-the full run must independently complete and pass its strict checks before a stability
-conclusion is made for this release and workload.
+## Completed release run (11–12 November)
+
+The 24-hour run of the latest release completed and passed every strict check
+([checks](soak-release-checks.json), [server report](soak-release-report.log),
+[independent analysis](soak-release-analysis.json)). The report was recomputed locally from
+a copy of the output with `report.py --strict` (identical) and with the independent analysis
+script used for the previous run; the committed checks and report match the server's copies
+by SHA-256.
+
+- Start/end: 11 November 01:30:22 → 12 November 01:30:51 WIB; release SHA-256
+  `474e0cbf143e0abb…` as above.
+- 288 reloads, 286 backend flaps, 24 certificate rotations, 48 log rotations and two
+  upgrades (old process gone after 15.1 s each). 2,852 samples, none of a dead process; no
+  panic, dropped access-log line or lost upstream reuse.
+- 82,069,404 requests over eight oha streams, excluding 2,533 window-deadline cancellations.
+  73 failures, all inside a disruption window: 37 POST 502s and 2 others in backend-flap
+  windows, 34 `operation was canceled` in upgrade windows; none in a window without a
+  disruption.
+- gRPC: 3,818 RPCs, 343,660 verified messages (2,862 of 2 MiB, 6.35 GB), 3,818 responses
+  before request EOF, 546 status-7 trailers; 4 errors, all at upgrade shutdown; zero origin
+  protocol errors. 2,852 HTTP/2 protocol probes without an unexpected failure; 25 certificate
+  fingerprints.
+- WebSocket: 3,448,720 echoes on 40 long-lived connections with 80 reconnects, all during the
+  two upgrades; 172,436 short-lived sessions without a failure.
+- Peak proxy RSS 57.5 MiB (higher than the previous run's 49.6 MiB, with HTTP/2, h2c and
+  gRPC load added); median FDs 207, threads 12. The last process ran 17.9 hours with an RSS
+  trend of −0.76 MiB/h (51.7 MiB in its first warm hour, 41.0 MiB in its last) and FDs
+  197–214. As before, this is workload-specific evidence, not proof of the absence of leaks.
+
+Two log entries outside the failure counts were traced:
+
+- One access-log line `ws 101 ReadError` with no disruption. All 40 long-lived WebSockets
+  closed together at the end of the load (18:30:21 UTC, each 17.88 h old); 39 closed cleanly
+  and one plain-HTTP connection logged a client-side read error (conduit logs no error line
+  for client-side errors, and none was logged). The test client closed its socket without
+  reading the close answer; when that answer arrived inside asyncio's close gap the client's
+  kernel sent a reset instead of FIN. A local reproduction gave the same signature (100 of
+  100 plain-HTTP closes) and none after the fix: `ws.py` now completes the close handshake,
+  counts an unanswered close as an error, and exits promptly at the end of a run.
+- One `WARN … Upstream H2Error … connection error received: not a result of an error,
+  tries: 1, retry: true` for the HTTP/2-over-TLS origin, 10 s after a reload. That is a
+  GOAWAY with NO_ERROR from nginx, which pingora retries on another connection and logs at
+  WARN only when it retries (a final failure is logged at ERROR; there was none). The oha
+  window containing it has 45,001 responses, all 200, and no h2tls request appears among the
+  access-log errors. nginx runs with its default `keepalive_requests 1000`, which sends such
+  GOAWAYs routinely; its exact trigger was not logged.
+
+The output stays on Krynox in `~/soak/out/` until the next deployment archives it; a local
+copy is in `local/krynox-check-20261112/final/`.

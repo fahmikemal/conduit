@@ -1,0 +1,213 @@
+{
+  "scope": "Read-only Krynox remote soak evidence; no restart/deploy during collection.",
+  "start_wib": "2026-11-11T01:30:22+07:00",
+  "end_wib": "2026-11-12T01:30:51+07:00",
+  "end_marker_present": true,
+  "event_duration_seconds": 86429,
+  "at_least_24h_completed": true,
+  "event_counts": {
+    "start": 1,
+    "reload": 288,
+    "flap": 286,
+    "access": 48,
+    "certificate": 24,
+    "upgrade": 2,
+    "end": 1
+  },
+  "upgrade_events": [
+    "upgrade old=2072463 new=2121319 served_by=2121319 old_gone=yes quit=1794343023 exit_s=15.1",
+    "upgrade old=2121319 new=2213662 served_by=2213662 old_gone=yes quit=1794357422 exit_s=15.1"
+  ],
+  "dead_process_samples": 0,
+  "usable_samples": 2852,
+  "max_sample_gap_seconds": 44,
+  "peak_rss_mib": 57.54296875,
+  "median_fds": 207.0,
+  "median_threads": 12.0,
+  "max_log_dropped": 0,
+  "max_upstream_reuse_lost": 0,
+  "per_process": [
+    {
+      "pid": "2072463",
+      "observed_load_hours": 2.1038888888888887,
+      "first_warm_hour_median_rss_mib": 51.6328125,
+      "last_hour_median_rss_mib": 51.90625,
+      "peak_rss_mib": 55.70703125,
+      "trend_mib_per_hour": -0.07335548304095614,
+      "fds_median": 207,
+      "fds_range": [
+        204,
+        213
+      ]
+    },
+    {
+      "pid": "2121319",
+      "observed_load_hours": 3.988611111111111,
+      "first_warm_hour_median_rss_mib": 52.1484375,
+      "last_hour_median_rss_mib": 52.8125,
+      "peak_rss_mib": 57.53515625,
+      "trend_mib_per_hour": 0.16173863886405587,
+      "fds_median": 207,
+      "fds_range": [
+        204,
+        212
+      ]
+    },
+    {
+      "pid": "2213662",
+      "observed_load_hours": 17.88,
+      "first_warm_hour_median_rss_mib": 51.7265625,
+      "last_hour_median_rss_mib": 40.984375,
+      "peak_rss_mib": 57.54296875,
+      "trend_mib_per_hour": -0.7572919849141453,
+      "fds_median": 207,
+      "fds_range": [
+        197,
+        214
+      ]
+    }
+  ],
+  "load": {
+    "big": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 1728108,
+      "failed": 1,
+      "codes": {
+        "200": 1728107
+      },
+      "transport_errors": {
+        "error reading a body from connection": 1
+      },
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 4.986964,
+      "worst_window_p99_ms": 6.478008
+    },
+    "churn": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 2592018,
+      "failed": 0,
+      "codes": {
+        "200": 2592018
+      },
+      "transport_errors": {},
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 2.6249745000000004,
+      "worst_window_p99_ms": 5.860403
+    },
+    "h1": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 21596288,
+      "failed": 0,
+      "codes": {
+        "200": 21596288
+      },
+      "transport_errors": {},
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 2.4938735000000003,
+      "worst_window_p99_ms": 3.263497
+    },
+    "h2": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 12958338,
+      "failed": 33,
+      "codes": {
+        "200": 12958305,
+        "502": 1
+      },
+      "transport_errors": {
+        "operation was canceled": 32
+      },
+      "generator_deadline_cancellations": 2533,
+      "median_window_p99_ms": 2.9493665,
+      "worst_window_p99_ms": 3.893504
+    },
+    "h2c": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 12958338,
+      "failed": 1,
+      "codes": {
+        "200": 12958337
+      },
+      "transport_errors": {
+        "operation was canceled": 1
+      },
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 2.8195500000000004,
+      "worst_window_p99_ms": 3.850072
+    },
+    "h2tls": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 12958338,
+      "failed": 0,
+      "codes": {
+        "200": 12958338
+      },
+      "transport_errors": {},
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 2.899903,
+      "worst_window_p99_ms": 3.918263
+    },
+    "post": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 4319638,
+      "failed": 37,
+      "codes": {
+        "200": 4319601,
+        "502": 37
+      },
+      "transport_errors": {},
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 1.102588,
+      "worst_window_p99_ms": 3.844755
+    },
+    "tls": {
+      "windows": 288,
+      "requests_excluding_generator_deadline": 12958338,
+      "failed": 1,
+      "codes": {
+        "200": 12958337
+      },
+      "transport_errors": {
+        "operation was canceled": 1
+      },
+      "generator_deadline_cancellations": 0,
+      "median_window_p99_ms": 2.3659360000000005,
+      "worst_window_p99_ms": 3.411054
+    }
+  },
+  "total_requests_excluding_generator_deadline": 82069404,
+  "total_failures_excluding_generator_deadline": 73,
+  "generator_deadline_cancellations": 2533,
+  "websocket_final": {
+    "ts": "1794421825",
+    "open": "0",
+    "msgs": "3448720",
+    "errors": "80",
+    "reconnects": "80",
+    "short_ok": "172436",
+    "short_err": "0"
+  },
+  "panics": 0,
+  "harness_report_scope": "Fault attribution from the report is event-window correlation, supported by exact access-error and WebSocket timestamps; it is not a causal proof for every client transport error.",
+  "raw_sha256": {
+    "nginx.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "grpc-origin-errors.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "grpc.json": "d70a99cf13b0e6f724ebc591e45711f4d1af934f5e577e002f43d0733e8db322",
+    "grpc-client.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "access-errors.log": "74f1e930f970bb24627ceb36786fcbacdcb7776d88f873c6dad12036ea87a8ed",
+    "events.log": "86857c66ef16f6bb7f1d249159dc1d463478ca5d59cc4c96df5ef0b759159475",
+    "logcount.txt": "c04a4eefc2d59ae507ea93193e5c564456d54b0263889b47d18fc17146baa0f1",
+    "samples.csv": "79eb788ef0dbf11171a70c3e1f77ea0fe677103d344cb6f614e1ca1496d2e443",
+    "grpc-origin.json": "6d7ef15a9880e8b6c764ff12b235825e68d1d56c915b5efcd24772e6003fa480",
+    "checks.json": "1d89006dfeccdb572cdc54b3dc46f47869e50950711d07112afceca5cf5e65fa",
+    "oha-stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "ws.csv": "97ada1b3a70b884592b57d934a97f11c649097133b9bc3eefea09d649cda36d9",
+    "report.txt": "06bacca0abdea7147066c9215818d98ae64bdb5dc014b0b5f9479d64501e59e8",
+    "ws-events.log": "d76708a1719a9f06bfc1404d63f4231979e440a9029780fdba819e2f5a97901d",
+    "conduit-stderr.log": "2a0c59534c54370f585a408a818a135138ec0f75b2246d64197997316321c0c6",
+    "ws-server.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "protocol.csv": "506eb29211fb386f9475ccf97e70e14ba0c13c5343e2fc3c31f316c5648b4f2d",
+    "ws-client.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "grpc-events.log": "43345101c988936f4044cb54681f1fdb8b3568d3bef112f683290e5d7b8794aa"
+  }
+}
