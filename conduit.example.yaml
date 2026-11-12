@@ -33,13 +33,36 @@ listen:
 # loopback or a management network.
 admin:
   listen: "127.0.0.1:9180"          # unset: no admin listener
-  # tls: { cert: /etc/conduit/admin.crt, key: /etc/conduit/admin.key }
+  # tls:
+  #   cert: /etc/conduit/admin.crt
+  #   key: /etc/conduit/admin.key
+  #   # Mutual TLS: only clients with a certificate from this CA connect (e.g. the reverse
+  #   # proxy in front of management), optionally only these names (SAN DNS or URI, such as
+  #   # a SPIFFE ID; CN when there is no SAN).
+  #   client_ca: /etc/conduit/admin-clients-ca.pem
+  #   client_names: [proxy.internal.example.com]
+  # hsts: "max-age=31536000"          # the default on HTTPS; `false` for none
   # Accounts, API tokens, revisions and audit (docs/management.md). Create the first admin
   # with `conduit manage user add <name> --role admin` before logging in.
   # management:
   #   database: /var/lib/conduit/management.db
   #   monitoring: open                # or authenticated: /metrics and /healthz need a token
   #   config_ownership: shared        # or exclusive: direct file edits are not applied
+  #   # Behind a TLS-terminating reverse proxy: the origin browsers use, and the proxy's
+  #   # address so the audit log and sign-in throttling see the browser's (docs/management.md,
+  #   # "Behind a reverse proxy"). The proxy must pass the Host header through unchanged.
+  #   public_url: https://conduit-admin.example.com
+  #   real_ip:
+  #     trusted: [10.0.0.10/32]       # header: X-Forwarded-For by default
+  #   # Copies of the audit log for a SIEM, in order and at least once (receivers
+  #   # deduplicate on host + id); `file` as JSON Lines for a log shipper.
+  #   audit_export:
+  #     - name: siem
+  #       syslog:
+  #         address: siem.example.com:6514   # RFC 5425 syslog over TLS
+  #         ca: /etc/conduit/siem-ca.pem     # default: the system's CA certificates
+  #     - name: archive
+  #       file: { path: /var/log/conduit/audit.jsonl }
 
 defaults:
   connect_timeout: 10s

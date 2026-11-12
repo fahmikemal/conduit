@@ -269,14 +269,26 @@ pub struct ClientTrust {
     cas: Vec<X509>,
 }
 
+/// The CA certificates in a PEM file, and the file's bytes (`path: why` on failure).
+fn read_ca_file(path: &str) -> Result<(Vec<u8>, Vec<X509>), String> {
+    let err = |e: &dyn std::fmt::Display| format!("{path}: {e}");
+    let pem = std::fs::read(path).map_err(|e| err(&e))?;
+    let cas = X509::stack_from_pem(&pem).map_err(|e| err(&e))?;
+    if cas.is_empty() {
+        return Err(err(&"no certificate in file"));
+    }
+    Ok((pem, cas))
+}
+
+/// The CA certificates in a PEM file (`path: why` on failure).
+pub fn read_cas(path: &str) -> Result<Vec<X509>, String> {
+    read_ca_file(path).map(|(_, cas)| cas)
+}
+
 impl ClientTrust {
     pub fn load(path: &str) -> Result<ClientTrust, String> {
+        let (pem, cas) = read_ca_file(path).map_err(|e| format!("mtls.ca {e}"))?;
         let err = |e: &dyn std::fmt::Display| format!("mtls.ca {path}: {e}");
-        let pem = std::fs::read(path).map_err(|e| err(&e))?;
-        let cas = X509::stack_from_pem(&pem).map_err(|e| err(&e))?;
-        if cas.is_empty() {
-            return Err(err(&"no certificate in file"));
-        }
         let mut store = X509StoreBuilder::new().map_err(|e| err(&e))?;
         for ca in &cas {
             store.add_cert(ca.clone()).map_err(|e| err(&e))?;
@@ -425,6 +437,95 @@ fn client_hello_sni(ssl: &SslRef) -> Option<String> {
         std::slice::from_raw_parts(out, len)
     };
     sni_from_extension(ext).map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Mutual TLS on the admin listener (`admin.tls.client_ca`): every handshake must present a
+/// certificate the CAs in `ca_path` sign, for client use, and naming one of `names` when
+/// there are any; otherwise it fails before any request is read.
+pub fn require_client_certs(
+    ctx: &mut SslContextBuilder,
+    ca_path: &str,
+    names: Vec<String>,
+) -> Result<(), String> {
+    let (pem, cas) = read_ca_file(ca_path).map_err(|e| format!("admin.tls.client_ca {e}"))?;
+    let err = |e: ErrorStack| format!("admin.tls.client_ca {ca_path}: {e}");
+    let mut store = X509StoreBuilder::new().map_err(err)?;
+    for ca in &cas {
+        store.add_cert(ca.clone()).map_err(err)?;
+        // Named in the CertificateRequest, so a client with several certificates picks one
+        // these CAs signed.
+        ctx.add_client_ca(ca).map_err(err)?;
+    }
+    ctx.set_cert_store(store.build());
+    // Sessions resume only under the same CAs: a session from before the CA file changed
+    // makes a full handshake, and the certificate is verified again.
+    ctx.set_session_id_context(&openssl::sha::sha256(&pem)[..SESSION_ID_CONTEXT_LEN])
+        .map_err(err)?;
+    // OpenSSL verifies the chain with the `sslclient` purpose: a certificate whose extended
+    // key usage leaves out client authentication is refused.
+    ctx.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        move |ok, store| {
+            let depth = store.error_depth();
+            if !ok {
+                warn!(
+                    "admin: client certificate refused at depth {depth}: {}",
+                    store.error()
+                );
+                return false;
+            }
+            if depth != 0 || names.is_empty() {
+                return true;
+            }
+            let Some(cert) = store.current_cert() else {
+                return false;
+            };
+            let found = cert_names(cert);
+            let allowed = found
+                .iter()
+                .any(|n| names.iter().any(|w| name_matches(w, n)));
+            if !allowed {
+                warn!("admin: client certificate names {found:?}, none of admin.tls.client_names");
+            }
+            allowed
+        },
+    );
+    Ok(())
+}
+
+/// OpenSSL's limit for a session id context.
+const SESSION_ID_CONTEXT_LEN: usize = 32;
+
+/// What a certificate names: its DNS names and URIs from the subject alternative names, or
+/// its common name when it has neither (as RFC 6125 has clients treat server names).
+fn cert_names(cert: &openssl::x509::X509Ref) -> Vec<String> {
+    let mut out: Vec<String> = cert
+        .subject_alt_names()
+        .map(|sans| {
+            sans.iter()
+                .filter_map(|n| n.dnsname().or_else(|| n.uri()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if out.is_empty() {
+        out = cert
+            .subject_name()
+            .entries_by_nid(openssl::nid::Nid::COMMONNAME)
+            .filter_map(|e| e.data().to_string().ok())
+            .collect();
+    }
+    out
+}
+
+/// DNS names compare without regard to case or a final dot; URIs exactly.
+fn name_matches(wanted: &str, found: &str) -> bool {
+    if wanted.contains("://") {
+        wanted == found
+    } else {
+        wanted
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(found.trim_end_matches('.'))
+    }
 }
 
 /// Ask this handshake for a client certificate from `trust`.

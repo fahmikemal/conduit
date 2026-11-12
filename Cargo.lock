@@ -456,6 +456,7 @@ dependencies = [
  "memchr",
  "mimalloc",
  "openssl",
+ "openssl-probe 0.1.6",
  "openssl-sys",
  "pingora",
  "pingora-limits",

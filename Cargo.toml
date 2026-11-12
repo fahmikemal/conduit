@@ -18,7 +18,7 @@ default = ["mimalloc", "management"]
 mimalloc = ["dep:mimalloc"]
 # Authenticated management API on the admin listener (accounts, sessions, revisions, audit),
 # stored in a bundled SQLite. Off: a headless-only binary that rejects `admin.management`.
-management = ["dep:rusqlite", "dep:similar", "dep:granit-parser"]
+management = ["dep:rusqlite", "dep:similar", "dep:granit-parser", "dep:openssl-probe"]
 # The web console under /console/ (admin.management.console), embedded from console/dist:
 # run scripts/build-console.sh first (needs Bun or Node at build time only).
 console = ["management"]
@@ -67,6 +67,9 @@ pingora-limits = "0.9.1"
 # session ID context. Both are already in the tree through `openssl`.
 openssl-sys = "0.9"
 foreign-types = "0.3"
+# Where this system keeps its CA certificates (the bundled OpenSSL does not know), for the
+# audit export's syslog over TLS. Already in the tree through pingora-core.
+openssl-probe = { version = "0.1.6", optional = true }
 bcrypt = "0.19"
 # Last-Modified / If-Modified-Since dates for the file server.
 httpdate = "1"

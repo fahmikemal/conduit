@@ -2,7 +2,8 @@
 //! protects the older operator endpoints once management is on.
 //!
 //! Every request is authorized on the backend. Browser sessions must send their CSRF token
-//! on state-changing requests, and a present `Origin` must be the admin listener itself.
+//! on state-changing requests, and a present `Origin` must be the admin listener itself, or
+//! `public_url` when a reverse proxy serves management to browsers.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use super::coordinator::{ChangeRequest, Coordinator, MAX_DOCUMENT, Refusal};
 use super::crypto;
 use super::redact;
 use super::store::{self, Actor, Audit, Role};
-use crate::config::MonitoringAccess;
+use crate::config::{MonitoringAccess, PasswordLogin, PublicUrl};
 use crate::units::Dur;
 
 const SMALL_BODY: usize = 16 << 10;
@@ -74,12 +75,48 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| Refusal::unavailable(format!("internal error: {e}")))?
 }
 
-fn client_ip(session: &ServerSession) -> String {
-    session
+/// The client's address: the connection's own, or the one a trusted reverse proxy reports
+/// (`real_ip`). Audit, sign-in throttling and `password_login: loopback` use it.
+pub fn client_ip(m: &Management, session: &ServerSession) -> String {
+    let Some(peer) = session
         .client_addr()
         .and_then(|a| a.as_inet())
-        .map(|a| a.ip().to_string())
+        .map(|a| a.ip())
+    else {
+        return String::new();
+    };
+    match &m.real_ip {
+        Some(r) => r
+            .resolve(peer, session.req_header().headers.get_all(&r.header))
+            .0
+            .to_string(),
+        None => peer.to_string(),
+    }
+}
+
+fn host_header(session: &ServerSession) -> &str {
+    session
+        .req_header()
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| session.req_header().uri.host())
         .unwrap_or_default()
+}
+
+/// The public URL, when this request was addressed to it (its `Host` names it): the browser
+/// is on the far side of the reverse proxy.
+fn via_public<'a>(m: &'a Management, session: &ServerSession) -> Option<&'a PublicUrl> {
+    m.settings
+        .public_url
+        .as_ref()
+        .filter(|p| p.is_host(host_header(session)))
+}
+
+/// Whether the browser speaks HTTPS for this request: to the proxy at `public_url`, or to
+/// the admin listener itself. Cookies are `Secure` and `__`-prefixed exactly then.
+pub fn browser_https(m: &Management, session: &ServerSession) -> bool {
+    via_public(m, session).map_or(m.tls, PublicUrl::https)
 }
 
 fn header_str<'a>(session: &'a ServerSession, name: &str) -> Option<&'a str> {
@@ -90,8 +127,8 @@ fn header_str<'a>(session: &'a ServerSession, name: &str) -> Option<&'a str> {
         .and_then(|v| v.to_str().ok())
 }
 
-fn cookie_name(m: &Management) -> &'static str {
-    if m.tls {
+fn cookie_name(https: bool) -> &'static str {
+    if https {
         auth::SESSION_COOKIE_TLS
     } else {
         auth::SESSION_COOKIE_PLAIN
@@ -106,7 +143,7 @@ fn credential(m: &Management, session: &ServerSession) -> Credential {
             _ => Credential::Invalid,
         };
     }
-    let name = cookie_name(m);
+    let name = cookie_name(browser_https(m, session));
     for v in headers.get_all(header::COOKIE) {
         if let Some(t) = v.to_str().ok().and_then(|c| auth::session_cookie(c, name)) {
             return Credential::Session(t);
@@ -145,26 +182,47 @@ fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refusal> {
         .map_err(|e| Refusal::new(400, "bad_request", format!("invalid JSON body: {e}")))
 }
 
-/// `Origin`, when sent, must be this listener: a page elsewhere cannot drive the API.
+/// `Origin`, when sent, must be where the browser reached management: the admin listener
+/// itself, or `public_url` through the reverse proxy. A page elsewhere cannot drive the API.
 fn same_origin(m: &Management, session: &ServerSession) -> Result<(), Refusal> {
     let Some(origin) = header_str(session, "origin") else {
         return Ok(());
     };
-    let host = session
-        .req_header()
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let scheme = if m.tls { "https" } else { "http" };
-    if host.is_empty() || !origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")) {
+    let cross = || Refusal::new(403, "cross_origin", "cross-origin request refused");
+    let host = host_header(session);
+    if let Some(p) = &m.settings.public_url {
+        // Addressed to the public URL: only a page there may change anything, not one on
+        // the same name over plain HTTP or another port.
+        if p.is_host(host) {
+            return if p.is_origin(origin) {
+                Ok(())
+            } else {
+                Err(cross())
+            };
+        }
+        if !p.is_origin(origin) {
+            return direct_origin(m, host, origin).ok_or_else(cross);
+        }
+        // The page is on the public URL, but the proxy rewrote Host: cookies and the Host
+        // check would no longer agree with what the browser sees, so say what to fix.
         return Err(Refusal::new(
             403,
-            "cross_origin",
-            "cross-origin request refused",
+            "proxy_host_rewritten",
+            format!(
+                "this request comes from {} but reached conduit with Host {host:?}: the \
+                 reverse proxy must pass the Host the browser sent (nginx: proxy_set_header \
+                 Host $host)",
+                p.origin()
+            ),
         ));
     }
-    Ok(())
+    direct_origin(m, host, origin).ok_or_else(cross)
+}
+
+/// A page served by the admin listener itself, as the browser reached it.
+fn direct_origin(m: &Management, host: &str, origin: &str) -> Option<()> {
+    let scheme = if m.tls { "https" } else { "http" };
+    (!host.is_empty() && origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))).then_some(())
 }
 
 fn need_json(session: &ServerSession) -> Result<(), Refusal> {
@@ -188,16 +246,11 @@ fn state_changing(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// The `Host` header must name this listener by address, `localhost` or an allowed name:
-/// a hostile page that rebinds its own name to this address is refused before anything.
+/// The `Host` header must name this listener by address, `localhost`, the public URL's host
+/// or an allowed name: a hostile page that rebinds its own name to this address is refused
+/// before anything.
 pub fn host_allowed(m: &Management, session: &ServerSession) -> Result<(), Refusal> {
-    let host = session
-        .req_header()
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| session.req_header().uri.host())
-        .unwrap_or_default();
+    let host = host_header(session);
     // Strip the port; an IPv6 literal keeps its brackets until here.
     let name = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or_default()
@@ -207,6 +260,12 @@ pub fn host_allowed(m: &Management, session: &ServerSession) -> Result<(), Refus
     let ok = !name.is_empty()
         && (name.parse::<std::net::IpAddr>().is_ok()
             || name.eq_ignore_ascii_case("localhost")
+            || m.settings.public_url.as_ref().is_some_and(|p| {
+                p.host()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .eq_ignore_ascii_case(name)
+            })
             || m.settings
                 .allowed_hosts
                 .iter()
@@ -240,6 +299,13 @@ async fn authorize(
     })
     .await?
     .ok_or_else(|| Refusal::new(401, "unauthorized", "log in or send an API token"))?;
+    if !password_session_ok(m, &id, session) {
+        return Err(Refusal::new(
+            401,
+            "unauthorized",
+            "a password session is not accepted from here (admin.management.password_login)",
+        ));
+    }
     if state_changing(&session.req_header().method) {
         same_origin(m, session)?;
         if let Some(s) = &id.session
@@ -256,6 +322,79 @@ async fn authorize(
         ));
     }
     Ok(id)
+}
+
+/// A session from a password sign-in counts only where password sign-in is allowed, so
+/// turning it off (or limiting it to loopback) also stops sessions made before, and a cookie
+/// from a tunnel does not work from elsewhere. Tokens and single sign-on are not affected.
+fn password_session_ok(m: &Management, id: &Identity, session: &ServerSession) -> bool {
+    id.session.is_none() || id.sso || password_allowed(m, session)
+}
+
+/// Whether this client may sign in with a password (or use such a session).
+///
+/// With `loopback`, the client must be known to be on this machine:
+/// - a request addressed to a public URL that is not this machine never counts;
+/// - a direct connection counts when it comes from a loopback address;
+/// - through a trusted proxy, only when the header names a client (not another proxy) at a
+///   loopback address. A trusted peer that sends no header counts only when `Host` also
+///   names a loopback address, as with an SSH tunnel straight to the listener; one whose
+///   header cannot be read never counts, since the client's address is then unknown.
+///
+/// `Host` alone is never enough: a proxy may pass on whatever the client sent.
+fn password_allowed(m: &Management, session: &ServerSession) -> bool {
+    use crate::realip::HeaderUse;
+    let rule = m.settings.password_login;
+    if rule != PasswordLogin::Loopback {
+        return rule.allows("");
+    }
+    if via_public(m, session).is_some_and(|p| !p.is_loopback()) {
+        return false;
+    }
+    let Some(peer) = session
+        .client_addr()
+        .and_then(|a| a.as_inet())
+        .map(|a| a.ip())
+    else {
+        return false;
+    };
+    let Some(r) = &m.real_ip else {
+        return rule.allows(&peer.to_string());
+    };
+    let d = r.resolve_detail(peer, session.req_header().headers.get_all(&r.header));
+    let local = rule.allows(&d.addr.to_string());
+    match (d.trusted_peer, d.header) {
+        (false, _) => local,
+        (true, HeaderUse::Used) => local && !r.is_trusted(d.addr),
+        (true, HeaderUse::Absent) => local && host_is_loopback(host_header(session)),
+        (true, HeaderUse::Unusable) => false,
+    }
+}
+
+/// Whether a `Host` header names this machine by a loopback address or `localhost`.
+fn host_is_loopback(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn password_login_refusal(m: &Management) -> Refusal {
+    Refusal::new(
+        403,
+        "password_login_disabled",
+        if m.settings.password_login == PasswordLogin::Loopback {
+            "password sign-in is only allowed from this host (for example through an SSH tunnel); \
+             sign in with single sign-on"
+        } else {
+            "password sign-in is off; sign in with single sign-on"
+        },
+    )
 }
 
 /// Guard for `/metrics`, `/healthz`, `/status` and `/cache/purge` once management is on.
@@ -411,14 +550,15 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
     let query = session.req_header().uri.query().unwrap_or("").to_string();
     let rest = path.strip_prefix("/api/v1").unwrap_or("");
     let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
-    let ip = client_ip(session);
+    let ip = client_ip(m, session);
+    let https = browser_https(m, session);
     let not_allowed = || Refusal::new(405, "method_not_allowed", "method not allowed here");
     match (segs.as_slice(), &method) {
         (["auth", "session"], &Method::GET) => auth_session(m, session).await,
         (["auth", "login"], &Method::POST) => login(m, session, ip).await,
         (["auth", "logout"], &Method::POST) => logout(m, session, ip).await,
         (["auth", "password"], &Method::POST) => change_password(m, session, ip).await,
-        (["auth", "oidc", "start"], &Method::GET) => oidc_start(m, &query).await,
+        (["auth", "oidc", "start"], &Method::GET) => oidc_start(m, https, &query).await,
         (["auth", "oidc", "callback"], &Method::GET) => oidc_callback(m, session, &query, ip).await,
         (["status"], &Method::GET) => {
             authorize(m, session, Role::Viewer).await?;
@@ -867,6 +1007,8 @@ async fn auth_session(m: &Arc<Management>, session: &ServerSession) -> Result<Re
         Ok((id, db.user_count()? == 0))
     })
     .await?;
+    // So does a password session from where password sign-in is not allowed.
+    let id = id.filter(|id| password_session_ok(m, id, session));
     Ok(json_reply(
         200,
         &match id {
@@ -875,6 +1017,10 @@ async fn auth_session(m: &Arc<Management>, session: &ServerSession) -> Result<Re
                 "authenticated": false,
                 "setup_required": setup,
                 "sso": m.oidc.as_ref().map(|o| json!({ "label": o.label() })),
+                // Whether this client may use the password form.
+                "password_login": password_allowed(m, session),
+                // Shown on the sign-in screen; /metrics states it too (conduit_build_info).
+                "version": env!("CARGO_PKG_VERSION"),
             }),
         },
     ))
@@ -883,8 +1029,8 @@ async fn auth_session(m: &Arc<Management>, session: &ServerSession) -> Result<Re
 // ---------------------------------------------------------------------------------------
 // Sign-in through an OpenID Connect provider
 
-fn oidc_cookie_name(m: &Management) -> &'static str {
-    if m.tls {
+fn oidc_cookie_name(https: bool) -> &'static str {
+    if https {
         "__Secure-conduit_oidc"
     } else {
         "conduit_oidc"
@@ -893,11 +1039,11 @@ fn oidc_cookie_name(m: &Management) -> &'static str {
 
 /// The browser binding of a sign-in in progress. `Lax`: it must come back on the provider's
 /// top-level redirect to the callback (the session cookie itself stays `Strict`).
-fn oidc_cookie(m: &Management, value: &str, max_age: i64) -> HeaderValue {
-    let secure = if m.tls { "; Secure" } else { "" };
+fn oidc_cookie(https: bool, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if https { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{}={value}; Path=/api/v1/auth/oidc/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
-        oidc_cookie_name(m)
+        oidc_cookie_name(https)
     ))
     .expect("cookie is ASCII")
 }
@@ -911,15 +1057,15 @@ fn redirect(location: &str) -> Reply {
 }
 
 /// Back to the console's sign-in, which explains `code`.
-fn sso_failed(m: &Management, code: &str) -> Reply {
+fn sso_failed(https: bool, code: &str) -> Reply {
     let mut r = redirect(&format!("/console/?sso_error={code}"));
     r.headers_mut()
-        .insert(header::SET_COOKIE, oidc_cookie(m, "", 0));
+        .insert(header::SET_COOKIE, oidc_cookie(https, "", 0));
     r
 }
 
 /// `GET /api/v1/auth/oidc/start?return=/console/…`: off to the provider.
-async fn oidc_start(m: &Arc<Management>, query: &str) -> Result<Reply, Refusal> {
+async fn oidc_start(m: &Arc<Management>, https: bool, query: &str) -> Result<Reply, Refusal> {
     let Some(o) = m.oidc.clone() else {
         return Err(Refusal::new(
             404,
@@ -928,19 +1074,19 @@ async fn oidc_start(m: &Arc<Management>, query: &str) -> Result<Reply, Refusal> 
         ));
     };
     if m.ready().is_err() {
-        return Ok(sso_failed(m, "unavailable"));
+        return Ok(sso_failed(https, "unavailable"));
     }
     let back = super::oidc::safe_return(query_param(query, "return").as_deref());
     match o.start(&back).await {
         Ok(s) => {
             let mut r = redirect(&s.url);
             r.headers_mut()
-                .insert(header::SET_COOKIE, oidc_cookie(m, &s.binding, 600));
+                .insert(header::SET_COOKIE, oidc_cookie(https, &s.binding, 600));
             Ok(r)
         }
         Err(f) => {
             log::warn!("single sign-on could not start: {}", f.detail());
-            Ok(sso_failed(m, f.code()))
+            Ok(sso_failed(https, f.code()))
         }
     }
 }
@@ -959,7 +1105,8 @@ async fn oidc_callback(
             "single sign-on is not configured",
         ));
     };
-    let name = oidc_cookie_name(m);
+    let https = browser_https(m, session);
+    let name = oidc_cookie_name(https);
     let binding = session
         .req_header()
         .headers
@@ -969,7 +1116,7 @@ async fn oidc_callback(
     let ua = header_str(session, "user-agent").unwrap_or("").to_string();
     let verified = o.finish(query, binding.as_deref()).await;
     let Ok(c) = m.ready().cloned() else {
-        return Ok(sso_failed(m, "unavailable"));
+        return Ok(sso_failed(https, "unavailable"));
     };
     let lifetime = m
         .settings
@@ -1077,20 +1224,20 @@ async fn oidc_callback(
             let h = r.headers_mut();
             h.append(
                 header::SET_COOKIE,
-                session_cookie(m, &token, expires_at - store::now()),
+                session_cookie(https, &token, expires_at - store::now()),
             );
-            h.append(header::SET_COOKIE, oidc_cookie(m, "", 0));
+            h.append(header::SET_COOKIE, oidc_cookie(https, "", 0));
             Ok(r)
         }
-        Err(code) => Ok(sso_failed(m, code)),
+        Err(code) => Ok(sso_failed(https, code)),
     }
 }
 
-fn session_cookie(m: &Management, value: &str, max_age: i64) -> HeaderValue {
-    let secure = if m.tls { "; Secure" } else { "" };
+fn session_cookie(https: bool, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if https { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
-        cookie_name(m)
+        cookie_name(https)
     ))
     .expect("cookie is ASCII")
 }
@@ -1103,6 +1250,28 @@ async fn login(
     same_origin(m, session)?;
     need_json(session)?;
     let body: LoginBody = parse_json(&read_body(session, SMALL_BODY).await?)?;
+    if !password_allowed(m, session) {
+        // Refused before any password work, and recorded like other refused sign-ins.
+        let c = m.ready()?.clone();
+        let name: String = body.username.chars().take(64).collect();
+        blocking(move || {
+            lock(&c).audit(&Audit {
+                actor: &Actor {
+                    kind: "anonymous",
+                    id: None,
+                    name: name.clone(),
+                },
+                action: "auth.login",
+                target: &format!("user:{name}"),
+                outcome: "denied",
+                client_ip: &ip,
+                detail: json!({ "reason": "password sign-in is not allowed from this address" }),
+            })?;
+            Ok(())
+        })
+        .await?;
+        return Err(password_login_refusal(m));
+    }
     let ua = header_str(session, "user-agent").unwrap_or("").to_string();
     let _slot = m.auth.slot().await?;
     let c = m.ready()?.clone();
@@ -1165,9 +1334,10 @@ async fn login(
                     "expires_at": ok.expires_at,
                 }),
             );
-            reply
-                .headers_mut()
-                .insert(header::SET_COOKIE, session_cookie(m, &ok.token, max_age));
+            reply.headers_mut().insert(
+                header::SET_COOKIE,
+                session_cookie(browser_https(m, session), &ok.token, max_age),
+            );
             Ok(reply)
         }
         Err(LoginError::BadCredentials { .. }) => Err(Refusal::new(
@@ -1242,9 +1412,10 @@ async fn logout(
         200,
         &json!({ "authenticated": false, "logout_url": logout_url }),
     );
-    reply
-        .headers_mut()
-        .insert(header::SET_COOKIE, session_cookie(m, "", 0));
+    reply.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie(browser_https(m, session), "", 0),
+    );
     Ok(reply)
 }
 

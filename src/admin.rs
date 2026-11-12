@@ -47,9 +47,14 @@ pub fn service(
     // management's blocking work (hashing, SQLite) runs on blocking threads besides.
     svc.threads = Some(threads);
     match &tls {
-        Some(t) => svc
-            .add_tls(addr, &t.cert, &t.key)
-            .map_err(|e| format!("admin.tls: {e}"))?,
+        Some(t) => {
+            let mut settings = pingora::listeners::tls::TlsSettings::intermediate(&t.cert, &t.key)
+                .map_err(|e| format!("admin.tls: {e}"))?;
+            if let Some(ca) = &t.client_ca {
+                crate::tls::require_client_certs(&mut settings, ca, t.client_names.clone())?;
+            }
+            svc.add_tls_with_settings(addr, None, settings);
+        }
         None => svc.add_tcp(addr),
     }
     Ok(svc)
@@ -77,7 +82,7 @@ impl Admin {
 
 /// The `/status` document (also `GET /api/v1/status`).
 /// This host's name (for the console's title bar), empty when it cannot be read.
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; gethostname NUL-terminates on success
     // when the name fits, and the last byte stays 0 otherwise.
@@ -346,6 +351,33 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
 #[async_trait]
 impl ServeHttp for Admin {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
+        let https = self.browser_https(session);
+        let mut reply = self.answer(session).await;
+        if https
+            && let Some(v) = &self.shared.admin.hsts.0
+            && let Ok(v) = header::HeaderValue::from_str(v)
+        {
+            reply
+                .headers_mut()
+                .insert(header::STRICT_TRANSPORT_SECURITY, v);
+        }
+        reply
+    }
+}
+
+impl Admin {
+    /// Whether the browser speaks HTTPS for this request: to this listener, or to the
+    /// reverse proxy at `management.public_url`.
+    fn browser_https(&self, session: &ServerSession) -> bool {
+        #[cfg(feature = "management")]
+        if let Some(m) = &self.management {
+            return crate::management::api::browser_https(m, session);
+        }
+        let _ = session;
+        self.shared.admin.tls.is_some()
+    }
+
+    async fn answer(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
         #[cfg(feature = "management")]
         if let Some(m) = &self.management {
             use crate::management::api;
@@ -368,11 +400,7 @@ impl ServeHttp for Admin {
                     // An authorized purge: run it, then audit what happened.
                     session.set_keepalive(None);
                     let query = session.req_header().uri.query().unwrap_or("").to_string();
-                    let ip = session
-                        .client_addr()
-                        .and_then(|a| a.as_inet())
-                        .map(|a| a.ip().to_string())
-                        .unwrap_or_default();
+                    let ip = api::client_ip(m, session);
                     let reply = if session.req_header().method == Method::POST {
                         self.purge(&query)
                     } else {
@@ -404,11 +432,15 @@ impl ServeHttp for Admin {
             "/metrics" => {
                 let rt = self.shared.runtime.load();
                 let certs = self.shared.certs.load();
-                reply(
-                    StatusCode::OK,
-                    "text/plain; version=0.0.4",
-                    metrics::render(&rt, &certs),
-                )
+                #[allow(unused_mut)]
+                let mut body = metrics::render(&rt, &certs);
+                #[cfg(feature = "management")]
+                if let Some(m) = &self.management {
+                    body.extend_from_slice(
+                        crate::management::export::metrics(&m.audit_export).as_bytes(),
+                    );
+                }
+                reply(StatusCode::OK, "text/plain; version=0.0.4", body)
             }
             "/healthz" => reply(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
             "/status" => {

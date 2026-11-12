@@ -36,7 +36,8 @@ RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=restart
 LogsDirectory=conduit
 LogsDirectoryMode=0750
-# /var/lib/conduit: tls.acme.storage (account key and certificates).
+# /var/lib/conduit: tls.acme.storage (account key and certificates) and the management
+# database (admin.management.database). /var/log/conduit also takes audit_export files.
 StateDirectory=conduit
 StateDirectoryMode=0700
 LimitNOFILE=65536

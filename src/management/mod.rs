@@ -10,6 +10,7 @@ pub mod auth;
 pub mod cli;
 pub mod coordinator;
 pub mod crypto;
+pub mod export;
 pub mod fsutil;
 pub mod oidc;
 pub mod patch;
@@ -17,7 +18,7 @@ pub mod redact;
 pub mod schema;
 pub mod store;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -35,9 +36,13 @@ pub struct Management {
     pub settings: ManagementSection,
     /// The admin listener speaks TLS (session cookies get `Secure` and the `__Host-` name).
     pub tls: bool,
+    /// Client addresses reported by a trusted reverse proxy (`real_ip`), when one is listed.
+    pub real_ip: Option<crate::realip::RealIp>,
     pub auth: auth::Auth,
     /// Sign-in through an OpenID Connect provider, when configured.
     pub oidc: Option<Arc<oidc::Oidc>>,
+    /// Audit export destinations, in `audit_export` order (for `/metrics`).
+    pub audit_export: Vec<Arc<export::SinkStatus>>,
     core: Arc<ReloadCore>,
     coordinator: OnceLock<Arc<Coordinator>>,
     open_error: Mutex<Option<String>>,
@@ -45,8 +50,61 @@ pub struct Management {
 
 impl Management {
     pub fn new(settings: ManagementSection, tls: bool, core: Arc<ReloadCore>) -> Arc<Management> {
+        // Single sign-on's callback defaults to the one on the public URL.
+        let oidc = settings.oidc.clone().map(|mut o| {
+            if o.redirect_url.is_empty()
+                && let Some(p) = &settings.public_url
+            {
+                o.redirect_url = p.callback_url();
+            }
+            Arc::new(oidc::Oidc::new(o))
+        });
+        // `check_admin` has accepted the section; a failure here would be a bug.
+        let r = &settings.real_ip;
+        let real_ip = if r.trusted.is_empty() {
+            None
+        } else {
+            crate::realip::RealIp::new(&r.header, &r.trusted, r.recursive)
+                .map_err(|e| error!("admin.management.real_ip: {e}"))
+                .ok()
+        };
+        if let Some(p) = &settings.public_url {
+            info!("management: browsers reach the console at {}", p.origin());
+            if r.trusted.is_empty() && !p.is_loopback() {
+                warn!(
+                    "management: public_url is set but real_ip.trusted lists no proxy, so the \
+                     audit log and sign-in throttling see the proxy's address for every \
+                     browser; list the proxy's address in admin.management.real_ip.trusted"
+                );
+            }
+        }
+        if real_ip.is_some() {
+            info!(
+                "management: client addresses from {} when the connection comes from {}",
+                r.header,
+                r.trusted.join(", ")
+            );
+        }
+        for x in &settings.audit_export {
+            let to = match (&x.file, &x.syslog) {
+                (Some(f), _) => f.path.clone(),
+                (_, Some(s)) => format!("syslog {} over {}", s.address, s.transport.name()),
+                _ => String::new(),
+            };
+            info!(
+                "management: audit records are exported to {to} ({})",
+                x.name
+            );
+        }
+        let audit_export = settings
+            .audit_export
+            .iter()
+            .map(|x| Arc::new(export::SinkStatus::new(x)))
+            .collect();
         Arc::new(Management {
-            oidc: settings.oidc.clone().map(|o| Arc::new(oidc::Oidc::new(o))),
+            oidc,
+            real_ip,
+            audit_export,
             settings,
             tls,
             auth: auth::Auth::default(),
@@ -121,7 +179,8 @@ impl Management {
     }
 }
 
-/// Opens the database (retrying while it is unavailable) and applies retention hourly.
+/// Opens the database (retrying while it is unavailable), runs the audit export and applies
+/// retention hourly.
 pub struct Service {
     pub management: Arc<Management>,
 }
@@ -160,10 +219,23 @@ impl BackgroundService for Service {
             }
             delay = (delay * 2).min(Duration::from_secs(60));
         }
+        let exporter = (!m.audit_export.is_empty()).then(|| {
+            export::Exporter::start(
+                Path::new(&m.settings.database),
+                &m.settings.audit_export,
+                &m.audit_export,
+            )
+        });
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tokio::select! {
-                _ = shutdown.changed() => return,
+                _ = shutdown.changed() => {
+                    // Let a batch in flight finish, so its mark is recorded.
+                    if let Some(x) = exporter {
+                        let _ = tokio::task::spawn_blocking(move || x.stop()).await;
+                    }
+                    return;
+                }
                 _ = tick.tick() => {
                     let m2 = m.clone();
                     let _ = tokio::task::spawn_blocking(move || m2.prune()).await;

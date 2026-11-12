@@ -28,6 +28,8 @@ Pingora yang diuji. Putaran pembaruan Markdown tidak mengubah implementasi aplik
 
 | Dokumen | Cakupan |
 |---|---|
+| [ENTERPRISE_P1_P3_VALIDATION.md](ENTERPRISE_P1_P3_VALIDATION.md) | Management di belakang reverse proxy, mTLS dan HSTS listener admin, ekspor audit ke SIEM: test, mutation check, interop rsyslog/OpenSSL/nginx, security review dan satu temuan yang sudah diperbaiki. Soak dan benchmark belum. |
+| [MANAGEMENT_M4_VALIDATION.md](MANAGEMENT_M4_VALIDATION.md) | Fondasi management (milestone 4): test, performa idle, batas. |
 | [HTTP2_UPSTREAM_VALIDATION.md](HTTP2_UPSTREAM_VALIDATION.md) | Hasil final sesudah fitur H2, pemakaian, backport, seluruh suite, benchmark dan soak H2. |
 | [FIX_VALIDATION.md](FIX_VALIDATION.md) | Bukti penutupan temuan pada putaran sebelum H2: 111 unit, 28 E2E, benchmark dan soak campuran 600 detik. Hasilnya dilanjutkan oleh laporan H2. |
 | [FINDINGS.md](FINDINGS.md) | Kondisi sebelum patch, prasyarat, akar masalah dan rancangan regresi. Status sekarang dicantumkan di awal. |

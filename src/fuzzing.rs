@@ -427,7 +427,7 @@ pub fn request(data: &[u8]) {
     let name = site
         .and_then(|s| s.real_ip_header.as_ref())
         .unwrap_or(&rt.realip.header);
-    let (client, trusted) = rt.realip.resolve(peer, req.headers.get(name));
+    let (client, trusted) = rt.realip.resolve(peer, req.headers.get_all(name));
     if !trusted {
         assert_eq!(client, peer);
     }

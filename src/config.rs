@@ -77,6 +77,9 @@ pub fn is_loopback(addr: &str) -> bool {
 /// Checks on `admin` that `runtime::build` does not make (the admin listener is set up once
 /// at start, outside the reloadable runtime).
 pub fn check_admin(admin: &AdminSection) -> Result<(), String> {
+    if let Some(t) = &admin.tls {
+        check_admin_client_auth(t)?;
+    }
     let Some(m) = &admin.management else {
         return Ok(());
     };
@@ -131,8 +134,188 @@ pub fn check_admin(admin: &AdminSection) -> Result<(), String> {
              allow_insecure_http: true to send credentials unencrypted"
         ));
     }
+    if let Some(p) = &m.public_url
+        && !p.https()
+        && !p.is_loopback()
+        && !m.allow_insecure_http
+    {
+        return Err(format!(
+            "admin.management.public_url {}: http:// sends passwords and session cookies \
+             unencrypted between browsers and the proxy; use https:// (or allow_insecure_http: \
+             true)",
+            p.origin()
+        ));
+    }
+    check_management_real_ip(&m.real_ip).map_err(|e| format!("admin.management.real_ip: {e}"))?;
+    check_audit_export(&m.audit_export)?;
     if let Some(o) = &m.oidc {
         check_oidc(o, m).map_err(|e| format!("admin.management.oidc: {e}"))?;
+    }
+    if m.password_login == PasswordLogin::Off && m.oidc.is_none() {
+        return Err(
+            "admin.management.password_login: false needs oidc: without a provider \
+                    nobody could sign in to the console (API tokens and `conduit manage` \
+                    would still work)"
+                .into(),
+        );
+    }
+    if m.password_login == PasswordLogin::Loopback
+        && m.real_ip.trusted.is_empty()
+        && m.public_url.as_ref().is_some_and(|p| !p.is_loopback())
+    {
+        // A proxy on this host would make every browser behind it look local, and the only
+        // other sign of the proxy, the Host it forwards, is the client's to choose.
+        return Err(
+            "admin.management.password_login: loopback with a public_url needs \
+             real_ip.trusted to list the proxy, so that requests through it are not taken \
+             for local ones"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn check_admin_client_auth(t: &AdminTls) -> Result<(), String> {
+    let Some(ca) = &t.client_ca else {
+        if !t.client_names.is_empty() {
+            return Err("admin.tls.client_names needs client_ca".into());
+        }
+        return Ok(());
+    };
+    crate::tls::read_cas(ca).map_err(|e| format!("admin.tls.client_ca {e}"))?;
+    for n in &t.client_names {
+        if n.trim().is_empty() || n.trim() != n || n.contains(['*', ',']) {
+            return Err(format!(
+                "admin.tls.client_names: {n:?} must be one exact DNS name or URI (no \
+                 wildcards, lists or surrounding spaces)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_audit_export(list: &[AuditExport]) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for x in list {
+        let name = &x.name;
+        let e = |why: String| format!("admin.management.audit_export {name:?}: {why}");
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err(e("name is 1 to 64 of a-z, 0-9, - and _".into()));
+        }
+        if !names.insert(name.as_str()) {
+            return Err(e("name is used twice".into()));
+        }
+        match (&x.file, &x.syslog) {
+            (Some(f), None) => {
+                let path = Path::new(&f.path);
+                if !path.is_absolute() {
+                    return Err(e(format!("file.path {} is not absolute", f.path)));
+                }
+                let dir = path.parent().unwrap_or(Path::new("/"));
+                if !dir.is_dir() {
+                    return Err(e(format!("directory {} does not exist", dir.display())));
+                }
+            }
+            (None, Some(s)) => check_audit_syslog(s).map_err(|w| e(format!("syslog: {w}")))?,
+            _ => return Err(e("give exactly one of file and syslog".into())),
+        }
+    }
+    Ok(())
+}
+
+/// The host and port of a syslog `address`.
+pub fn syslog_host_port(address: &str) -> Result<(String, u16), String> {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .ok_or("address is host:port ([v6]:port)")?;
+        (h, p)
+    } else {
+        address
+            .rsplit_once(':')
+            .filter(|(h, _)| !h.is_empty() && !h.contains(':'))
+            .ok_or("address is host:port ([v6]:port)")?
+    };
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or("address has no valid port")?;
+    Ok((host.to_string(), port))
+}
+
+fn check_audit_syslog(s: &AuditSyslog) -> Result<(), String> {
+    let (host, _) = syslog_host_port(&s.address)?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let tls = s.transport == SyslogTransport::Tls;
+    if !tls && !loopback && !s.allow_insecure {
+        return Err(format!(
+            "{} to {} sends the audit log unencrypted; use transport: tls (or \
+             allow_insecure: true)",
+            if s.transport == SyslogTransport::Udp {
+                "udp"
+            } else {
+                "tcp"
+            },
+            s.address
+        ));
+    }
+    let tls_only = [
+        ("ca", s.ca.is_some()),
+        ("server_name", s.server_name.is_some()),
+        ("client_cert", s.client_cert.is_some()),
+        ("client_key", s.client_key.is_some()),
+    ];
+    if !tls && let Some((k, _)) = tls_only.iter().find(|(_, set)| *set) {
+        return Err(format!("{k} is for transport: tls"));
+    }
+    if s.client_cert.is_some() != s.client_key.is_some() {
+        return Err("client_cert and client_key go together".into());
+    }
+    if let Some(ca) = &s.ca {
+        crate::tls::read_cas(ca).map_err(|e| format!("ca {e}"))?;
+    }
+    if let (Some(cert), Some(key)) = (&s.client_cert, &s.client_key) {
+        let read = |f: &str| std::fs::read(f).map_err(|e| format!("{f}: {e}"));
+        let c = openssl::x509::X509::from_pem(&read(cert)?)
+            .map_err(|e| format!("client_cert {cert}: {e}"))?;
+        let k = openssl::pkey::PKey::private_key_from_pem(&read(key)?)
+            .map_err(|e| format!("client_key {key}: {e}"))?;
+        let public = c
+            .public_key()
+            .map_err(|e| format!("client_cert {cert}: {e}"))?;
+        if !public.public_eq(&k) {
+            return Err(format!(
+                "client_key {key} does not match client_cert {cert}"
+            ));
+        }
+    }
+    if s.app_name.is_empty()
+        || s.app_name.len() > 48
+        || !s.app_name.bytes().all(|b| (33..=126).contains(&b))
+    {
+        return Err("app_name is 1 to 48 printable ASCII characters without spaces".into());
+    }
+    Ok(())
+}
+
+fn check_management_real_ip(r: &ManagementRealIp) -> Result<(), String> {
+    crate::realip::RealIp::new(&r.header, &r.trusted, r.recursive)?;
+    for t in &r.trusted {
+        if crate::realip::Cidr::parse(t).is_ok_and(|c| c.prefix() == 0) {
+            return Err(format!(
+                "trusted {t:?} trusts every address, so any client could name its own address \
+                 (and pass password_login: loopback); list the proxies' addresses"
+            ));
+        }
     }
     Ok(())
 }
@@ -178,8 +361,16 @@ fn check_oidc(o: &OidcSection, m: &ManagementSection) -> Result<(), String> {
             );
         }
     }
-    let cb = o
-        .redirect_url
+    let redirect = match (o.redirect_url.is_empty(), &m.public_url) {
+        (false, _) => o.redirect_url.clone(),
+        (true, Some(p)) => p.callback_url(),
+        (true, None) => {
+            return Err(
+                "redirect_url is required (or admin.management.public_url, which gives it)".into(),
+            );
+        }
+    };
+    let cb = redirect
         .parse::<http::Uri>()
         .map_err(|_| "redirect_url is not a URL".to_string())?;
     if !matches!(cb.scheme_str(), Some("https" | "http")) || cb.host().is_none() {
@@ -187,6 +378,19 @@ fn check_oidc(o: &OidcSection, m: &ManagementSection) -> Result<(), String> {
     }
     if cb.path() != "/api/v1/auth/oidc/callback" || cb.query().is_some() {
         return Err("redirect_url must end in /api/v1/auth/oidc/callback, with no query".into());
+    }
+    if let Some(p) = &m.public_url {
+        let same = match (cb.scheme_str(), cb.authority()) {
+            (Some(scheme), Some(a)) => p.is_origin(&format!("{scheme}://{a}")),
+            _ => false,
+        };
+        if !same {
+            return Err(format!(
+                "redirect_url must be on public_url ({}): the provider sends the browser back \
+                 there, and the sign-in's cookie only goes to the origin that set it",
+                p.origin()
+            ));
+        }
     }
     if o.roles.claim.is_empty() {
         return Err("roles.claim must name a claim".into());
@@ -324,6 +528,9 @@ pub struct AdminSection {
     pub tls: Option<AdminTls>,
     /// Accounts, sessions, configuration revisions and audit. Headless without it.
     pub management: Option<ManagementSection>,
+    /// `Strict-Transport-Security` on responses a browser receives over HTTPS (TLS on this
+    /// listener, or `management.public_url` on `https://`).
+    pub hsts: AdminHsts,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
@@ -331,6 +538,76 @@ pub struct AdminSection {
 pub struct AdminTls {
     pub cert: String,
     pub key: String,
+    /// CA certificates (PEM) for client certificates. Set: every connection must present a
+    /// certificate they sign, or the handshake fails (mutual TLS), so only the reverse proxy
+    /// and the clients given one can reach the listener at all.
+    #[serde(default)]
+    pub client_ca: Option<String>,
+    /// With `client_ca`: accept only certificates naming one of these, as a DNS name or a URI
+    /// (a SPIFFE ID) in the subject alternative names, or as the common name when the
+    /// certificate has neither. Empty: any certificate the CAs sign.
+    #[serde(default)]
+    pub client_names: Vec<String>,
+}
+
+/// `admin.hsts`: a `Strict-Transport-Security` value (`max-age=…`, optionally
+/// `includeSubDomains` and `preload`), or `false` for none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminHsts(pub Option<String>);
+
+impl Default for AdminHsts {
+    fn default() -> Self {
+        AdminHsts(Some("max-age=31536000".into()))
+    }
+}
+
+impl AdminHsts {
+    /// A header value as RFC 6797 defines it: `max-age` once (seconds), `includeSubDomains`
+    /// and `preload` at most once each, nothing else.
+    pub fn parse(v: &str) -> Result<AdminHsts, String> {
+        let e = |why: &str| format!("admin.hsts {v:?}: {why}");
+        let (mut age, mut sub, mut preload) = (None, false, false);
+        for d in v.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            let lower = d.to_ascii_lowercase();
+            if let Some(n) = lower.strip_prefix("max-age=") {
+                let n: u64 = n
+                    .trim_matches('"')
+                    .parse()
+                    .map_err(|_| e("max-age is a number of seconds"))?;
+                if age.replace(n).is_some() {
+                    return Err(e("max-age is given twice"));
+                }
+            } else if lower == "includesubdomains" && !sub {
+                sub = true;
+            } else if lower == "preload" && !preload {
+                preload = true;
+            } else {
+                return Err(e(&format!(
+                    "{d:?} is not max-age=…, includeSubDomains or preload (each once)"
+                )));
+            }
+        }
+        if age.is_none() {
+            return Err(e("max-age=… is required"));
+        }
+        Ok(AdminHsts(Some(v.trim().to_string())))
+    }
+}
+
+impl<'de> Deserialize<'de> for AdminHsts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(false) => Ok(AdminHsts(None)),
+            Raw::Bool(true) => Ok(AdminHsts::default()),
+            Raw::Text(t) => AdminHsts::parse(&t).map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 /// Who may read `/metrics` and `/healthz` once management is on.
@@ -383,6 +660,335 @@ pub struct ManagementSection {
     /// Sign-in through an OpenID Connect provider (Authentik, ZITADEL, …), next to local
     /// accounts.
     pub oidc: Option<OidcSection>,
+    /// Who may sign in with a username and password: `true`, `false` (single sign-on only)
+    /// or `loopback` (only from this host, e.g. through an SSH tunnel).
+    pub password_login: PasswordLogin,
+    /// Where people open the console when a reverse proxy, load balancer or tunnel stands in
+    /// front of the admin listener and speaks to browsers for it (e.g.
+    /// `https://conduit-admin.example.com`). Unset: browsers reach the listener directly.
+    pub public_url: Option<PublicUrl>,
+    /// The client address of requests that come through that proxy.
+    pub real_ip: ManagementRealIp,
+    /// Copies of the audit log for a SIEM or log pipeline: every record, in order, at least
+    /// once, from the database (which stays the record of truth).
+    pub audit_export: Vec<AuditExport>,
+}
+
+/// One destination for the audit log: exactly one of `file` and `syslog`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditExport {
+    /// Names the destination's progress in the database: renaming it starts over.
+    pub name: String,
+    #[serde(default)]
+    pub file: Option<AuditFile>,
+    #[serde(default)]
+    pub syslog: Option<AuditSyslog>,
+}
+
+/// JSON Lines appended to a file, for a log shipper (Fluent Bit, Vector, Filebeat, the
+/// Splunk forwarder…). Rotating it by renaming (logrotate `create`) is noticed.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditFile {
+    /// Absolute path; created owner-only. Its directory must exist.
+    pub path: String,
+}
+
+/// Syslog (RFC 5424) to a collector or a SIEM.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditSyslog {
+    /// `host:port` (an IPv6 address in brackets).
+    pub address: String,
+    #[serde(default)]
+    pub transport: SyslogTransport,
+    /// `tls`: CA certificates (PEM) for the collector instead of the system store.
+    #[serde(default)]
+    pub ca: Option<String>,
+    /// `tls`: the name the collector's certificate must carry; the address's host by default.
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// `tls`: a client certificate and key (PEM) for collectors that require one.
+    #[serde(default)]
+    pub client_cert: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<String>,
+    #[serde(default)]
+    pub facility: SyslogFacility,
+    /// APP-NAME in each message.
+    #[serde(default = "syslog_default_app_name")]
+    pub app_name: String,
+    /// Allow `tcp` or `udp` to an address other than loopback: the audit log (names,
+    /// addresses, what changed) then crosses the network unencrypted.
+    #[serde(default)]
+    pub allow_insecure: bool,
+}
+
+fn syslog_default_app_name() -> String {
+    "conduit".into()
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SyslogTransport {
+    /// RFC 5425: octet-counted messages over TLS.
+    #[default]
+    Tls,
+    /// RFC 6587 octet counting over plain TCP.
+    Tcp,
+    /// RFC 5426: one message per datagram; lost without notice when the network or the
+    /// collector drops it.
+    Udp,
+}
+
+impl SyslogTransport {
+    pub fn name(self) -> &'static str {
+        match self {
+            SyslogTransport::Tls => "tls",
+            SyslogTransport::Tcp => "tcp",
+            SyslogTransport::Udp => "udp",
+        }
+    }
+}
+
+/// Syslog facilities that suit an audit trail.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SyslogFacility {
+    User,
+    Daemon,
+    Auth,
+    #[default]
+    Authpriv,
+    Local0,
+    Local1,
+    Local2,
+    Local3,
+    Local4,
+    Local5,
+    Local6,
+    Local7,
+}
+
+impl SyslogFacility {
+    pub fn code(self) -> u8 {
+        match self {
+            SyslogFacility::User => 1,
+            SyslogFacility::Daemon => 3,
+            SyslogFacility::Auth => 4,
+            SyslogFacility::Authpriv => 10,
+            SyslogFacility::Local0 => 16,
+            SyslogFacility::Local1 => 17,
+            SyslogFacility::Local2 => 18,
+            SyslogFacility::Local3 => 19,
+            SyslogFacility::Local4 => 20,
+            SyslogFacility::Local5 => 21,
+            SyslogFacility::Local6 => 22,
+            SyslogFacility::Local7 => 23,
+        }
+    }
+}
+
+/// The origin browsers use for management behind a reverse proxy: `https://host`, with a
+/// port when it is not the scheme's default, published at the root of the host (the console
+/// lives at `/console/` and the API at `/api/`). State-changing requests from a page there
+/// pass the `Origin` check, its host passes the `Host` check, session cookies get `Secure`
+/// and the `__Host-` name on `https://`, and single sign-on's callback defaults to it.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct PublicUrl {
+    https: bool,
+    /// Lower case; an IPv6 literal keeps its brackets.
+    host: String,
+    /// Only when it is not the scheme's default.
+    port: Option<u16>,
+}
+
+impl TryFrom<String> for PublicUrl {
+    type Error = String;
+    fn try_from(s: String) -> Result<PublicUrl, String> {
+        PublicUrl::parse(&s)
+    }
+}
+
+impl PublicUrl {
+    pub fn parse(s: &str) -> Result<PublicUrl, String> {
+        let e = |why: &str| format!("public_url {s:?}: {why}");
+        if s.contains('#') {
+            return Err(e("must not have a fragment"));
+        }
+        let u: http::Uri = s.parse().map_err(|_| {
+            e("is not a URL (write an internationalised host name in its xn-- form)")
+        })?;
+        let https = match u.scheme_str() {
+            Some(x) if x.eq_ignore_ascii_case("https") => true,
+            Some(x) if x.eq_ignore_ascii_case("http") => false,
+            _ => return Err(e("must start with https://")),
+        };
+        let authority = u.authority().ok_or_else(|| e("has no host"))?;
+        if authority.as_str().contains('@') {
+            return Err(e("must not hold a user name or password"));
+        }
+        let host = authority.host().to_ascii_lowercase();
+        if host.is_empty() || host == "[]" {
+            return Err(e("has no host"));
+        }
+        if u.query().is_some() {
+            return Err(e("must not have a query"));
+        }
+        if !matches!(u.path(), "" | "/") {
+            return Err(e(
+                "must be the root of a host: the console lives at /console/ and the API at \
+                 /api/, so the proxy must publish the admin listener at a host's root, not \
+                 under a path",
+            ));
+        }
+        let default = if https { 443 } else { 80 };
+        let port = match authority.port() {
+            Some(p) => Some(p.as_u16()).filter(|p| *p != default),
+            None if authority.as_str().ends_with(':') => return Err(e("has an empty port")),
+            None => None,
+        };
+        Ok(PublicUrl { https, host, port })
+    }
+
+    pub fn https(&self) -> bool {
+        self.https
+    }
+
+    /// The host, lower case (an IPv6 literal in brackets).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn default_port(&self) -> u16 {
+        if self.https { 443 } else { 80 }
+    }
+
+    /// `https://host[:port]`, as browsers send it in `Origin`.
+    pub fn origin(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        match self.port {
+            Some(p) => format!("{scheme}://{}:{p}", self.host),
+            None => format!("{scheme}://{}", self.host),
+        }
+    }
+
+    /// Single sign-on's callback on this origin.
+    pub fn callback_url(&self) -> String {
+        format!("{}/api/v1/auth/oidc/callback", self.origin())
+    }
+
+    /// Whether an `Origin` header is this origin.
+    pub fn is_origin(&self, origin: &str) -> bool {
+        PublicUrl::parse(origin.trim()).is_ok_and(|o| o == *self)
+    }
+
+    /// Whether a `Host` header names this host and port.
+    pub fn is_host(&self, host_header: &str) -> bool {
+        let h = host_header.trim();
+        let (name, port) = if h.starts_with('[') {
+            match h.split_once(']') {
+                Some((n, rest)) => (format!("{n}]"), rest.strip_prefix(':')),
+                None => return false,
+            }
+        } else {
+            match h.rsplit_once(':') {
+                Some((n, p)) => (n.to_string(), Some(p)),
+                None => (h.to_string(), None),
+            }
+        };
+        let port = match port {
+            None => self.default_port(),
+            Some(p) => match p.parse::<u16>() {
+                Ok(p) => p,
+                Err(_) => return false,
+            },
+        };
+        name.eq_ignore_ascii_case(&self.host) && port == self.port.unwrap_or(self.default_port())
+    }
+
+    /// Whether the host is this machine (`localhost` or a loopback address).
+    pub fn is_loopback(&self) -> bool {
+        let h = self.host.trim_start_matches('[').trim_end_matches(']');
+        h == "localhost"
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+/// The client address of management requests that come through a reverse proxy, read as
+/// the proxy's own `real_ip` reads it: from `header`, only when the connection comes from a
+/// `trusted` address. It is what the audit log records, what sign-in throttling counts and
+/// what `password_login: loopback` checks. With nothing trusted, the connection's address is
+/// the client's and the header is ignored.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ManagementRealIp {
+    /// The header the proxy adds; `X-Forwarded-For` (what nginx, HAProxy, Traefik, Caddy and
+    /// cloudflared send) by default.
+    pub header: String,
+    /// The proxies' addresses: CIDRs, or `cloudflare` for Cloudflare's published ranges.
+    pub trusted: Vec<String>,
+    /// Walk a comma-separated header from the right, skipping trusted addresses, so a chain
+    /// of proxies reports the first address none of them is.
+    pub recursive: bool,
+}
+
+impl Default for ManagementRealIp {
+    fn default() -> Self {
+        ManagementRealIp {
+            header: "X-Forwarded-For".into(),
+            trusted: Vec::new(),
+            recursive: true,
+        }
+    }
+}
+
+/// Password sign-in to management: the console's form and `POST /api/v1/auth/login`, and the
+/// sessions it creates. API tokens, single sign-on and `conduit manage` are never affected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PasswordLogin {
+    #[default]
+    On,
+    /// Only from a loopback address (an SSH tunnel to the admin listener): everyone else signs
+    /// in through the provider, and a password stays as the way in when it is down.
+    Loopback,
+    /// Never; single sign-on only. Local accounts are kept for when it is turned on again.
+    Off,
+}
+
+impl PasswordLogin {
+    /// Whether a client at `ip` may sign in with a password or use such a session.
+    pub fn allows(self, ip: &str) -> bool {
+        match self {
+            PasswordLogin::On => true,
+            PasswordLogin::Off => false,
+            PasswordLogin::Loopback => ip
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|a| a.to_canonical().is_loopback()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PasswordLogin {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Word(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(PasswordLogin::On),
+            Raw::Bool(false) => Ok(PasswordLogin::Off),
+            Raw::Word(w) if w == "loopback" => Ok(PasswordLogin::Loopback),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!(
+                "password_login is true, false or loopback, not {w:?}"
+            ))),
+        }
+    }
 }
 
 /// An OpenID Connect provider for management sign-in: Authorization Code with PKCE; the ID
@@ -400,7 +1006,9 @@ pub struct OidcSection {
     #[serde(default)]
     pub client_auth: OidcClientAuth,
     /// This listener's callback, registered at the provider exactly:
-    /// `https://<admin host>/api/v1/auth/oidc/callback`.
+    /// `https://<admin host>/api/v1/auth/oidc/callback`. Defaults to the callback on
+    /// `public_url` when that is set.
+    #[serde(default)]
     pub redirect_url: String,
     /// Requested scopes; `openid` is always added.
     #[serde(default = "oidc_default_scopes")]
@@ -484,6 +1092,10 @@ impl Default for ManagementSection {
             allowed_hosts: Vec::new(),
             console: false,
             oidc: None,
+            password_login: PasswordLogin::On,
+            public_url: None,
+            real_ip: ManagementRealIp::default(),
+            audit_export: Vec::new(),
         }
     }
 }
@@ -1681,6 +2293,289 @@ pub struct FileConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_hsts_values() {
+        let a: AdminSection = yaml("listen: \"127.0.0.1:9180\"").unwrap();
+        assert_eq!(a.hsts.0.as_deref(), Some("max-age=31536000"));
+        let a: AdminSection = yaml("hsts: false").unwrap();
+        assert_eq!(a.hsts.0, None);
+        let a: AdminSection =
+            yaml("hsts: \"max-age=63072000; includeSubDomains; preload\"").unwrap();
+        assert_eq!(
+            a.hsts.0.as_deref(),
+            Some("max-age=63072000; includeSubDomains; preload")
+        );
+        for (bad, why) in [
+            ("includeSubDomains", "max-age=… is required"),
+            ("max-age=year", "number of seconds"),
+            ("max-age=1; max-age=2", "twice"),
+            ("max-age=1; preload; preload", "each once"),
+            ("max-age=1; report-uri=x", "is not max-age"),
+        ] {
+            let e = yaml::<AdminSection>(&format!("hsts: \"{bad}\"")).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn public_url_is_an_origin_at_a_host_root() {
+        let p = PublicUrl::parse("HTTPS://Conduit-Admin.Example.com/").unwrap();
+        assert_eq!(p.origin(), "https://conduit-admin.example.com");
+        assert_eq!(
+            p.callback_url(),
+            "https://conduit-admin.example.com/api/v1/auth/oidc/callback"
+        );
+        // The scheme's default port is the same origin; another is not.
+        assert_eq!(
+            PublicUrl::parse("https://conduit-admin.example.com:443").unwrap(),
+            p
+        );
+        let other = PublicUrl::parse("https://conduit-admin.example.com:8443").unwrap();
+        assert_eq!(other.origin(), "https://conduit-admin.example.com:8443");
+        assert_ne!(other, p);
+        let v6 = PublicUrl::parse("https://[2001:db8::1]:8443").unwrap();
+        assert_eq!(v6.origin(), "https://[2001:db8::1]:8443");
+        assert!(v6.is_host("[2001:DB8::1]:8443") && !v6.is_host("[2001:db8::1]"));
+        for (bad, why) in [
+            ("conduit-admin.example.com", "https://"),
+            ("ftp://conduit-admin.example.com", "https://"),
+            ("https://", "not a URL"),
+            ("https://conduit-admin.example.com/admin", "root of a host"),
+            ("https://conduit-admin.example.com/?a=1", "query"),
+            ("https://conduit-admin.example.com/#top", "fragment"),
+            ("https://ops:secret@conduit-admin.example.com", "user name"),
+            ("https://conduit-admin.example.com:", "empty port"),
+            ("https://bücher.example", "xn--"),
+        ] {
+            let e = PublicUrl::parse(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn public_url_matches_origin_and_host_headers() {
+        let p = PublicUrl::parse("https://conduit-admin.example.com").unwrap();
+        assert!(p.is_origin("https://conduit-admin.example.com"));
+        assert!(p.is_origin("https://Conduit-Admin.example.com:443"));
+        for o in [
+            "http://conduit-admin.example.com",
+            "https://conduit-admin.example.com:8443",
+            "https://evil.example.com",
+            "https://conduit-admin.example.com.evil.example",
+            "null",
+            "",
+        ] {
+            assert!(!p.is_origin(o), "{o}");
+        }
+        assert!(p.is_host("conduit-admin.example.com"));
+        assert!(p.is_host("CONDUIT-ADMIN.example.com:443"));
+        for h in [
+            "conduit-admin.example.com:80",
+            "conduit-admin.example.com:9180",
+            "127.0.0.1:9180",
+            "conduit-admin.example.com:x",
+            "",
+        ] {
+            assert!(!p.is_host(h), "{h}");
+        }
+        assert!(!p.is_loopback());
+        assert!(
+            PublicUrl::parse("http://localhost:8080")
+                .unwrap()
+                .is_loopback()
+        );
+        assert!(
+            PublicUrl::parse("http://127.0.0.1:8080")
+                .unwrap()
+                .is_loopback()
+        );
+    }
+
+    #[cfg(feature = "management")]
+    fn admin_with(extra: &str) -> Result<(), String> {
+        let text =
+            format!("listen: \"127.0.0.1:9180\"\nmanagement:\n  database: /tmp/m.db\n{extra}");
+        let admin: AdminSection = yaml(&text)?;
+        check_admin(&admin)
+    }
+
+    #[cfg(feature = "management")]
+    #[test]
+    fn audit_export_is_checked() {
+        let tmp = std::env::temp_dir().display().to_string();
+        admin_with(&format!(
+            "  audit_export:\n\
+             \x20   - name: siem\n\
+             \x20     syslog: {{ address: \"siem.example:6514\", facility: local4 }}\n\
+             \x20   - name: archive\n\
+             \x20     file: {{ path: {tmp}/conduit-audit.jsonl }}\n\
+             \x20   - name: relay\n\
+             \x20     syslog: {{ address: \"[::1]:514\", transport: udp }}\n"
+        ))
+        .unwrap();
+        let one = |x: &str| admin_with(&format!("  audit_export:\n    - {x}\n"));
+        for (bad, why) in [
+            ("{ name: Siem, file: { path: /tmp/a } }", "name is 1 to 64"),
+            ("{ name: siem }", "exactly one of file and syslog"),
+            (
+                "{ name: siem, file: { path: audit.jsonl } }",
+                "not absolute",
+            ),
+            (
+                "{ name: siem, file: { path: /nowhere/at/all/a } }",
+                "does not exist",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"siem.example:514\", transport: tcp } }",
+                "unencrypted",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"10.1.2.3:514\", transport: udp } }",
+                "unencrypted",
+            ),
+            (
+                "{ name: siem, syslog: { address: siem.example } }",
+                "host:port",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"siem.example:0\" } }",
+                "port",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"127.0.0.1:514\", transport: tcp, ca: /x } }",
+                "ca is for transport: tls",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"siem.example:6514\", client_cert: /x } }",
+                "go together",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"siem.example:6514\", ca: /nowhere.pem } }",
+                "ca ",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"siem.example:6514\", app_name: \"a b\" } }",
+                "app_name",
+            ),
+            (
+                "{ name: siem, syslog: { address: \"siem.example:6514\", facility: kern } }",
+                "unknown variant",
+            ),
+        ] {
+            let e = one(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        // Plain TCP across the network is an explicit choice.
+        one("{ name: siem, syslog: { address: \"10.1.2.3:514\", transport: tcp, allow_insecure: true } }")
+            .unwrap();
+        let e = admin_with(
+            "  audit_export:\n    - { name: a, file: { path: /tmp/a } }\n    - { name: a, file: { path: /tmp/b } }\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("used twice"), "{e}");
+    }
+
+    #[cfg(feature = "management")]
+    #[test]
+    fn management_behind_a_proxy_is_checked() {
+        admin_with("  public_url: https://conduit-admin.example.com\n").unwrap();
+        // A typo is refused when the file is read, with the reason.
+        let e =
+            admin_with("  public_url: https://conduit-admin.example.com/console/\n").unwrap_err();
+        assert!(e.contains("root of a host"), "{e}");
+        // Plain HTTP between browsers and the proxy needs the same opt-in as on the listener.
+        let e = admin_with("  public_url: http://conduit-admin.example.com\n").unwrap_err();
+        assert!(e.contains("unencrypted"), "{e}");
+        admin_with("  public_url: http://conduit-admin.example.com\n  allow_insecure_http: true\n")
+            .unwrap();
+        admin_with("  public_url: http://localhost:8080\n").unwrap();
+
+        // Loopback-only password sign-in behind a public URL must know the proxy.
+        let e = admin_with(
+            "  public_url: https://conduit-admin.example.com\n  password_login: loopback\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("needs real_ip.trusted"), "{e}");
+        admin_with(
+            "  public_url: https://conduit-admin.example.com\n  password_login: loopback\n  real_ip: { trusted: [127.0.0.1/32] }\n",
+        )
+        .unwrap();
+        admin_with("  public_url: http://localhost:8080\n  password_login: loopback\n").unwrap();
+        admin_with("  real_ip: { trusted: [127.0.0.1/32, 10.0.0.0/8, \"::1\", cloudflare] }\n")
+            .unwrap();
+        for (bad, why) in [
+            (
+                "  real_ip: { trusted: [0.0.0.0/0] }\n",
+                "trusts every address",
+            ),
+            (
+                "  real_ip: { trusted: [\"::/0\"] }\n",
+                "trusts every address",
+            ),
+            ("  real_ip: { trusted: [10.0.0.0/40] }\n", "invalid prefix"),
+            (
+                "  real_ip: { trusted: [proxy.example] }\n",
+                "invalid address",
+            ),
+            (
+                "  real_ip: { header: \"bad header\", trusted: [127.0.0.1] }\n",
+                "header",
+            ),
+            (
+                "  real_ip: { trusted: [127.0.0.1], hops: 2 }\n",
+                "unknown field",
+            ),
+        ] {
+            let e = admin_with(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let r: ManagementRealIp = yaml("trusted: [127.0.0.1]").unwrap();
+        assert_eq!((r.header.as_str(), r.recursive), ("X-Forwarded-For", true));
+    }
+
+    #[cfg(feature = "management")]
+    #[test]
+    fn single_sign_on_callback_follows_the_public_url() {
+        let oidc = "  oidc:\n    issuer: https://id.example.com\n    client_id: conduit\n    client_secret: s\n    roles: { claim: groups, admin: [ops] }\n";
+        // Without a public URL the callback must be given.
+        let e = admin_with(oidc).unwrap_err();
+        assert!(e.contains("redirect_url is required"), "{e}");
+        // With one, it defaults to the callback there.
+        admin_with(&format!(
+            "  public_url: https://conduit-admin.example.com\n{oidc}"
+        ))
+        .unwrap();
+        admin_with(&format!(
+            "  public_url: https://conduit-admin.example.com\n{oidc}    redirect_url: https://conduit-admin.example.com:443/api/v1/auth/oidc/callback\n"
+        ))
+        .unwrap();
+        // Given elsewhere, the sign-in could never finish: the binding cookie stays behind.
+        let e = admin_with(&format!(
+            "  public_url: https://conduit-admin.example.com\n{oidc}    redirect_url: https://other.example.com/api/v1/auth/oidc/callback\n"
+        ))
+        .unwrap_err();
+        assert!(e.contains("must be on public_url"), "{e}");
+    }
+
+    #[test]
+    fn password_login_by_address() {
+        use PasswordLogin::*;
+        for ip in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
+            assert!(Loopback.allows(ip), "{ip}");
+        }
+        for ip in [
+            "10.0.0.5",
+            "192.168.1.2",
+            "2001:db8::1",
+            "::ffff:10.0.0.5",
+            "",
+            "nonsense",
+        ] {
+            assert!(!Loopback.allows(ip), "{ip}");
+        }
+        assert!(On.allows("203.0.113.9") && !Off.allows("127.0.0.1"));
+    }
 
     #[test]
     fn minimal_config() {

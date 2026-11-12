@@ -298,9 +298,27 @@ fn request(
     headers: &[(&str, &str)],
     body: Option<&Value>,
 ) -> Resp {
+    via(
+        port,
+        &format!("127.0.0.1:{port}"),
+        method,
+        path,
+        headers,
+        body,
+    )
+}
+
+/// A request with the `Host` a browser used: through a reverse proxy, the public name.
+fn via(
+    port: u16,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Resp {
     let body = body.map(|b| b.to_string()).unwrap_or_default();
-    let mut req =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -470,6 +488,8 @@ fn first_admin_login_session_and_logout() {
     let a = env.admin;
     let s = request(a, "GET", "/api/v1/auth/session", &[], None).json();
     assert_eq!(s["setup_required"], true);
+    // The sign-in screen shows the running version.
+    assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
     let r = request(
         a,
         "POST",
@@ -2216,6 +2236,119 @@ fn who(admin: u16, cookie: &str) -> Value {
 }
 
 #[test]
+fn password_sign_in_can_be_turned_off_or_limited_to_loopback() {
+    let idp = idp::Idp::start();
+    // Password sign-in on: a password session and an API token exist.
+    let mut env = Env::new("pwlogin", "");
+    let admin = env.admin;
+    let oidc = oidc_extra(&idp, admin, "");
+    std::fs::write(&env.cfg, env.config(&oidc, &site("alpha", "alpha"))).unwrap();
+    env.add_user("root", "admin", ADMIN_PW);
+    env.start();
+    let before = Browser::login(admin, "root", ADMIN_PW);
+    assert_eq!(before.get("/api/v1/status").status, 200);
+    let (ok, token, err) = env.manage(
+        &["token", "create", "--name", "ci", "--role", "viewer"],
+        None,
+    );
+    assert!(ok, "{err}");
+    let token = token.trim().to_string();
+
+    // Single sign-on only.
+    env.stop();
+    let off = format!("    password_login: false\n{oidc}");
+    std::fs::write(&env.cfg, env.config(&off, &site("alpha", "alpha"))).unwrap();
+    env.start();
+    let anon = request(admin, "GET", "/api/v1/auth/session", &[], None).json();
+    assert_eq!(
+        (
+            anon["authenticated"].as_bool(),
+            anon["password_login"].as_bool()
+        ),
+        (Some(false), Some(false))
+    );
+    let r = request(
+        admin,
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(&json!({"username": "root", "password": ADMIN_PW})),
+    );
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"]["code"], "password_login_disabled");
+    // A password session from before counts no more, here or on /status.
+    assert_eq!(before.get("/api/v1/status").status, 401);
+    assert_eq!(before.get("/status").status, 401);
+    assert_eq!(
+        before.get("/api/v1/auth/session").json()["authenticated"],
+        false
+    );
+    // Tokens and single sign-on are not affected.
+    assert_eq!(
+        bearer(admin, "GET", "/api/v1/status", &token, None, &[]).status,
+        200
+    );
+    let alice =
+        json!({ "sub": "u-alice", "preferred_username": "alice", "groups": ["conduit-admins"] });
+    let (cb, _, _) = sso(admin, &idp, alice);
+    let cookie = sso_session(&cb);
+    assert_eq!(who(admin, &cookie)["role"], "admin");
+    // The refused attempt is in the audit log.
+    let audit = request(
+        admin,
+        "GET",
+        "/api/v1/audit?action=auth.login&outcome=denied",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .json();
+    assert!(
+        audit["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["detail"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("password sign-in"))),
+        "{audit}"
+    );
+    env.stop();
+
+    // Turning it off without a provider, or a value conduit does not know, is refused.
+    let check = |text: String| {
+        std::fs::write(&env.cfg, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .args(["check", "-c"])
+            .arg(&env.cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let (ok, err) = check(env.config("    password_login: false\n", &site("alpha", "alpha")));
+    assert!(
+        !ok && err.contains("password_login: false needs oidc"),
+        "{err}"
+    );
+    let (ok, err) = check(env.config("    password_login: sometimes\n", &site("alpha", "alpha")));
+    assert!(!ok && err.contains("true, false or loopback"), "{err}");
+
+    // Loopback only: this test's client is on loopback, so the form works (and is offered).
+    std::fs::write(
+        &env.cfg,
+        env.config("    password_login: loopback\n", &site("alpha", "alpha")),
+    )
+    .unwrap();
+    env.start();
+    let anon = request(admin, "GET", "/api/v1/auth/session", &[], None).json();
+    assert_eq!(anon["password_login"], true);
+    let b = Browser::login(admin, "root", ADMIN_PW);
+    assert_eq!(b.get("/api/v1/status").status, 200);
+}
+
+#[test]
 fn single_sign_on_roles_bindings_and_refusals() {
     let idp = idp::Idp::start();
     let env = sso_env("sso", &idp, "      provider_logout: true\n");
@@ -2697,4 +2830,815 @@ fn structured_edits_keep_comments_unknown_keys_and_secrets() {
     assert!(file.starts_with("# managed by the e2e test\n") && file.contains(ops_hash()));
     let audit = b.get("/api/v1/audit?action=config.apply&outcome=ok").json();
     assert!(audit["audit"].as_array().unwrap().len() >= 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Behind a reverse proxy that speaks HTTPS to browsers (nginx, Traefik, Cloudflare Tunnel…)
+
+const PUBLIC_HOST: &str = "conduit-admin.example.com";
+const PUBLIC_ORIGIN: &str = "https://conduit-admin.example.com";
+
+/// What the proxy in front adds: the browser's address. The test client connects from
+/// 127.0.0.1, which plays the proxy.
+fn behind_proxy(name: &str, more: &str) -> Env {
+    let mut env = Env::new(
+        name,
+        &format!(
+            "    public_url: {PUBLIC_ORIGIN}\n    real_ip: {{ trusted: [127.0.0.1/32] }}\n{more}"
+        ),
+    );
+    env.add_user("root", "admin", ADMIN_PW);
+    env.start();
+    env
+}
+
+fn audit_ips(port: u16, host: &str, cookie: &str, query: &str) -> Vec<String> {
+    let r = via(
+        port,
+        host,
+        "GET",
+        &format!("/api/v1/audit?{query}"),
+        &[("Cookie", cookie)],
+        None,
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["client_ip"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn management_works_behind_a_tls_terminating_proxy() {
+    let console = if cfg!(feature = "console") {
+        "    console: true\n"
+    } else {
+        ""
+    };
+    let env = behind_proxy("proxy", console);
+    let a = env.admin;
+    let login = json!({"username": "root", "password": ADMIN_PW});
+    let from = |ip: &'static str| [("Origin", PUBLIC_ORIGIN), ("X-Forwarded-For", ip)];
+
+    // Signing in on the public URL: the browser speaks HTTPS to the proxy, so the session
+    // cookie is Secure and host-bound even though the hop to conduit is plain HTTP.
+    let r = via(
+        a,
+        PUBLIC_HOST,
+        "POST",
+        "/api/v1/auth/login",
+        &from("203.0.113.7"),
+        Some(&login),
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let set = r.headers["set-cookie"].clone();
+    assert!(
+        set.starts_with("__Host-conduit_session=")
+            && set.contains("; Secure")
+            && set.contains("Path=/")
+            && !set.contains("Domain"),
+        "{set}"
+    );
+    let cookie = set.split(';').next().unwrap().to_string();
+    let csrf = r.json()["csrf_token"].as_str().unwrap().to_string();
+    // The browser is on HTTPS there: it is told to stay on it. Not on plain HTTP directly.
+    assert_eq!(
+        r.headers
+            .get("strict-transport-security")
+            .map(String::as_str),
+        Some("max-age=31536000")
+    );
+    let plain_http = request(a, "GET", "/api/v1/auth/session", &[], None);
+    assert!(!plain_http.headers.contains_key("strict-transport-security"));
+    let session = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        "/api/v1/auth/session",
+        &[("Cookie", &cookie)],
+        None,
+    );
+    assert_eq!(session.json()["authenticated"], true);
+    // The cookie is only read under the name the browser can hold on that origin.
+    let plain = cookie.replacen("__Host-conduit_session", "conduit_session", 1);
+    let wrong = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        "/api/v1/auth/session",
+        &[("Cookie", &plain)],
+        None,
+    );
+    assert_eq!(wrong.json()["authenticated"], false);
+
+    // A page anywhere else is refused, whatever it claims to be.
+    for bad in [
+        "https://evil.example.com",
+        "http://conduit-admin.example.com",
+        "https://conduit-admin.example.com:8443",
+        "https://conduit-admin.example.com.evil.example",
+        "null",
+    ] {
+        let r = via(
+            a,
+            PUBLIC_HOST,
+            "POST",
+            "/api/v1/auth/logout",
+            &[
+                ("Cookie", &cookie),
+                ("X-CSRF-Token", &csrf),
+                ("Origin", bad),
+            ],
+            Some(&json!({})),
+        );
+        assert_eq!(
+            (r.status, r.json()["error"]["code"].as_str()),
+            (403, Some("cross_origin")),
+            "{bad}"
+        );
+    }
+    // A proxy that rewrites Host is named as the problem, with the fix.
+    let r = via(
+        a,
+        &format!("127.0.0.1:{a}"),
+        "POST",
+        "/api/v1/auth/login",
+        &[("Origin", PUBLIC_ORIGIN)],
+        Some(&login),
+    );
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"]["code"], "proxy_host_rewritten");
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("proxy_set_header Host $host")
+    );
+    // Other names are still refused before anything else (DNS rebinding).
+    assert_eq!(
+        via(
+            a,
+            "evil.example.com",
+            "GET",
+            "/api/v1/auth/session",
+            &[],
+            None
+        )
+        .status,
+        421
+    );
+    #[cfg(feature = "console")]
+    assert_eq!(
+        via(a, PUBLIC_HOST, "GET", "/console/", &[], None).status,
+        200
+    );
+
+    // Failures count against the browser's address, not the proxy's, so one client
+    // guessing passwords is held back alone.
+    let wrong_pw = |user: &str| json!({"username": user, "password": "not the password"});
+    let mut held = false;
+    for i in 0..40 {
+        let user = format!("nobody{i}");
+        let r = via(
+            a,
+            PUBLIC_HOST,
+            "POST",
+            "/api/v1/auth/login",
+            &from("198.51.100.4"),
+            Some(&wrong_pw(&user)),
+        );
+        if r.status == 429 {
+            held = true;
+            break;
+        }
+        assert_eq!(r.status, 401);
+    }
+    assert!(held, "repeated failures from one address are throttled");
+    let other = via(
+        a,
+        PUBLIC_HOST,
+        "POST",
+        "/api/v1/auth/login",
+        &from("198.51.100.5"),
+        Some(&wrong_pw("somebody")),
+    );
+    assert_eq!(other.status, 401, "another client is not held back");
+    // A line the client sent itself, in front of the proxy's, is not believed.
+    let r = via(
+        a,
+        PUBLIC_HOST,
+        "POST",
+        "/api/v1/auth/login",
+        &[
+            ("Origin", PUBLIC_ORIGIN),
+            ("X-Forwarded-For", "127.0.0.1"),
+            ("X-Forwarded-For", "192.0.2.44"),
+        ],
+        Some(&wrong_pw("spoofer")),
+    );
+    assert_eq!(r.status, 401);
+
+    // Directly on the listener (an SSH tunnel to it) everything works as before.
+    let direct = Browser::login(a, "root", ADMIN_PW);
+    assert!(
+        direct.cookie.starts_with("conduit_session="),
+        "{}",
+        direct.cookie
+    );
+    let ok = request(
+        a,
+        "POST",
+        "/api/v1/auth/logout",
+        &[
+            ("Cookie", &direct.cookie),
+            ("X-CSRF-Token", &direct.csrf),
+            ("Origin", &format!("http://127.0.0.1:{a}")),
+        ],
+        Some(&json!({})),
+    );
+    assert_eq!(ok.status, 200);
+
+    // The audit log names each browser, never the proxy.
+    let ips = audit_ips(a, PUBLIC_HOST, &cookie, "action=auth.login&limit=200");
+    for ip in [
+        "203.0.113.7",
+        "198.51.100.4",
+        "198.51.100.5",
+        "192.0.2.44",
+        "127.0.0.1",
+    ] {
+        assert!(ips.iter().any(|x| x == ip), "{ip} in {ips:?}");
+    }
+
+    // Signing out on the public URL clears the cookie it set.
+    let out = via(
+        a,
+        PUBLIC_HOST,
+        "POST",
+        "/api/v1/auth/logout",
+        &[
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &csrf),
+            ("Origin", PUBLIC_ORIGIN),
+        ],
+        Some(&json!({})),
+    );
+    assert_eq!(out.status, 200);
+    let cleared = &out.headers["set-cookie"];
+    assert!(
+        cleared.starts_with("__Host-conduit_session=;")
+            && cleared.contains("Max-Age=0")
+            && cleared.contains("Secure"),
+        "{cleared}"
+    );
+}
+
+#[test]
+fn password_login_loopback_holds_behind_a_proxy() {
+    let env = behind_proxy("proxyloop", "    password_login: loopback\n");
+    let a = env.admin;
+    let login = json!({"username": "root", "password": ADMIN_PW});
+    // From the internet, through the proxy: refused, and the form is not offered.
+    let r = via(
+        a,
+        PUBLIC_HOST,
+        "POST",
+        "/api/v1/auth/login",
+        &[
+            ("Origin", PUBLIC_ORIGIN),
+            ("X-Forwarded-For", "203.0.113.7"),
+        ],
+        Some(&login),
+    );
+    assert_eq!(r.json()["error"]["code"], "password_login_disabled");
+    let anon = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        "/api/v1/auth/session",
+        &[("X-Forwarded-For", "203.0.113.7")],
+        None,
+    );
+    assert_eq!(anon.json()["password_login"], false);
+    // A proxy that reports no address (or a client claiming loopback) gains nothing: a
+    // request addressed to the public URL is never this machine's.
+    for xff in [None, Some("127.0.0.1")] {
+        let mut h = vec![("Origin", PUBLIC_ORIGIN)];
+        if let Some(x) = xff {
+            h.push(("X-Forwarded-For", x));
+        }
+        let r = via(
+            a,
+            PUBLIC_HOST,
+            "POST",
+            "/api/v1/auth/login",
+            &h,
+            Some(&login),
+        );
+        assert_eq!(
+            r.json()["error"]["code"],
+            "password_login_disabled",
+            "{xff:?}"
+        );
+    }
+    // The way in when the provider is down: an SSH tunnel straight to the listener.
+    let b = Browser::login(a, "root", ADMIN_PW);
+    assert_eq!(b.get("/api/v1/status").status, 200);
+    // That session is no good from the public side, even under the cookie name used there.
+    let value = b.cookie.strip_prefix("conduit_session=").unwrap();
+    let r = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        "/api/v1/status",
+        &[("Cookie", &format!("__Host-conduit_session={value}"))],
+        None,
+    );
+    assert_eq!(r.status, 401);
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("password_login"),
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+}
+
+/// A sign-in request with `X-Forwarded-For` lines given as raw bytes (a proxy such as nginx
+/// passes on bytes a client wrote that are not text).
+fn login_raw(port: u16, host: &str, xff: &[&[u8]], password: &str) -> Resp {
+    let body = json!({"username": "root", "password": password}).to_string();
+    let mut req = format!(
+        "POST /api/v1/auth/login HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    for line in xff {
+        req.extend_from_slice(b"X-Forwarded-For: ");
+        req.extend_from_slice(line);
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(body.as_bytes());
+    raw_bytes(port, &req)
+}
+
+#[test]
+fn password_login_loopback_is_not_spoofed_through_a_proxy() {
+    // The proxy is on this host (127.0.0.1, trusted) and passes on the client's Host, as
+    // nginx does when conduit is its default server: an internet client chooses Host and the
+    // start of X-Forwarded-For, and the proxy appends the address it saw.
+    let env = behind_proxy("proxyspoof", "    password_login: loopback\n");
+    let a = env.admin;
+    let refused = |r: &Resp, what: &str| {
+        assert_eq!(
+            r.json()["error"]["code"],
+            "password_login_disabled",
+            "{what}: {} {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+        );
+    };
+    let local = format!("127.0.0.1:{a}");
+    let other_port = format!("{PUBLIC_HOST}:444");
+    for host in [
+        local.as_str(),
+        "localhost",
+        other_port.as_str(),
+        PUBLIC_HOST,
+    ] {
+        // Bytes that are not text before the proxy's entry do not hide it.
+        refused(
+            &login_raw(a, host, &[b"\x80\xff, 203.0.113.7"], ADMIN_PW),
+            &format!("{host}: obs-text then the proxy's entry"),
+        );
+        refused(
+            &login_raw(a, host, &[b"\x80", b"203.0.113.7"], ADMIN_PW),
+            &format!("{host}: an unreadable line of its own"),
+        );
+        refused(
+            &login_raw(a, host, &[b"127.0.0.1, 203.0.113.7"], ADMIN_PW),
+            &format!("{host}: a client claiming loopback"),
+        );
+        // A header with nothing usable at its end: the client's address is unknown.
+        refused(
+            &login_raw(a, host, &[b"\x80"], ADMIN_PW),
+            &format!("{host}: unreadable only"),
+        );
+        // A proxy that passes the client's header on unchanged names only "proxies".
+        refused(
+            &login_raw(a, host, &[b"127.0.0.1"], ADMIN_PW),
+            &format!("{host}: a trusted address only"),
+        );
+    }
+    // Without a header, Host must name this machine too: the public name on another port
+    // (accepted as a Host) is not a tunnel.
+    refused(
+        &login_raw(a, &other_port, &[], ADMIN_PW),
+        "public host, port 444",
+    );
+    // The tunnel still works: no header, Host on loopback.
+    let b = Browser::login(a, "root", ADMIN_PW);
+    // And the audit log names the client the proxy saw, not the proxy.
+    let r = login_raw(a, PUBLIC_HOST, &[b"\x80, 203.0.113.9"], "not the password");
+    assert_eq!(r.json()["error"]["code"], "password_login_disabled");
+    let ips = audit_ips(a, &local, &b.cookie, "action=auth.login");
+    assert!(ips.iter().any(|x| x == "203.0.113.9"), "{ips:?}");
+    assert!(ips.iter().any(|x| x == "203.0.113.7"), "{ips:?}");
+}
+
+#[test]
+fn real_ip_is_only_read_from_trusted_proxies() {
+    // The proxy is elsewhere: this client (127.0.0.1) is not it, so its header is ignored.
+    let mut env = Env::new("proxyuntrusted", "    real_ip: { trusted: [10.0.0.0/8] }\n");
+    env.add_user("root", "admin", ADMIN_PW);
+    env.start();
+    let a = env.admin;
+    let r = request(
+        a,
+        "POST",
+        "/api/v1/auth/login",
+        &[("X-Forwarded-For", "203.0.113.99")],
+        Some(&json!({"username": "root", "password": "not the password"})),
+    );
+    assert_eq!(r.status, 401);
+    let b = Browser::login(a, "root", ADMIN_PW);
+    let ips = audit_ips(a, &format!("127.0.0.1:{a}"), &b.cookie, "action=auth.login");
+    assert!(!ips.iter().any(|x| x == "203.0.113.99"), "{ips:?}");
+    assert!(ips.iter().all(|x| x == "127.0.0.1"), "{ips:?}");
+}
+
+#[test]
+fn single_sign_on_through_the_public_url() {
+    let idp = idp::Idp::start();
+    let mut env = Env::new("proxysso", "");
+    // No redirect_url: the callback on the public URL is used.
+    let extra = format!(
+        "    public_url: {PUBLIC_ORIGIN}\n    real_ip: {{ trusted: [127.0.0.1/32] }}\n    oidc:\n      issuer: \"{}\"\n      client_id: {}\n      client_secret: \"{}\"\n      roles: {{ claim: groups, admin: [conduit-admins] }}\n",
+        idp.issuer(),
+        idp::CLIENT,
+        idp::SECRET
+    );
+    std::fs::write(&env.cfg, env.config(&extra, &site("alpha", "alpha"))).unwrap();
+    env.start();
+    let a = env.admin;
+    let start = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        "/api/v1/auth/oidc/start?return=/console/",
+        &[],
+        None,
+    );
+    assert_eq!(
+        start.status,
+        302,
+        "{}",
+        String::from_utf8_lossy(&start.body)
+    );
+    let location = start.headers["location"].clone();
+    assert!(
+        location.contains("redirect_uri=https%3A%2F%2Fconduit-admin.example.com%2Fapi%2Fv1%2Fauth%2Foidc%2Fcallback"),
+        "{location}"
+    );
+    let set = start.headers["set-cookie"].clone();
+    assert!(set.contains("; Secure"), "{set}");
+    let binding = cookie_value(&set, "__Secure-conduit_oidc").expect("binding cookie");
+    let claims =
+        json!({ "sub": "u-alice", "preferred_username": "alice", "groups": ["conduit-admins"] });
+    let (code, state) = idp.authorize(&location, claims);
+    let cb = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        &format!("/api/v1/auth/oidc/callback?code={code}&state={state}"),
+        &[
+            ("Cookie", &format!("__Secure-conduit_oidc={binding}")),
+            ("X-Forwarded-For", "203.0.113.8"),
+        ],
+        None,
+    );
+    assert_eq!(cb.status, 302, "{}", String::from_utf8_lossy(&cb.body));
+    assert_eq!(cb.headers["location"], "/console/");
+    let set = &cb.headers["set-cookie"];
+    let session = cookie_value(set, "__Host-conduit_session").expect("session cookie");
+    assert!(set.contains("Secure"), "{set}");
+    let me = via(
+        a,
+        PUBLIC_HOST,
+        "GET",
+        "/api/v1/auth/session",
+        &[("Cookie", &format!("__Host-conduit_session={session}"))],
+        None,
+    )
+    .json();
+    assert_eq!(
+        (me["name"].as_str(), me["role"].as_str()),
+        (Some("alice"), Some("admin"))
+    );
+    let ips = audit_ips(
+        a,
+        PUBLIC_HOST,
+        &format!("__Host-conduit_session={session}"),
+        "action=auth.login",
+    );
+    assert!(ips.iter().any(|x| x == "203.0.113.8"), "{ips:?}");
+}
+
+/// A syslog collector on loopback: octet-counted messages (RFC 6587 / 5425) over TCP, or
+/// over TLS with `tls`; every message it reads, in order.
+struct Collector {
+    got: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Collector {
+    fn start(port: u16, tls: Option<openssl::ssl::SslAcceptor>) -> Collector {
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let tls = tls.map(std::sync::Arc::new);
+        let g = got.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let (g, tls) = (g.clone(), tls.clone());
+                thread::spawn(move || {
+                    let stream: Box<dyn Read> = match tls {
+                        Some(a) => match a.accept(conn) {
+                            Ok(s) => Box::new(s),
+                            Err(_) => return,
+                        },
+                        None => Box::new(conn),
+                    };
+                    let mut r = std::io::BufReader::new(stream);
+                    loop {
+                        let mut len = Vec::new();
+                        let mut b = [0u8; 1];
+                        loop {
+                            if r.read_exact(&mut b).is_err() {
+                                return;
+                            }
+                            if b[0] == b' ' {
+                                break;
+                            }
+                            len.push(b[0]);
+                        }
+                        let n: usize = String::from_utf8(len).unwrap().parse().unwrap();
+                        let mut msg = vec![0u8; n];
+                        if r.read_exact(&mut msg).is_err() {
+                            return;
+                        }
+                        g.lock().unwrap().push(String::from_utf8(msg).unwrap());
+                    }
+                });
+            }
+        });
+        Collector { got }
+    }
+
+    fn messages(&self) -> Vec<String> {
+        self.got.lock().unwrap().clone()
+    }
+}
+
+/// The JSON record in a syslog message, after the RFC 5424 header and the `-` for no
+/// structured data.
+fn syslog_record(m: &str) -> Value {
+    let at = m.find(" - {").expect("structured data then a JSON record");
+    serde_json::from_str(&m[at + 3..]).unwrap()
+}
+
+fn ids(records: &[Value]) -> Vec<i64> {
+    records.iter().map(|r| r["id"].as_i64().unwrap()).collect()
+}
+
+/// Ids from 1 up with none missing and in order; a repeat (at-least-once) is allowed.
+fn assert_complete(what: &str, ids: &[i64]) {
+    let mut last = 0;
+    for &id in ids {
+        assert!(
+            id == last || id == last + 1,
+            "{what}: {id} after {last} in {ids:?}"
+        );
+        last = id;
+    }
+}
+
+fn metric(b: &Browser, line: &str) -> Option<f64> {
+    let text = String::from_utf8(b.get("/metrics").body).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix(line)?.trim().parse().ok())
+}
+
+#[test]
+fn audit_export_to_a_file_and_syslog_loses_nothing() {
+    use openssl::asn1::Asn1Time;
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::PKey;
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    use openssl::x509::extension::SubjectAlternativeName;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+
+    // The collector's certificate, which is its own CA.
+    let key = PKey::from_ec_key(
+        EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, "syslog.test")
+        .unwrap();
+    let name = name.build();
+    let mut x = X509Builder::new().unwrap();
+    x.set_version(2).unwrap();
+    x.set_subject_name(&name).unwrap();
+    x.set_issuer_name(&name).unwrap();
+    x.set_pubkey(&key).unwrap();
+    x.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    x.set_not_after(&Asn1Time::days_from_now(2).unwrap())
+        .unwrap();
+    let san = SubjectAlternativeName::new()
+        .dns("syslog.test")
+        .build(&x.x509v3_context(None, None))
+        .unwrap();
+    x.append_extension(san).unwrap();
+    x.sign(&key, MessageDigest::sha256()).unwrap();
+    let cert = x.build();
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    acceptor.set_private_key(&key).unwrap();
+    acceptor.set_certificate(&cert).unwrap();
+    let acceptor = acceptor.build();
+
+    let (tcp_port, tls_port) = (free_port(), free_port());
+    let mut env = Env::new("auditexport", "");
+    let ca = env.dir.join("syslog-ca.pem");
+    std::fs::write(&ca, cert.to_pem().unwrap()).unwrap();
+    let file = env.dir.join("audit.jsonl");
+    let extra = format!(
+        "    monitoring: authenticated\n\
+         \x20   audit_export:\n\
+         \x20     - name: archive\n\
+         \x20       file: {{ path: {file} }}\n\
+         \x20     - name: relay\n\
+         \x20       syslog: {{ address: \"127.0.0.1:{tcp_port}\", transport: tcp }}\n\
+         \x20     - name: siem\n\
+         \x20       syslog:\n\
+         \x20         address: \"127.0.0.1:{tls_port}\"\n\
+         \x20         ca: {ca}\n\
+         \x20         server_name: syslog.test\n\
+         \x20         facility: local4\n\
+         \x20     - name: impostor\n\
+         \x20       syslog:\n\
+         \x20         address: \"127.0.0.1:{tls_port}\"\n\
+         \x20         ca: {ca}\n\
+         \x20         server_name: other.test\n",
+        file = file.display(),
+        ca = ca.display(),
+    );
+    let text = env.file().replace(
+        &format!("    database: {}\n", env.db.display()),
+        &format!("    database: {}\n{extra}", env.db.display()),
+    );
+    std::fs::write(&env.cfg, text).unwrap();
+    env.add_user("alice", "admin", ADMIN_PW);
+    // The TLS collector is up; the TCP one is down at first.
+    let tls = Collector::start(tls_port, Some(acceptor));
+    env.start();
+    let wrong = request(
+        env.admin,
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(&json!({"username": "alice", "password": "not it"})),
+    );
+    assert_eq!(wrong.status, 401);
+    let b = Browser::login(env.admin, "alice", ADMIN_PW);
+
+    let file_records = || -> Vec<Value> {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    wait_until(
+        "the file and the TLS collector",
+        Duration::from_secs(10),
+        || file_records().len() >= 3 && tls.messages().len() >= 3,
+    );
+    let records = file_records();
+    assert_complete("file", &ids(&records));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let failed = records
+        .iter()
+        .find(|r| r["action"] == "auth.login" && r["outcome"] == "failed")
+        .expect("the failed sign-in");
+    assert_eq!(failed["schema"], "conduit.audit.v1");
+    assert_eq!(failed["service"], "conduit");
+    assert_eq!(failed["client_ip"], "127.0.0.1");
+    assert!(failed["time"].as_str().unwrap().ends_with('Z'));
+    assert!(
+        !failed.to_string().contains("not it"),
+        "no password in the record"
+    );
+
+    let messages = tls.messages();
+    let over_tls: Vec<Value> = messages.iter().map(|m| syslog_record(m)).collect();
+    assert_complete("tls", &ids(&over_tls));
+    // local4: 20 * 8, + 4 (warning) for the failure and + 5 (notice) for a success.
+    let m = messages
+        .iter()
+        .find(|m| m.contains(" auth.login - ") && m.contains("\"outcome\":\"failed\""))
+        .unwrap();
+    assert!(m.starts_with("<164>1 "), "{m}");
+    let ok = messages
+        .iter()
+        .find(|m| m.contains(" auth.login - ") && m.contains("\"outcome\":\"ok\""))
+        .unwrap();
+    assert!(ok.starts_with("<165>1 "), "{ok}");
+    assert!(ok.contains(" conduit "), "APP-NAME: {ok}");
+
+    // The collector named in server_name is not the one that answers: nothing is sent, and
+    // the records wait.
+    let pending_impostor =
+        "conduit_audit_export_pending_records{sink=\"impostor\",kind=\"syslog\"}";
+    wait_until("the impostor's errors", Duration::from_secs(10), || {
+        metric(
+            &b,
+            "conduit_audit_export_errors_total{sink=\"impostor\",kind=\"syslog\"}",
+        )
+        .is_some_and(|n| n >= 1.0)
+            && metric(&b, pending_impostor).is_some_and(|n| n >= 3.0)
+    });
+    assert_eq!(
+        metric(
+            &b,
+            "conduit_audit_export_records_total{sink=\"impostor\",kind=\"syslog\"}"
+        ),
+        Some(0.0)
+    );
+    let log = std::fs::read_to_string(env.dir.join("stderr.log")).unwrap();
+    assert!(
+        log.contains("audit export impostor:") && log.contains("TLS"),
+        "{log}"
+    );
+
+    // Records made while conduit is down (here by the CLI) and while the TCP collector is
+    // down arrive once both are back, in order.
+    env.stop();
+    env.add_user("bob", "viewer", VIEWER_PW);
+    let before = file_records().len();
+    env.start();
+    let b = Browser::login(env.admin, "alice", ADMIN_PW);
+    wait_until("the file catches up", Duration::from_secs(10), || {
+        file_records().len() >= before + 2
+    });
+    assert!(
+        metric(
+            &b,
+            "conduit_audit_export_pending_records{sink=\"relay\",kind=\"syslog\"}"
+        )
+        .is_some_and(|n| n >= 1.0)
+    );
+    let tcp = Collector::start(tcp_port, None);
+    let all = file_records();
+    wait_until(
+        "the TCP collector catches up",
+        Duration::from_secs(90),
+        || tcp.messages().len() >= all.len(),
+    );
+    let over_tcp: Vec<Value> = tcp.messages().iter().map(|m| syslog_record(m)).collect();
+    assert_complete("tcp", &ids(&over_tcp));
+    assert_complete("file", &ids(&file_records()));
+    let actions: Vec<&str> = all.iter().map(|r| r["action"].as_str().unwrap()).collect();
+    assert!(actions.contains(&"user.create"), "{actions:?}");
+    // AUTHPRIV (10) is the default facility.
+    assert!(tcp.messages()[0].starts_with("<8"), "{}", tcp.messages()[0]);
+    wait_until(
+        "the TLS collector catches up",
+        Duration::from_secs(10),
+        || tls.messages().len() >= all.len(),
+    );
+    assert_complete(
+        "tls",
+        &ids(&tls
+            .messages()
+            .iter()
+            .map(|m| syslog_record(m))
+            .collect::<Vec<_>>()),
+    );
+    assert!(
+        metric(
+            &b,
+            "conduit_audit_export_last_success_timestamp_seconds{sink=\"relay\",kind=\"syslog\"}"
+        )
+        .is_some_and(|t| t > 1.7e9)
+    );
 }

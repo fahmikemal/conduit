@@ -122,6 +122,37 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE (issuer, subject)
     ) STRICT;
     "#,
+    // 3: audit export. An exporter's progress is the last id it sent, so ids must never
+    // come back: with plain rowids, a table retention had emptied would start over at 1,
+    // below that progress, and every later record would be skipped. AUTOINCREMENT keeps
+    // them rising; the table is rebuilt to get it.
+    r#"
+    CREATE TABLE audit_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        actor_kind TEXT NOT NULL,
+        actor_id INTEGER,
+        actor_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL DEFAULT '',
+        outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'denied', 'failed')),
+        client_ip TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '{}'
+    ) STRICT;
+    INSERT INTO audit_new (id, at, actor_kind, actor_id, actor_name, action, target, outcome,
+                           client_ip, detail)
+        SELECT id, at, actor_kind, actor_id, actor_name, action, target, outcome, client_ip,
+               detail
+        FROM audit;
+    DROP TABLE audit;
+    ALTER TABLE audit_new RENAME TO audit;
+    CREATE INDEX audit_at ON audit(at);
+    CREATE TABLE audit_export (
+        sink TEXT PRIMARY KEY,
+        last_id INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    ) STRICT;
+    "#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -1388,24 +1419,65 @@ impl Store {
         }
         sql += &format!(" ORDER BY id DESC LIMIT {}", bind(limit.into()));
         let mut st = self.conn.prepare(&sql).map_err(db)?;
-        st.query_map(rusqlite::params_from_iter(args), |r| {
-            let detail: String = r.get(9)?;
-            Ok(AuditRecord {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                actor_kind: r.get(2)?,
-                actor_id: r.get(3)?,
-                actor_name: r.get(4)?,
-                action: r.get(5)?,
-                target: r.get(6)?,
-                outcome: r.get(7)?,
-                client_ip: r.get(8)?,
-                detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
-            })
+        st.query_map(rusqlite::params_from_iter(args), audit_row)
+            .map_err(db)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db)
+    }
+
+    /// Up to `limit` records after id `after`, oldest first (for audit export).
+    pub fn audit_after(&self, after: i64, limit: i64) -> Result<Vec<AuditRecord>> {
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "SELECT id, at, actor_kind, actor_id, actor_name, action, target, outcome,
+                        client_ip, detail
+                 FROM audit WHERE id > ?1 ORDER BY id LIMIT ?2",
+            )
+            .map_err(db)?;
+        st.query_map(params![after, limit], audit_row)
+            .map_err(db)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db)
+    }
+
+    /// How many records come after id `after`.
+    pub fn audit_count_after(&self, after: i64) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM audit WHERE id > ?1",
+                params![after],
+                |r| r.get(0),
+            )
+            .map_err(db)
+    }
+
+    /// The last audit id export destination `sink` has delivered (0: none yet).
+    pub fn export_cursor(&self, sink: &str) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT last_id FROM audit_export WHERE sink = ?1",
+                params![sink],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(|v| v.unwrap_or(0))
+            .map_err(db)
+    }
+
+    /// Record that `sink` has delivered every record up to `last_id`. Never moves back: two
+    /// processes overlapping in a graceful upgrade may both send, and the further one wins.
+    pub fn set_export_cursor(&mut self, sink: &str, last_id: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO audit_export (sink, last_id, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (sink) DO UPDATE SET
+                     last_id = max(last_id, excluded.last_id), updated_at = excluded.updated_at",
+                params![sink, last_id, now()],
+            )
+            .map_err(db)?;
+            Ok(())
         })
-        .map_err(db)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db)
     }
 
     /// The distinct actor names in the audit log (for the console's filter), at most 200.
@@ -1419,6 +1491,22 @@ impl Store {
             .collect::<rusqlite::Result<_>>()
             .map_err(db)
     }
+}
+
+fn audit_row(r: &rusqlite::Row) -> rusqlite::Result<AuditRecord> {
+    let detail: String = r.get(9)?;
+    Ok(AuditRecord {
+        id: r.get(0)?,
+        at: r.get(1)?,
+        actor_kind: r.get(2)?,
+        actor_id: r.get(3)?,
+        actor_name: r.get(4)?,
+        action: r.get(5)?,
+        target: r.get(6)?,
+        outcome: r.get(7)?,
+        client_ip: r.get(8)?,
+        detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
+    })
 }
 
 /// Narrows [Store::audit_query]; every field is optional.
@@ -1773,5 +1861,64 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].detail["n"], 1);
         assert_eq!(s.prune(now() + 10, 10).unwrap().audit, 1);
+    }
+
+    fn note(s: &mut Store, action: &str) {
+        s.audit(&Audit {
+            actor: &Actor {
+                kind: "system",
+                id: None,
+                name: "conduit".into(),
+            },
+            action,
+            target: "",
+            outcome: "ok",
+            client_ip: "",
+            detail: serde_json::json!({}),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn audit_ids_keep_rising_after_retention_empties_the_table() {
+        // A schema 2 database whose audit table retention has just emptied.
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..2] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        let mut s = Store { conn };
+        for a in ["a.one", "a.two", "a.three"] {
+            note(&mut s, a);
+        }
+        let mut s = Store::init(s.conn).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 3);
+        let kept = s.audit_after(0, 10).unwrap();
+        assert_eq!(kept.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(kept[1].action, "a.two");
+        s.set_export_cursor("siem", 3).unwrap();
+        assert_eq!(s.prune(now() + 10, 10).unwrap().audit, 3);
+        note(&mut s, "b.one");
+        let next = s.audit_after(s.export_cursor("siem").unwrap(), 10).unwrap();
+        assert_eq!(next.len(), 1, "a record after the mark is never skipped");
+        assert_eq!(next[0].id, 4);
+        assert_eq!(s.audit_count_after(3).unwrap(), 1);
+    }
+
+    #[test]
+    fn export_cursor_never_moves_back() {
+        let mut s = Store::memory();
+        assert_eq!(s.export_cursor("siem").unwrap(), 0);
+        s.set_export_cursor("siem", 40).unwrap();
+        s.set_export_cursor("siem", 25).unwrap();
+        assert_eq!(s.export_cursor("siem").unwrap(), 40);
+        s.set_export_cursor("siem", 41).unwrap();
+        assert_eq!(s.export_cursor("siem").unwrap(), 41);
+        assert_eq!(s.export_cursor("archive").unwrap(), 0);
+        for i in 0..5 {
+            note(&mut s, &format!("x.{i}"));
+        }
+        let page = s.audit_after(2, 2).unwrap();
+        assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 4]);
     }
 }

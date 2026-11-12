@@ -11,3 +11,18 @@
     create 0640 conduit adm
     su conduit adm
 }
+
+# admin.management.audit_export `file` destinations: the audit log for a log shipper, kept
+# as long as audit_retention's default (365d). conduit opens the new file with its next
+# record; it stays 0600. Never copytruncate: records written between the copy and the
+# truncation would be lost.
+/var/log/conduit/audit.jsonl {
+    daily
+    rotate 365
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0600 conduit conduit
+    su conduit conduit
+}

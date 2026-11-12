@@ -204,6 +204,9 @@ offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
 |-----|---------|-------------|
 | `listen` | unset (off) | Address of the operator endpoints (`/metrics`, `/healthz`, `/status`, cache purge), e.g. `127.0.0.1:9180`. Without `management` there is no authentication: bind it to loopback or a management network. See [section 17](#17-admin-endpoints-and-metrics). |
 | `tls` | unset | `{ cert, key }` (PEM paths): serve the admin listener over HTTPS. Read at start; a new certificate needs a restart or graceful upgrade. Required for `management` on a non-loopback address. |
+| `tls.client_ca` | unset | CA certificates (PEM) for mutual TLS: every connection must present a client certificate they sign, valid and for client authentication (an extended key usage without it is refused), or the handshake fails before any request is read. That includes `/metrics` and `/healthz`, so scrapers need a certificate too. Read at start, like `cert`. |
+| `tls.client_names` | `[]` | With `client_ca`: accept only certificates naming one of these exactly, as a DNS name or a URI (a SPIFFE ID such as `spiffe://example.org/ns/edge/sa/proxy`) in the subject alternative names, or as the common name when the certificate has neither. Empty: any certificate the CAs sign. Use it when the CA also issues certificates to other services. |
+| `hsts` | `max-age=31536000` | `Strict-Transport-Security` on responses a browser receives over HTTPS: TLS on this listener, or management's `public_url` on `https://`. A value with `max-age=…` and optionally `includeSubDomains` and `preload`, or `false` for none. |
 | `management` | unset (headless) | Turns on the authenticated management API, local accounts, API tokens, configuration revisions and audit. Absent: no database is created or opened and nothing changes. Keys below. |
 
 `admin.management`:
@@ -221,6 +224,27 @@ offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
 | `allowed_hosts` | `[]` | Host names management answers for besides IP addresses and `localhost`. Other `Host` headers get `421`, which stops DNS rebinding. Open monitoring endpoints answer any host. |
 | `console` | `false` | Serve the web console under `/console/` (and redirect `/` there). Needs a binary built with the `console` cargo feature; see the [management guide](management.md#web-console). |
 | `oidc` | unset | Single sign-on with an OpenID Connect provider, besides local accounts. Keys below; see the [management guide](management.md#single-sign-on-oidc). |
+| `password_login` | `true` | Password sign-in (the console's form, `POST /api/v1/auth/login`) and the sessions it creates. `false`: single sign-on only (needs `oidc`). `loopback`: only from a loopback address, e.g. through an SSH tunnel, as a way in when the provider is down; a request addressed to a `public_url` that is not this machine never counts, and through a trusted proxy only a header naming a client at a loopback address does (with a `public_url`, `real_ip.trusted` is required). API tokens, single sign-on and `conduit manage` are never affected; local accounts are kept. See the [management guide](management.md#password-sign-in). |
+| `public_url` | unset | The origin browsers use when a reverse proxy, load balancer or tunnel serves management to them, e.g. `https://conduit-admin.example.com` (a port only when not the default), at the root of a host. Requests addressed to it: the `Origin` must be exactly it, its host passes the `Host` check, cookies are `Secure` with the `__Host-` name on `https://`, and `oidc.redirect_url` defaults to it. `http://` needs `allow_insecure_http` unless the host is loopback. See [behind a reverse proxy](management.md#behind-a-reverse-proxy). |
+| `real_ip.header` | `X-Forwarded-For` | Header the proxy puts the client address in. |
+| `real_ip.trusted` | `[]` | The proxies' addresses (CIDRs, or `cloudflare`). Only connections from them have the header believed; empty: the connection's address is the client. `0.0.0.0/0` and `::/0` are refused. The resulting address is what the audit log records, sign-in throttling counts and `password_login: loopback` checks. |
+| `real_ip.recursive` | `true` | Walk the header from the right and take the first address that is not trusted (`false`: the rightmost entry), as the top-level [`real_ip`](#real_ip). |
+| `audit_export` | `[]` | Copies of the audit log for a SIEM or log pipeline, each delivered in order and at least once. Keys below; see the [management guide](management.md#audit-export). |
+
+`admin.management.audit_export[]` (each entry has a `name` and exactly one of `file` and `syslog`):
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `name` | required | 1 to 64 of `a-z`, `0-9`, `-` and `_`, unique. The delivery mark is kept under it: a renamed destination starts over. |
+| `file.path` | required | Absolute path of a JSON Lines file, created `0600`; its directory must exist. Reopened when rotated. |
+| `syslog.address` | required | `host:port` or `[v6]:port` of the collector. |
+| `syslog.transport` | `tls` | `tls` (RFC 5425), `tcp` (RFC 6587 octet counting) or `udp` (RFC 5426). `tcp` and `udp` need `allow_insecure` unless the host is loopback. |
+| `syslog.ca` | system CAs | PEM file of the CA certificates that sign the collector's certificate (`tls` only). |
+| `syslog.server_name` | the address's host | Name the collector's certificate must carry, and the SNI sent (`tls` only). |
+| `syslog.client_cert`, `syslog.client_key` | unset | Certificate chain and key conduit presents when the collector wants mutual TLS (`tls` only); both or neither, and the key must match. |
+| `syslog.facility` | `authpriv` | `auth`, `authpriv`, `daemon`, `user` or `local0` to `local7`. Severity is `notice` for successes and `warning` for refusals and failures. |
+| `syslog.app_name` | `conduit` | APP-NAME in the header: 1 to 48 printable ASCII characters without spaces. |
+| `syslog.allow_insecure` | `false` | Allow `tcp` or `udp` to a host that is not loopback; the audit log then crosses the network unencrypted. |
 
 `admin.management.oidc`:
 
@@ -230,7 +254,7 @@ offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
 | `client_id` | required | The client registered at the provider. |
 | `client_secret` | required unless `client_auth: none` | Redacted in the API, diffs and audit like other secrets. |
 | `client_auth` | `client_secret_basic` | `client_secret_basic`, `client_secret_post`, or `none` for a public client (PKCE only, no secret). |
-| `redirect_url` | required | This listener's callback, registered at the provider exactly: `https://<admin host>/api/v1/auth/oidc/callback`. |
+| `redirect_url` | required, or from `public_url` | This listener's callback, registered at the provider exactly: `https://<admin host>/api/v1/auth/oidc/callback`. With `public_url` it defaults to the callback there, and one given must be on that origin. |
 | `scopes` | `[openid, profile, email]` | Requested scopes; `openid` is always added. |
 | `username_claim` | `preferred_username` | The claim that names the account in conduit; a name a local account already has gets a suffix (`name-2`). |
 | `roles.claim` | required | The claim that grants roles, or a dotted path into nested claims (`realm_access.roles`). Strings, lists of strings and objects (their keys) are understood. |
@@ -291,6 +315,9 @@ How the client address is resolved:
    - `recursive: true`: entries are taken from the right; each trusted entry is skipped,
      and the first untrusted one is the client. An entry that is not an address stops the
      walk at the last address taken.
+
+A header sent on several lines is read as one list, in order (as HTTP defines it), so a
+line a client sent itself before the proxy added its own is not taken for the proxy's.
 
 IPv4-mapped IPv6 addresses (`::ffff:192.0.2.7`, from dual-stack sockets) count as IPv4
 everywhere. A trusted peer may also pass `X-Forwarded-Proto`, `X-Forwarded-Host` and

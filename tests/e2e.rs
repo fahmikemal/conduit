@@ -1973,6 +1973,36 @@ impl Ca {
         }
     }
 
+    /// A certificate naming `sans` (DNS names, or URIs when they contain `://`), for client
+    /// authentication or, with `client: false`, server authentication only.
+    fn issue_named(&self, cn: &str, sans: &[&str], client: bool) -> (X509, PKey<Private>) {
+        let key = ec_key();
+        let mut b = cert_builder(cn, "Conduit Test", &key, (-1, 30));
+        b.set_issuer_name(self.cert.subject_name()).unwrap();
+        let eku = if client {
+            ExtendedKeyUsage::new().client_auth().build().unwrap()
+        } else {
+            ExtendedKeyUsage::new().server_auth().build().unwrap()
+        };
+        b.append_extension(eku).unwrap();
+        if !sans.is_empty() {
+            let mut san = SubjectAlternativeName::new();
+            for n in sans {
+                if n.contains("://") {
+                    san.uri(n);
+                } else {
+                    san.dns(n);
+                }
+            }
+            let ext = san
+                .build(&b.x509v3_context(Some(&self.cert), None))
+                .unwrap();
+            b.append_extension(ext).unwrap();
+        }
+        b.sign(&self.key, MessageDigest::sha256()).unwrap();
+        (b.build(), key)
+    }
+
     /// A client certificate valid from `valid.0` to `valid.1` days from now.
     fn issue(&self, cn: &str, valid: (i64, i64)) -> (X509, PKey<Private>) {
         let key = ec_key();
@@ -5702,4 +5732,191 @@ fn security_cache_unknown_encoding() {
         .unwrap();
     assert_eq!(decoded, "deflate-marker");
     assert_eq!(parse(&raw).header("cache-status"), Some("conduit; hit"));
+}
+
+/// One request to a TLS listener that may refuse the handshake: `None` when it did (with
+/// TLS 1.3 the refusal of a client certificate arrives after the client's Finished, so it
+/// shows as no response), else the response and the session.
+fn tls_try_get(
+    port: u16,
+    version: SslVersion,
+    cert: Option<&(X509, PKey<Private>)>,
+    session: Option<&SslSession>,
+    path: &str,
+) -> Option<(Resp, SslSession, bool)> {
+    let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+    b.set_verify(SslVerifyMode::NONE);
+    b.set_min_proto_version(Some(version)).unwrap();
+    b.set_max_proto_version(Some(version)).unwrap();
+    if let Some((c, k)) = cert {
+        b.set_certificate(c).unwrap();
+        b.set_private_key(k).unwrap();
+    }
+    let mut ssl = b
+        .build()
+        .configure()
+        .unwrap()
+        .verify_hostname(false)
+        .into_ssl("localhost")
+        .unwrap();
+    if let Some(s) = session {
+        // SAFETY: a client session; OpenSSL only checks it against the protocol version.
+        unsafe { ssl.set_session(s).unwrap() };
+    }
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut stream = SslStream::new(ssl, tcp).unwrap();
+    stream.connect().ok()?;
+    stream
+        .write_all(request(path, "localhost", &[]).as_bytes())
+        .ok()?;
+    let raw = read_response(&mut stream);
+    if raw.is_empty() {
+        return None;
+    }
+    let session = stream.ssl().session().unwrap().to_owned();
+    let reused = stream.ssl().session_reused();
+    let _ = stream.shutdown();
+    Some((parse(&raw), session, reused))
+}
+
+#[test]
+fn admin_listener_mutual_tls() {
+    let dir = test_dir("adminmtls");
+    let (http_port, admin) = (free_port(), free_port());
+    let ca = Ca::new("Proxy CA");
+    let other = Ca::new("Other CA");
+    std::fs::write(dir.join("proxy-ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
+    let (cert, key) = self_signed(&dir, "admin", &["localhost"]);
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+  tls:
+    cert: {cert}
+    key: {key}
+    client_ca: {d}/proxy-ca.pem
+    client_names: [proxy.internal, "spiffe://example.org/ns/edge/sa/proxy"]
+sites:
+  - {{ id: a, hosts: [a.test], upstream: "http://127.0.0.1:1" }}
+"#,
+            d = dir.display(),
+            cert = cert.display(),
+            key = key.display(),
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(admin);
+
+    let proxy = ca.issue_named("edge", &["proxy.internal"], true);
+    let spiffe = ca.issue_named("edge", &["spiffe://example.org/ns/edge/sa/proxy"], true);
+    let cn_only = ca.issue("proxy.internal", (-1, 30));
+    let stranger = ca.issue_named("app", &["app.internal"], true);
+    let server_only = ca.issue_named("edge", &["proxy.internal"], false);
+    let expired = ca.issue("proxy.internal", (-30, -1));
+    let foreign = other.issue_named("edge", &["proxy.internal"], true);
+
+    for v in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+        // The proxy's certificate, by DNS name, SPIFFE ID or (with neither) common name.
+        for (who, c) in [("dns", &proxy), ("spiffe", &spiffe), ("cn", &cn_only)] {
+            let (r, _, _) = tls_try_get(admin, v, Some(c), None, "/healthz")
+                .unwrap_or_else(|| panic!("{who} refused over {v:?}"));
+            assert_eq!(r.status, 200, "{who}");
+            // Over TLS the admin listener asks browsers to stay on HTTPS.
+            assert_eq!(
+                r.header("strict-transport-security"),
+                Some("max-age=31536000"),
+                "{who}"
+            );
+        }
+        // No certificate, another name, a server certificate, an expired one, another CA:
+        // the handshake fails before any request is read.
+        for (who, c) in [
+            ("none", None),
+            ("stranger", Some(&stranger)),
+            ("server only", Some(&server_only)),
+            ("expired", Some(&expired)),
+            ("other CA", Some(&foreign)),
+        ] {
+            assert!(
+                tls_try_get(admin, v, c, None, "/healthz").is_none(),
+                "{who} accepted over {v:?}"
+            );
+        }
+    }
+    // A resumed session keeps its verified certificate.
+    let (_, session, _) = tls_try_get(admin, SslVersion::TLS1_2, Some(&proxy), None, "/healthz")
+        .expect("first connection");
+    let (r, _, reused) = tls_try_get(
+        admin,
+        SslVersion::TLS1_2,
+        Some(&proxy),
+        Some(&session),
+        "/healthz",
+    )
+    .expect("resumed connection");
+    assert!(reused && r.status == 200, "{} reused={reused}", r.status);
+    // Refusals are logged with the reason.
+    let log = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(log.contains("none of admin.tls.client_names"), "{log}");
+    assert!(log.contains("client certificate refused"), "{log}");
+}
+
+#[test]
+fn admin_client_ca_is_checked() {
+    let dir = test_dir("adminmtlscheck");
+    let (cert, key) = self_signed(&dir, "admin", &["localhost"]);
+    let cfg_path = dir.join("conduit.yaml");
+    let check = |tls_extra: &str| {
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "listen: {{ http: [\"127.0.0.1:1\"] }}\nadmin:\n  listen: \"127.0.0.1:2\"\n  tls:\n    cert: {}\n    key: {}\n{tls_extra}sites:\n  - {{ id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\" }}\n",
+                cert.display(),
+                key.display()
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .args(["check", "-c"])
+            .arg(&cfg_path)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, err) = check(&format!("    client_ca: {}/missing.pem\n", dir.display()));
+    assert!(
+        !ok && err.contains("admin.tls.client_ca") && err.contains("missing.pem"),
+        "{err}"
+    );
+    std::fs::write(dir.join("empty.pem"), "").unwrap();
+    let (ok, err) = check(&format!("    client_ca: {}/empty.pem\n", dir.display()));
+    assert!(!ok && err.contains("no certificate"), "{err}");
+    let (ok, err) = check("    client_names: [proxy.internal]\n");
+    assert!(!ok && err.contains("client_names needs client_ca"), "{err}");
+    std::fs::write(dir.join("ca.pem"), Ca::new("CA").cert.to_pem().unwrap()).unwrap();
+    let (ok, err) = check(&format!(
+        "    client_ca: {}/ca.pem\n    client_names: [\"*.internal\"]\n",
+        dir.display()
+    ));
+    assert!(!ok && err.contains("no wildcards"), "{err}");
+    let (ok, err) = check(&format!("    client_ca: {}/ca.pem\n", dir.display()));
+    assert!(ok, "{err}");
 }

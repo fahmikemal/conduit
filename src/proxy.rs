@@ -896,7 +896,7 @@ impl ProxyHttp for Conduit {
                 .as_ref()
                 .and_then(|s| s.real_ip_header.as_ref())
                 .unwrap_or(&rt.realip.header);
-            let (client, trusted) = rt.realip.resolve(peer, req.headers.get(name));
+            let (client, trusted) = rt.realip.resolve(peer, req.headers.get_all(name));
             ctx.client = Some(client);
             ctx.trusted_peer = trusted;
         }

@@ -59,6 +59,11 @@ impl Cidr {
         Ok(Cidr { net, prefix })
     }
 
+    /// The prefix length (0: every address).
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.net, canonical(ip)) {
             (IpAddr::V4(n), IpAddr::V4(a)) => {
@@ -118,32 +123,102 @@ impl RealIp {
         self.trusted.iter().any(|c| c.contains(ip))
     }
 
-    /// The client address and whether the connecting peer is a trusted proxy.
-    pub fn resolve(&self, peer: IpAddr, value: Option<&HeaderValue>) -> (IpAddr, bool) {
+    /// The client address and whether the connecting peer is a trusted proxy. `values` are
+    /// every field line of the header in order (`HeaderMap::get_all`): HTTP combines repeated
+    /// lines into one list, and a proxy that adds its own line after one the client sent
+    /// must not leave the client's line to be read as the proxy's.
+    pub fn resolve<'a>(
+        &self,
+        peer: IpAddr,
+        values: impl IntoIterator<Item = &'a HeaderValue>,
+    ) -> (IpAddr, bool) {
+        let r = self.resolve_detail(peer, values);
+        (r.addr, r.trusted_peer)
+    }
+
+    /// [`resolve`](Self::resolve), and where the address came from.
+    ///
+    /// Entries are read as bytes, as nginx does: one the client wrote that is not text (or
+    /// not an address) only stops the walk when it is reached, so it cannot hide the entries
+    /// trusted proxies appended to its right.
+    pub fn resolve_detail<'a>(
+        &self,
+        peer: IpAddr,
+        values: impl IntoIterator<Item = &'a HeaderValue>,
+    ) -> Resolved {
         let peer = canonical(peer);
         if !self.is_trusted(peer) {
-            return (peer, false);
-        }
-        let Some(list) = value.and_then(|v| v.to_str().ok()) else {
-            return (peer, true);
-        };
-        let mut candidates = list.rsplit(',').map(str::trim).filter(|s| !s.is_empty());
-        if !self.recursive {
-            let last = candidates.next().and_then(|s| s.parse::<IpAddr>().ok());
-            return (last.map_or(peer, canonical), true);
-        }
-        let mut chosen = peer;
-        for candidate in candidates {
-            let Ok(ip) = candidate.parse::<IpAddr>() else {
-                break;
+            return Resolved {
+                addr: peer,
+                trusted_peer: false,
+                header: HeaderUse::Absent,
             };
-            chosen = canonical(ip);
-            if !self.is_trusted(chosen) {
-                break;
+        }
+        let mut entries: Vec<&[u8]> = Vec::new();
+        let mut present = false;
+        for v in values {
+            present = true;
+            entries.extend(
+                v.as_bytes()
+                    .split(|&b| b == b',')
+                    .map(<[u8]>::trim_ascii)
+                    .filter(|e| !e.is_empty()),
+            );
+        }
+        let parse = |e: &[u8]| {
+            std::str::from_utf8(e)
+                .ok()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(canonical)
+        };
+        let unusable = Resolved {
+            addr: peer,
+            trusted_peer: true,
+            header: if present {
+                HeaderUse::Unusable
+            } else {
+                HeaderUse::Absent
+            },
+        };
+        let mut from_right = entries.into_iter().rev();
+        let Some(first) = from_right.next().and_then(parse) else {
+            return unusable;
+        };
+        let mut chosen = first;
+        if self.recursive {
+            while self.is_trusted(chosen) {
+                match from_right.next().and_then(parse) {
+                    Some(ip) => chosen = ip,
+                    None => break,
+                }
             }
         }
-        (chosen, true)
+        Resolved {
+            addr: chosen,
+            trusted_peer: true,
+            header: HeaderUse::Used,
+        }
     }
+}
+
+/// A resolved client address ([`RealIp::resolve_detail`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub addr: IpAddr,
+    /// The connection came from a trusted proxy.
+    pub trusted_peer: bool,
+    pub header: HeaderUse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderUse {
+    /// Not sent (or not read: the peer is not trusted); the address is the peer's.
+    Absent,
+    /// Sent by a trusted peer, but its last entry is not an address; the address is the
+    /// peer's, and the client's is unknown.
+    Unusable,
+    /// The address comes from the header.
+    Used,
 }
 
 #[cfg(test)]
@@ -201,5 +276,84 @@ mod tests {
         assert_eq!(nr.resolve(ip("10.0.0.1"), Some(&v)).0, ip("10.0.0.2"));
         let junk = HeaderValue::from_static("not-an-ip");
         assert_eq!(r.resolve(ip("10.0.0.1"), Some(&junk)).0, ip("10.0.0.1"));
+    }
+
+    #[test]
+    fn repeated_lines_read_as_one_list() {
+        // The client sent its own line; the proxy (10.0.0.1) added another after it.
+        let mut h = http::HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+        h.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        let r = RealIp::new("X-Forwarded-For", &["10.0.0.0/8".into()], true).unwrap();
+        assert_eq!(
+            r.resolve(ip("10.0.0.1"), h.get_all("x-forwarded-for")).0,
+            ip("203.0.113.7")
+        );
+        let nr = RealIp::new("X-Forwarded-For", &["10.0.0.0/8".into()], false).unwrap();
+        assert_eq!(
+            nr.resolve(ip("10.0.0.1"), h.get_all("x-forwarded-for")).0,
+            ip("203.0.113.7")
+        );
+        let none = http::HeaderMap::new();
+        assert_eq!(
+            r.resolve(ip("10.0.0.1"), none.get_all("x-forwarded-for")),
+            (ip("10.0.0.1"), true)
+        );
+    }
+
+    #[test]
+    fn bytes_the_client_wrote_do_not_hide_the_proxys_entry() {
+        // nginx's $proxy_add_x_forwarded_for passes the client's bytes on and appends the
+        // address it saw; that entry is read whatever the client put before it.
+        let r = RealIp::new("X-Forwarded-For", &["127.0.0.1/32".into()], true).unwrap();
+        let nr = RealIp::new("X-Forwarded-For", &["127.0.0.1/32".into()], false).unwrap();
+        let v = HeaderValue::from_bytes(b"\x80\xff, 203.0.113.7").unwrap();
+        assert!(v.to_str().is_err());
+        for x in [&r, &nr] {
+            let d = x.resolve_detail(ip("127.0.0.1"), Some(&v));
+            assert_eq!(
+                d,
+                Resolved {
+                    addr: ip("203.0.113.7"),
+                    trusted_peer: true,
+                    header: HeaderUse::Used
+                }
+            );
+        }
+        // A line of its own works the same.
+        let mut h = http::HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_bytes(b"\x80").unwrap());
+        h.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(
+            r.resolve(ip("127.0.0.1"), h.get_all("x-forwarded-for")).0,
+            ip("203.0.113.7")
+        );
+        // Walking left, an unreadable entry stops the walk at the last address read.
+        let v = HeaderValue::from_bytes(b"1.1.1.1, \x80, 127.0.0.1").unwrap();
+        let d = r.resolve_detail(ip("127.0.0.1"), Some(&v));
+        assert_eq!((d.addr, d.header), (ip("127.0.0.1"), HeaderUse::Used));
+        // Nothing usable at the right end: the client's address is unknown.
+        for bad in [&b"\x80"[..], b"", b" , ", b"not-an-ip", b"1.1.1.1, junk"] {
+            let v = HeaderValue::from_bytes(bad).unwrap();
+            let d = r.resolve_detail(ip("127.0.0.1"), Some(&v));
+            assert_eq!(
+                (d.addr, d.header),
+                (ip("127.0.0.1"), HeaderUse::Unusable),
+                "{bad:?}"
+            );
+        }
+        let none = http::HeaderMap::new();
+        let d = r.resolve_detail(ip("127.0.0.1"), none.get_all("x-forwarded-for"));
+        assert_eq!((d.addr, d.header), (ip("127.0.0.1"), HeaderUse::Absent));
+        // An untrusted peer's header is never read.
+        let d = r.resolve_detail(ip("203.0.113.9"), Some(&v));
+        assert_eq!(
+            d,
+            Resolved {
+                addr: ip("203.0.113.9"),
+                trusted_peer: false,
+                header: HeaderUse::Absent
+            }
+        );
     }
 }

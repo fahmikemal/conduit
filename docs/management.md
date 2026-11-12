@@ -53,6 +53,139 @@ API answers for besides IP addresses and `localhost`; other `Host` headers get `
 (DNS-rebinding protection). With TLS the session cookie is `__Host-conduit_session` with
 `Secure`; on plain loopback HTTP it is `conduit_session`.
 
+### Behind a reverse proxy
+
+The usual production layout puts the admin listener on loopback or a private address and
+lets the organisation's reverse proxy, load balancer or tunnel (nginx, HAProxy, Traefik,
+Caddy, Cloudflare Tunnel) serve it to browsers over HTTPS. Two settings tell conduit about
+it:
+
+```yaml
+admin:
+  listen: "127.0.0.1:9180"
+  tls: { cert: /etc/conduit/admin.crt, key: /etc/conduit/admin.key }   # recommended
+  management:
+    database: /var/lib/conduit/management.db
+    console: true
+    public_url: https://conduit-admin.example.com
+    real_ip: { trusted: [127.0.0.1/32] }      # the proxy's address(es)
+    password_login: loopback                   # with oidc: a break-glass way in only
+```
+
+`public_url` is the origin people open (a port only when it is not the scheme's default),
+published at the root of the host: the console lives at `/console/` and the API at `/api/`.
+For requests addressed to it (their `Host` names it):
+
+- **Origin.** A state-changing request must come from a page on exactly that origin. A page
+  on the same name over plain HTTP, on another port or anywhere else gets `403 cross_origin`.
+  Without `public_url`, the browser's `https://` origin never matches a listener the proxy
+  reaches over plain HTTP, so every sign-in is refused.
+- **Host.** Its host is accepted besides IP addresses, `localhost` and `allowed_hosts`.
+- **Cookies.** On an `https://` URL the session cookie is `__Host-conduit_session` with
+  `Secure` (and the sign-in binding `__Secure-conduit_oidc`), as with TLS on the listener,
+  even when the hop from the proxy is plain HTTP.
+- **Single sign-on.** `oidc.redirect_url` defaults to `<public_url>/api/v1/auth/oidc/callback`;
+  one given explicitly must be on the same origin, because the sign-in's binding cookie only
+  goes back to the origin that set it.
+- **Password sign-in.** With `password_login: loopback`, a request addressed to a public URL
+  that is not this machine never counts as loopback, whatever address it seems to come
+  from. Password sign-in stays possible only straight on the listener, through an SSH tunnel
+  (`ssh -L 9180:127.0.0.1:9180 HOST`, then `http://127.0.0.1:9180/console/`); a session made
+  there does not work through the proxy. The proxy may pass on any `Host` a client sends, so
+  that is not the only check: a connection from a trusted proxy counts as loopback only when
+  its header names a client (not a proxy) at a loopback address, or when it sends no header
+  and `Host` names a loopback address, as the tunnel does. A header that cannot be read, or
+  names only trusted addresses, never counts. `conduit check` refuses `loopback` with a
+  public URL that is not loopback and no `real_ip.trusted`: a proxy on this host would make
+  every browser behind it look local.
+
+`real_ip` gives management the browser's address instead of the proxy's: the audit log
+records it, sign-in throttling counts failures per browser rather than locking everyone
+behind the proxy out together, and `password_login: loopback` checks it. It reads like the
+proxy's own [`real_ip`](configuration.md#real_ip): the header (default `X-Forwarded-For`) is
+believed only when the connection comes from a `trusted` address; walking from the right,
+the first address that is not trusted is the client; repeated header lines are read as one
+list, so a line the client sent itself in front of the proxy's is not believed. Entries are
+read as bytes, as nginx does: bytes a client wrote that are not text do not hide the entries
+the proxies appended after them. When the last entry is not an address, the client's address
+is unknown and the proxy's is recorded. Trusting `0.0.0.0/0` or `::/0` is refused: any client
+could then name its own address.
+
+Direct access keeps working next to the proxy: on the listener's own address the Origin
+must be the listener itself and the cookie follows the listener's scheme, as before.
+
+The proxy must pass the `Host` the browser sent and add the client address to every request
+it forwards (append to the header, as in the table below, rather than pass the client's on
+unchanged); requests from a page on the public URL that arrive with another `Host` are refused
+with `403 proxy_host_rewritten`, naming the fix. The hop to conduit should be encrypted too: give
+the admin listener `tls` (a private CA or self-signed certificate is enough) and let the
+proxy verify it.
+
+| Proxy | Host | Client address |
+|---|---|---|
+| nginx | `proxy_set_header Host $host;` (nginx sends the upstream's name otherwise) | `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` |
+| HAProxy | kept | `option forwardfor` |
+| Traefik, Caddy | kept | `X-Forwarded-For` by default |
+| Cloudflare Tunnel (`cloudflared` on the same host) | kept | `X-Forwarded-For` by default; trust `127.0.0.1/32` |
+
+nginx, for example:
+
+```nginx
+location / {
+    proxy_pass https://127.0.0.1:9180;
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/nginx/conduit-admin-ca.pem;
+    proxy_ssl_name conduit-admin.internal;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+Keep the admin listener off the internet itself: on loopback, or on a private address that
+only the proxy can reach.
+
+#### Only the proxy may connect (mutual TLS)
+
+On a private address other machines can reach, let the listener accept no connection but the
+proxy's: give it the CA that signs the proxy's client certificate, and the proxy's name.
+
+```yaml
+admin:
+  listen: "10.0.0.5:9180"
+  tls:
+    cert: /etc/conduit/admin.crt
+    key: /etc/conduit/admin.key
+    client_ca: /etc/conduit/proxy-ca.pem
+    client_names: [edge-proxy.internal]   # or a SPIFFE ID: spiffe://example.org/ns/edge/sa/proxy
+```
+
+A connection without a certificate from those CAs, valid, for client authentication and
+naming one of `client_names`, fails in the TLS handshake: nothing it sends is read. Refusals
+are logged (`admin: client certificate refused …`, `… none of admin.tls.client_names`).
+Sessions resume only under the same CA file, so a new file means a full handshake. Prefer
+short-lived proxy certificates (cert-manager, a SPIFFE issuer): there is no revocation list,
+and a certificate stays usable until it expires or the CA file changes (restart or graceful
+upgrade, like every `admin.tls` setting).
+
+The proxy presents its certificate; nginx:
+
+```nginx
+proxy_ssl_certificate     /etc/nginx/edge-proxy.crt;
+proxy_ssl_certificate_key /etc/nginx/edge-proxy.key;
+```
+
+Everything else that talks to the listener needs a certificate as well: Prometheus
+(`tls_config: { cert_file, key_file }`) and an administrator's tunnel. `conduit manage` on
+the host never goes through the listener and stays the way in when nothing else works.
+
+#### HSTS
+
+Responses a browser receives over HTTPS (TLS on the listener, or a `public_url` on
+`https://`) carry `Strict-Transport-Security: max-age=31536000`, so the browser never tries
+the console over plain HTTP again. `admin.hsts` sets another value
+(`"max-age=63072000; includeSubDomains"`) or turns it off (`false`). Plain HTTP responses
+never carry it.
+
 ## Accounts, roles and tokens
 
 | Role | Can |
@@ -131,6 +264,30 @@ code flow). The keys are in the [configuration reference](configuration.md#admin
   day; while the provider cannot be reached the sign-in page says so and password sign-in
   still works. Refused sign-ins are in the audit log (`auth.login`, with the reason); the
   browser only sees a short message.
+
+#### Password sign-in
+
+Once everyone signs in through the provider, password sign-in can be limited or turned off:
+
+```yaml
+admin:
+  management:
+    password_login: loopback   # true (default), loopback or false
+```
+
+- `loopback`: the password form works only from a loopback address. Everyone else sees just
+  "Sign in with …"; an administrator who needs a way in while the provider is down opens a
+  tunnel (`ssh -L 9180:127.0.0.1:9180 HOST`) and signs in at `http://127.0.0.1:9180/console/`.
+  A reverse proxy on the same host would make every request come from loopback: set
+  [`public_url` and `real_ip`](#behind-a-reverse-proxy) (`conduit check` requires
+  `real_ip.trusted` then), and requests through it never count as loopback.
+- `false`: single sign-on only; `conduit check` refuses it without `oidc`.
+- The rule covers sessions too: turning it off ends the use of password sessions made before,
+  and a session made through a tunnel does not work from elsewhere. Refused attempts are in
+  the audit log (`auth.login`, `denied`).
+- API tokens, single sign-on and `conduit manage` on the host keep working in every mode, and
+  local accounts are kept for when it is turned on again. Like every `admin` setting it
+  applies at start or graceful upgrade.
 
 `scripts/oidc-providers.py up zitadel|authentik DIR` starts a real provider in podman with
 two people and the matching `oidc.yaml`; `scripts/console-sso-check.sh` runs the browser test
@@ -230,7 +387,8 @@ them in `pending_restart`.
   management answers `503` and protected endpoints fail closed. Conduit retries opening the
   database with backoff, so fixing the cause needs no restart.
 - **Database newer than the binary.** Refused (no silent downgrade); run the newer binary or
-  restore a backup taken with the older one.
+  restore a backup taken with the older one. The audit export's schema (3) rebuilds the
+  audit table on first start, so take a backup before upgrading if you may need to go back.
 - **Graceful upgrade.** Old and new process share the database; sessions, tokens, revisions
   and idempotency keys carry over. Writers are serialized by an `flock` on `<database>.lock`.
 
@@ -243,6 +401,91 @@ conduit manage -c CONFIG backup /var/backups/conduit-management-$(date +%F).db
 The copy is consistent while conduit runs (SQLite `VACUUM INTO`) and created `0600`. It holds
 configuration snapshots with their secrets: store it like the configuration file. To restore,
 stop conduit, replace the database file (and remove its `-wal`/`-shm` files), and start.
+
+## Audit export
+
+The audit log lives in the database and `audit_retention` deletes it in the end. To keep it
+in a SIEM or a log pipeline as well, list destinations under `audit_export`; each gets every
+record, in order:
+
+```yaml
+admin:
+  management:
+    database: /var/lib/conduit/management.db
+    audit_export:
+      - name: siem                       # 1-64 of a-z 0-9 - _; the delivery mark is kept under it
+        syslog:
+          address: siem.example.com:6514
+          transport: tls                 # tls (default), tcp or udp
+          ca: /etc/conduit/siem-ca.pem   # default: the system's CA certificates
+          server_name: siem.example.com  # default: the address's host
+          client_cert: /etc/conduit/siem-client.pem   # when the collector wants mutual TLS
+          client_key: /etc/conduit/siem-client.key
+          facility: authpriv             # default; or auth, daemon, user, local0-local7
+          app_name: conduit              # default
+      - name: archive
+        file:
+          path: /var/log/conduit/audit.jsonl
+```
+
+**Delivery.** The database is also the outbox. Each destination keeps the id of the last
+record it delivered (in the database, so it survives restarts and upgrades), reads the next
+records in id order, at most 500 at a time, and moves its mark only once they are written:
+for a file, after `fsync`. A destination that is down or refuses the connection keeps its
+records and is retried with backoff (1 s up to 60 s) on a thread of its own, so a slow or
+unreachable collector never holds up management or the proxy. The guarantee is
+*at least once*: a record can arrive twice (a crash between sending and recording the mark,
+old and new process overlapping in a graceful upgrade), so receivers deduplicate on
+`host` + `id`. Records are lost only when a destination stays down longer than
+`audit_retention`: the ones retention deleted first are counted in
+`conduit_audit_export_skipped_records_total` and logged.
+
+Syslog over TCP and TLS has no acknowledgement (RFC 5425 and 6587 define none): a batch the
+collector's kernel accepted is delivered as far as conduit can tell, and a collector that
+crashes before it stores it loses it. Conduit checks that the connection is still open before
+each batch, so a collector that restarted between batches costs nothing. Where every record
+must be stored, use the `file` destination with a shipper that keeps its own position (Fluent
+Bit `tail` with `db`, Vector `file`, Filebeat, the Splunk universal forwarder). UDP drops
+records without notice whenever the network or the collector does; only use it on loopback.
+
+**The record** is the same JSON object in a file line and a syslog message:
+
+```json
+{"schema":"conduit.audit.v1","id":42,"time":"2026-11-12T16:51:35Z","host":"edge-1",
+ "service":"conduit","action":"auth.login","outcome":"failed",
+ "actor":{"kind":"anonymous","id":null,"name":"alice"},"target":"user:alice",
+ "client_ip":"203.0.113.9","detail":{"reason":"bad credentials"}}
+```
+
+`schema` changes only when a field changes meaning or goes away; new fields may be added. As
+in the API, records never contain secrets.
+
+**Syslog** messages follow RFC 5424: `<PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID MSGID - MSG`,
+with the action as MSGID (`auth.login`, `config.apply`, …), no structured data and the JSON
+record as MSG. Severity is `notice` for `ok` and `warning` for `denied` and `failed`. Over
+TCP and TLS, messages are octet-counted (`LEN SP MSG`, RFC 6587 / RFC 5425), which rsyslog
+(`imtcp`), syslog-ng (`syslog()` source), Fluent Bit and Vector (`syslog` sources) read
+directly. TLS is 1.2 or newer and verifies the collector's certificate against `server_name`.
+`tcp` and `udp` to an address that is not loopback are refused unless the destination sets
+`allow_insecure: true`; the records then cross the network in clear text.
+
+**Files** are JSON Lines, created `0600` and appended to. Rotation needs no signal: when
+the path names a different file than the one open (logrotate's default `create` mode), the
+next batch opens it; `deploy/conduit.logrotate` has a block for `audit.jsonl`. Do not use
+`copytruncate`: records written between the copy and the truncation are lost. A line a
+failed write left unfinished is closed before the next record, so readers never see two
+records on one line.
+
+**Monitoring.** `/metrics` has, per destination (`sink`, `kind` labels):
+`conduit_audit_export_records_total`, `conduit_audit_export_errors_total`,
+`conduit_audit_export_skipped_records_total`, `conduit_audit_export_pending_records` and
+`conduit_audit_export_last_success_timestamp_seconds`. Alert on pending records that keep
+growing, or a last success that is too old. Failures are logged once, again after five
+minutes while they last (and when the error changes), and recovery once.
+
+**Changes.** A new destination starts with the oldest record kept. Renaming one starts it
+over (the mark is kept under the name). `audit_export` is in the `admin` section, so changes
+apply after a restart or graceful upgrade.
 
 ## Web console
 
@@ -261,8 +504,10 @@ backends, expiring certificates and failing renewals, failed reloads, drift, pen
 restarts, CrowdSec failures) and the route map (host names → sites → upstreams → backends);
 sites, upstreams, certificates and ACME, security (CrowdSec, AppSec, refusals per plugin) and
 the cache with purge; the configuration state and every revision with its redacted diff and a
-version-checked rollback; forms for sites, upstream pools and certificate files, and an editor
-for the whole document, both of which validate, show the exact lines that change and apply. A
+version-checked rollback; forms for sites, upstream pools and certificate files, and a YAML
+editor for the whole document (highlighting, changed lines marked, Ctrl+F to find and
+replace, Ctrl+Enter to validate, Escape to leave it), both of which validate, show the exact
+lines that change and apply. A
 draft in the editor survives an expired session (for the same account only); when another
 change lands first, the editor merges it into the draft and marks lines both changed as a
 conflict instead of applying either silently; an apply whose answer was lost is retried with
@@ -305,10 +550,10 @@ listener. Request bodies are JSON (`Content-Type: application/json`), at most 16
 
 | Method and path | Role | Body / notes |
 |---|---|---|
-| `GET /auth/session` | — | `{authenticated, role, name, csrf_token, sso, …}` or `{authenticated: false, setup_required, sso: {label}?}`; the CSRF token is derived from the session, so a reloaded page gets it back |
+| `GET /auth/session` | — | `{authenticated, role, name, csrf_token, sso, …}` or `{authenticated: false, setup_required, sso: {label}?, password_login, version}` (`password_login`: whether this client may use the password form) (the version shows on the sign-in screen; `/metrics` states it too); the CSRF token is derived from the session, so a reloaded page gets it back |
 | `GET /auth/oidc/start?return=` | — | redirect to the provider; `return` is a `/console/` path to come back to |
 | `GET /auth/oidc/callback` | — | the provider's answer: session cookie and a redirect, or `/console/?sso_error=` (`expired`, `denied`, `no_role`, `assurance`, `provider`, `invalid`, `disabled`, `unavailable`) |
-| `POST /auth/login` | — | `{username, password}` → session cookie, `{csrf_token, role, expires_at}`; `401`, `429` with `Retry-After`, `409 setup_required` |
+| `POST /auth/login` | — | `{username, password}` → session cookie, `{csrf_token, role, expires_at}`; `401`, `429` with `Retry-After`, `409 setup_required`, `403 password_login_disabled` where `password_login` does not allow this client, `403 cross_origin` from a page elsewhere, `403 proxy_host_rewritten` from a page on `public_url` that reached conduit with another `Host` |
 | `POST /auth/logout` | session | ends the session; `{logout_url}` when the provider's session should end too |
 | `POST /auth/password` | session | `{current_password, new_password}`; other sessions end; `409 sso_account` for SSO accounts |
 | `GET /auth/sessions` | session | your live sessions: address, browser, start, expiry, `current` |
