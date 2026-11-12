@@ -9,7 +9,8 @@
 # llvm-tools` provides one, or point LLVM_PROFDATA at it. Builds use --target so RUSTFLAGS
 # reach conduit and its dependencies but not build scripts and proc macros, and their own
 # target directories, so they never invalidate the ordinary release build.
-# Environment: LLVM_PROFDATA, PGO_SCALE and PGO_PORT_BASE (passed to pgo-train.sh).
+# Environment: LLVM_PROFDATA, CONDUIT_FEATURES (cargo features beyond the defaults, e.g.
+# console), PGO_SCALE and PGO_PORT_BASE (passed to pgo-train.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash scripts/prepare-vendor.sh
@@ -44,7 +45,8 @@ build() {
   read -ra flags <<< "${RUSTFLAGS:-}"
   flags+=("$1")
   CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${flags[*]}") \
-    cargo build --release --locked --target "$host" --target-dir "$2"
+    cargo build --release --locked --target "$host" --target-dir "$2" \
+      ${CONDUIT_FEATURES:+--features "$CONDUIT_FEATURES"}
 }
 
 echo "pgo: instrumented build"
