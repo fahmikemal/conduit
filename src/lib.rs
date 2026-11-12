@@ -10,6 +10,8 @@ pub mod admin;
 pub mod auth;
 pub mod cache;
 pub mod config;
+#[cfg(feature = "console")]
+pub mod console;
 pub mod crowdsec;
 pub mod exploits;
 pub mod files;
@@ -30,6 +32,8 @@ pub mod replace;
 pub mod route;
 pub mod rules;
 pub mod runtime;
+#[cfg(feature = "management")]
+pub mod summary;
 pub mod timefmt;
 pub mod tls;
 pub mod units;

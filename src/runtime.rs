@@ -208,6 +208,15 @@ impl Router {
     pub fn len(&self) -> usize {
         self.exact.len() + self.wildcard.len()
     }
+
+    /// Every host name (`*.example.com` for wildcards) and the site it routes to.
+    pub fn hosts(&self) -> impl Iterator<Item = (String, &Arc<Site>)> {
+        self.exact.iter().map(|(h, s)| (h.clone(), s)).chain(
+            self.wildcard
+                .iter()
+                .map(|(suffix, s)| (format!("*{suffix}"), s)),
+        )
+    }
 }
 
 pub struct Runtime {

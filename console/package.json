@@ -1,0 +1,28 @@
+{
+  "name": "conduit-console",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Conduit's web console, bundled into the binary by the `console` cargo feature",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "test": "bun test tests/",
+    "e2e": "node e2e/flows.mjs ${CONSOLE_URL:-http://127.0.0.1:18490} ${CONSOLE_SHOTS:-e2e/shots}",
+    "capture": "node e2e/capture.mjs ${CONSOLE_URL:-http://127.0.0.1:18490} ${CONSOLE_SHOTS:-e2e/shots}"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@tsconfig/svelte": "^5.0.8",
+    "axe-core": "^4.14.0",
+    "pixelmatch": "7",
+    "pngjs": "7",
+    "puppeteer-core": "^24.43.1",
+    "svelte": "^5.57.3",
+    "svelte-check": "^4.7.8",
+    "typescript": "~6",
+    "vite": "^8.3.8"
+  }
+}

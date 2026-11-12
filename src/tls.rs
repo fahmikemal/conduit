@@ -91,6 +91,27 @@ impl CertKey {
     }
 }
 
+impl CertKey {
+    /// notBefore as seconds since the Unix epoch.
+    pub fn not_before_unix(&self) -> i64 {
+        Asn1Time::from_unix(0)
+            .and_then(|epoch| epoch.diff(self.leaf.not_before()))
+            .map_or(0, |d| i64::from(d.days) * 86_400 + i64::from(d.secs))
+    }
+
+    /// The issuer's organization, or its common name.
+    pub fn issuer(&self) -> Option<String> {
+        let name = self.leaf.issuer_name();
+        [
+            openssl::nid::Nid::ORGANIZATIONNAME,
+            openssl::nid::Nid::COMMONNAME,
+        ]
+        .iter()
+        .find_map(|nid| name.entries_by_nid(*nid).next())
+        .and_then(|e| e.data().to_string().ok())
+    }
+}
+
 #[derive(Default)]
 pub struct CertStore {
     by_name: HashMap<String, Arc<CertKey>>,

@@ -39,8 +39,11 @@ In the project README, the logo is a `<picture>` element. The dark source is the
 | Cream | `#FFF6EE` | Lanes and text on dark grounds |
 | Stone | `#6B5F57` | Secondary text |
 | Paper | `#F7F3EF` | Light page ground |
+| Graphite | `#111110` | Dark ground of the web console |
 
 Use Ember for the inner lane and small accents only. For text on light grounds use Ember Deep, because plain Ember is too light for small text.
+
+The web console's dark theme sits on Graphite, a neutral near-black, instead of Ink, with near-white text (`#F4F1EC`). The mark keeps its reverse colours there: Cream outer lanes and an Ember Bright inner lane. The full console token set is in the [console design lock](../../docs/design/console-mockup/design.md).
 
 ## Type
 

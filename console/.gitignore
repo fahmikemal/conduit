@@ -1,0 +1,5 @@
+node_modules/
+dist/
+e2e/shots/
+# Visual baselines are per machine and browser build (fixtures.json is shared).
+e2e/visual/*/

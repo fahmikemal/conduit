@@ -49,6 +49,7 @@ const ENTRY_OVERHEAD: usize = 256;
 pub struct SiteCache {
     matcher: Option<Matcher>,
     default_ttl: Option<Duration>,
+    stale_if_error: u32,
     defaults: CacheMetaDefaults,
 }
 
@@ -67,8 +68,24 @@ impl SiteCache {
         Ok(SiteCache {
             matcher: c.matcher.as_ref().map(Matcher::compile).transpose()?,
             default_ttl: c.default_ttl.map(|d| d.0),
+            stale_if_error: sie,
             defaults: CacheMetaDefaults::new(no_default_ttl, 0, sie),
         })
+    }
+
+    /// Freshness for responses that state none.
+    pub fn default_ttl(&self) -> Option<Duration> {
+        self.default_ttl
+    }
+
+    /// How long a stale response may stand in for a failing upstream (0: not at all).
+    pub fn stale_if_error(&self) -> Duration {
+        Duration::from_secs(u64::from(self.stale_if_error))
+    }
+
+    /// Whether only some requests use the cache (`cache.match`).
+    pub fn has_match(&self) -> bool {
+        self.matcher.is_some()
     }
 
     /// Whether this request may be answered from, and stored in, the cache.

@@ -118,11 +118,98 @@ pub fn check_admin(admin: &AdminSection) -> Result<(), String> {
     if !(10..=100_000).contains(&m.revision_retention) {
         return Err("admin.management.revision_retention must be between 10 and 100000".into());
     }
+    if m.console && !cfg!(feature = "console") {
+        return Err(
+            "admin.management.console: this conduit was built without the `console` \
+                    feature"
+                .into(),
+        );
+    }
     if admin.tls.is_none() && !is_loopback(listen) && !m.allow_insecure_http {
         return Err(format!(
             "admin.management on {listen} (not loopback) needs admin.tls, or \
              allow_insecure_http: true to send credentials unencrypted"
         ));
+    }
+    if let Some(o) = &m.oidc {
+        check_oidc(o, m).map_err(|e| format!("admin.management.oidc: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `https://` URL, or `http://` to a loopback host (a provider on this machine).
+pub fn oidc_url_ok(url: &str) -> bool {
+    let Ok(u) = url.parse::<http::Uri>() else {
+        return false;
+    };
+    let host = u
+        .host()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    match u.scheme_str() {
+        Some("https") => !host.is_empty(),
+        Some("http") => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+fn check_oidc(o: &OidcSection, m: &ManagementSection) -> Result<(), String> {
+    if !oidc_url_ok(&o.issuer) {
+        return Err("issuer must be an https:// URL (http:// only for a loopback provider)".into());
+    }
+    if o.client_id.is_empty() || o.client_id.len() > 255 {
+        return Err("client_id must be 1 to 255 bytes".into());
+    }
+    match (o.client_auth, o.client_secret.as_deref()) {
+        (OidcClientAuth::None, Some(_)) => {
+            return Err("client_auth: none is a public client and takes no client_secret".into());
+        }
+        (OidcClientAuth::None, None) => {}
+        (_, Some(s)) if !s.is_empty() => {}
+        _ => {
+            return Err(
+                "client_secret is needed (or client_auth: none for a public client)".into(),
+            );
+        }
+    }
+    let cb = o
+        .redirect_url
+        .parse::<http::Uri>()
+        .map_err(|_| "redirect_url is not a URL".to_string())?;
+    if !matches!(cb.scheme_str(), Some("https" | "http")) || cb.host().is_none() {
+        return Err("redirect_url must be an absolute http(s) URL".into());
+    }
+    if cb.path() != "/api/v1/auth/oidc/callback" || cb.query().is_some() {
+        return Err("redirect_url must end in /api/v1/auth/oidc/callback, with no query".into());
+    }
+    if o.roles.claim.is_empty() {
+        return Err("roles.claim must name a claim".into());
+    }
+    if o.roles.admin.is_empty() && o.roles.viewer.is_empty() {
+        return Err("roles needs at least one admin or viewer value".into());
+    }
+    if o.username_claim.is_empty() {
+        return Err("username_claim must name a claim".into());
+    }
+    if o.scopes.iter().any(|s| s.is_empty() || s.contains(' ')) {
+        return Err("scopes must be single words".into());
+    }
+    if o.session_lifetime.0.is_zero() || o.session_lifetime.0 > m.session_lifetime.0 {
+        return Err(
+            "session_lifetime must be positive and at most management's session_lifetime".into(),
+        );
+    }
+    if o.label
+        .as_ref()
+        .is_some_and(|l| l.is_empty() || l.chars().count() > 40)
+    {
+        return Err("label must be 1 to 40 characters".into());
     }
     Ok(())
 }
@@ -290,6 +377,97 @@ pub struct ManagementSection {
     /// and `localhost` (e.g. `conduit-admin.example.com`). Other `Host` headers are refused,
     /// which stops DNS rebinding from a hostile web page.
     pub allowed_hosts: Vec<String>,
+    /// Serve the web console under `/console/` (needs a binary built with the `console`
+    /// feature).
+    pub console: bool,
+    /// Sign-in through an OpenID Connect provider (Authentik, ZITADEL, …), next to local
+    /// accounts.
+    pub oidc: Option<OidcSection>,
+}
+
+/// An OpenID Connect provider for management sign-in: Authorization Code with PKCE; the ID
+/// token is checked (signature, issuer, audience, lifetime, nonce) and its claims mapped to
+/// a role. The identity is bound to issuer + subject, never to a name or e-mail address.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcSection {
+    /// The issuer identifier, exactly as the provider's discovery document states it.
+    pub issuer: String,
+    pub client_id: String,
+    /// Not needed with `client_auth: none` (a public client: PKCE only).
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub client_auth: OidcClientAuth,
+    /// This listener's callback, registered at the provider exactly:
+    /// `https://<admin host>/api/v1/auth/oidc/callback`.
+    pub redirect_url: String,
+    /// Requested scopes; `openid` is always added.
+    #[serde(default = "oidc_default_scopes")]
+    pub scopes: Vec<String>,
+    /// The claim that names the account in conduit (made unique if a local account has it).
+    #[serde(default = "oidc_default_username_claim")]
+    pub username_claim: String,
+    pub roles: OidcRoles,
+    /// When set, the ID token's `acr` must be one of these (and they are requested).
+    #[serde(default)]
+    pub require_acr: Vec<String>,
+    /// When set, the ID token's `amr` must contain one of these (e.g. `mfa`, `otp`, `hwk`).
+    #[serde(default)]
+    pub require_amr: Vec<String>,
+    /// How long a session from this provider lasts: the longest a role removed at the
+    /// provider keeps working here. At most `session_lifetime`.
+    #[serde(default = "oidc_default_session_lifetime")]
+    pub session_lifetime: Dur,
+    /// Shown on the sign-in button ("Sign in with …").
+    #[serde(default)]
+    pub label: Option<String>,
+    /// CA certificates for the provider's TLS (default: the system store).
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Also read claims from the userinfo endpoint (some providers put groups only there).
+    #[serde(default)]
+    pub userinfo: bool,
+    /// Signing out also ends the provider's session (RP-initiated logout), when the
+    /// provider supports it.
+    #[serde(default)]
+    pub provider_logout: bool,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OidcClientAuth {
+    #[default]
+    ClientSecretBasic,
+    ClientSecretPost,
+    /// A public client: no secret, PKCE only.
+    None,
+}
+
+/// Which claim values grant which role. Admin wins when both match; no match is refused.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcRoles {
+    /// A claim name (`groups`, `urn:zitadel:iam:org:project:roles`) or a dotted path into
+    /// nested claims (`realm_access.roles`). Strings, lists of strings and objects (their
+    /// keys) are understood.
+    pub claim: String,
+    #[serde(default)]
+    pub admin: Vec<String>,
+    #[serde(default)]
+    pub viewer: Vec<String>,
+}
+
+fn oidc_default_scopes() -> Vec<String> {
+    vec!["openid".into(), "profile".into(), "email".into()]
+}
+
+fn oidc_default_username_claim() -> String {
+    "preferred_username".into()
+}
+
+fn oidc_default_session_lifetime() -> Dur {
+    Dur(Duration::from_secs(8 * 3600))
 }
 
 impl Default for ManagementSection {
@@ -304,6 +482,8 @@ impl Default for ManagementSection {
             revision_retention: 200,
             allow_insecure_http: false,
             allowed_hosts: Vec::new(),
+            console: false,
+            oidc: None,
         }
     }
 }

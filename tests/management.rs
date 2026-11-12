@@ -1513,3 +1513,1188 @@ fn crash_at_each_transition_recovers() {
         assert!(audit.contains("config.reconcile"), "{point}");
     }
 }
+
+#[test]
+fn status_api_with_etag_and_derived_csrf() {
+    let (env, b) = started("statusapi", "");
+    let a = env.admin;
+    assert_eq!(request(a, "GET", "/api/v1/status", &[], None).status, 401);
+    let r = b.get("/api/v1/status");
+    assert_eq!(r.status, 200);
+    let s = r.json();
+    let alpha = s["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha["hosts"], json!(["alpha.test"]));
+    let etag = r.headers["etag"].clone();
+    let again = request(
+        a,
+        "GET",
+        "/api/v1/status",
+        &[("Cookie", &b.cookie), ("If-None-Match", &etag)],
+        None,
+    );
+    assert_eq!(again.status, 304);
+    assert!(again.body.is_empty());
+    // The CSRF token is derived from the session: a reloaded console gets it back.
+    let me = b.get("/api/v1/auth/session").json();
+    assert_eq!(me["csrf_token"], b.csrf.as_str());
+    let other = Browser::login(a, "root", ADMIN_PW);
+    assert_ne!(other.csrf, b.csrf, "each session has its own token");
+    let r = request(
+        a,
+        "POST",
+        "/api/v1/auth/logout",
+        &[("Cookie", &b.cookie), ("X-CSRF-Token", &other.csrf)],
+        Some(&json!({})),
+    );
+    assert_eq!(r.status, 403, "another session's token is refused");
+}
+
+#[cfg(feature = "console")]
+#[test]
+fn console_is_served_with_a_strict_policy() {
+    let mut env = Env::new("console", "    console: true");
+    env.add_user("root", "admin", ADMIN_PW);
+    env.start();
+    let a = env.admin;
+    let r = raw(
+        a,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{a}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(r.status, 302);
+    assert_eq!(r.headers["location"], "/console/");
+    let r = request(a, "GET", "/console/", &[], None);
+    assert_eq!(r.status, 200);
+    let html = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(
+        html.contains("<div id=\"app\">") && !html.contains("<script>"),
+        "no inline script"
+    );
+    let csp = &r.headers["content-security-policy"];
+    for d in [
+        "default-src 'none'",
+        "script-src 'self'",
+        "frame-ancestors 'none'",
+        "connect-src 'self'",
+    ] {
+        assert!(csp.contains(d), "{csp}");
+    }
+    assert!(!csp.contains("unsafe"), "{csp}");
+    assert_eq!(r.headers["cache-control"], "no-store");
+    // Client-side routes load the app; unknown files are 404.
+    assert_eq!(
+        request(a, "GET", "/console/upstreams?pool=web", &[], None).status,
+        200
+    );
+    assert_eq!(
+        request(a, "GET", "/console/missing.js", &[], None).status,
+        404
+    );
+    // Hashed assets: immutable, gzip when accepted.
+    let js = html
+        .split("src=\"")
+        .filter_map(|s| s.split('"').next())
+        .find(|s| s.ends_with(".js") && s.contains("/assets/"))
+        .expect("module script");
+    let r = request(a, "GET", js, &[("Accept-Encoding", "gzip")], None);
+    assert_eq!(r.status, 200);
+    assert!(r.headers["cache-control"].contains("immutable"));
+    assert_eq!(r.headers["content-encoding"], "gzip");
+    assert!(r.headers["content-type"].starts_with("text/javascript"));
+    assert_eq!(
+        request(a, "GET", &format!("{js}.map"), &[], None).status,
+        404
+    );
+    // The same Host rule as the API.
+    let r = raw(
+        a,
+        "GET /console/ HTTP/1.1\r\nHost: rebinding.example\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(r.status, 421);
+    assert_eq!(
+        request(a, "POST", "/console/", &[], Some(&json!({}))).status,
+        405
+    );
+    // Legacy endpoints are unaffected.
+    assert_eq!(request(a, "GET", "/healthz", &[], None).status, 200);
+}
+
+#[cfg(feature = "console")]
+#[test]
+fn console_off_serves_nothing() {
+    let (env, _) = started("consoleoff", "");
+    let a = env.admin;
+    assert_eq!(request(a, "GET", "/console/", &[], None).status, 404);
+    let r = raw(
+        a,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{a}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(r.status, 404);
+}
+
+#[test]
+fn own_sessions_users_activity_and_audit_filters() {
+    let (env, b) = started("consoleapi", "");
+    let a = env.admin;
+    let other = Browser::login(a, "root", ADMIN_PW);
+    // Wrong password: an audit record with outcome `failed`.
+    let r = request(
+        a,
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(&json!({"username": "root", "password": "wrong password!"})),
+    );
+    assert_eq!(r.status, 401);
+
+    let list = b.get("/api/v1/auth/sessions").json();
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let current: Vec<_> = sessions.iter().filter(|s| s["current"] == true).collect();
+    assert_eq!(current.len(), 1, "exactly one is this request's session");
+    let mine = current[0]["id"].as_i64().unwrap();
+    let theirs = sessions.iter().find(|s| s["current"] == false).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert!(sessions[0].get("client_ip").is_some() && sessions[0].get("user_agent").is_some());
+
+    // The session in use is ended by signing out, not from the list.
+    let r = b.send(
+        "DELETE",
+        &format!("/api/v1/auth/sessions/{mine}"),
+        &json!({}),
+        &[],
+    );
+    assert_eq!(r.status, 409);
+    // Without the CSRF token, nothing happens.
+    let r = request(
+        a,
+        "DELETE",
+        &format!("/api/v1/auth/sessions/{theirs}"),
+        &[("Cookie", &b.cookie)],
+        None,
+    );
+    assert_eq!(r.status, 403);
+    let r = b.send(
+        "DELETE",
+        &format!("/api/v1/auth/sessions/{theirs}"),
+        &json!({}),
+        &[],
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        other.get("/api/v1/status").status,
+        401,
+        "the other session ended"
+    );
+    let r = b.send(
+        "DELETE",
+        &format!("/api/v1/auth/sessions/{theirs}"),
+        &json!({}),
+        &[],
+    );
+    assert_eq!(r.status, 404, "already ended");
+    assert_eq!(
+        b.get("/api/v1/auth/sessions").json()["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Tokens have no sessions.
+    let t = b
+        .send(
+            "POST",
+            "/api/v1/tokens",
+            &json!({"name": "ci", "role": "viewer"}),
+            &[],
+        )
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        bearer(a, "GET", "/api/v1/auth/sessions", &t, None, &[]).status,
+        400
+    );
+
+    let users = b.get("/api/v1/users").json();
+    let root = &users["users"][0];
+    assert_eq!(root["sessions"], 1);
+    assert!(root["last_sign_in"].as_i64().unwrap() > 0);
+
+    // Audit filters, decoded from the query string.
+    let failed = b.get("/api/v1/audit?outcome=not_ok").json();
+    let failed = failed["audit"].as_array().unwrap();
+    assert!(!failed.is_empty() && failed.iter().all(|r| r["outcome"] != "ok"));
+    let family = b.get("/api/v1/audit?action=auth&actor=root").json();
+    assert!(family["audit"].as_array().unwrap().iter().all(|r| {
+        r["action"].as_str().unwrap().starts_with("auth.") && r["actor_name"] == "root"
+    }));
+    let text = b.get("/api/v1/audit?q=session_revoke").json();
+    assert_eq!(text["audit"].as_array().unwrap().len(), 1);
+    let none = b.get("/api/v1/audit?q=no%20such%25thing").json();
+    assert!(none["audit"].as_array().unwrap().is_empty());
+    let future = b.get("/api/v1/audit?since=99999999999").json();
+    assert!(future["audit"].as_array().unwrap().is_empty());
+    assert_eq!(b.get("/api/v1/audit?outcome=maybe").status, 400);
+    assert_eq!(b.get("/api/v1/audit?since=yesterday").status, 400);
+    let actors = b.get("/api/v1/audit/actors").json();
+    assert!(
+        actors["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "root")
+    );
+    // Viewers cannot read the audit log or its actors.
+    assert_eq!(
+        bearer(a, "GET", "/api/v1/audit/actors", &t, None, &[]).status,
+        403
+    );
+}
+
+#[test]
+fn status_details_and_traffic_summary() {
+    let (env, b) = started("summary", "");
+    let s = b.get("/api/v1/status").json();
+    assert!(s["hostname"].is_string());
+    let site = &s["sites"][0];
+    for key in [
+        "force_https",
+        "hsts",
+        "max_body",
+        "read_timeout_seconds",
+        "certificate",
+        "cache_settings",
+    ] {
+        assert!(site.get(key).is_some(), "site lacks {key}: {site}");
+    }
+    let pool = &s["upstreams"][0];
+    for key in ["hash_key", "health_check", "passive"] {
+        assert!(pool.get(key).is_some(), "pool lacks {key}: {pool}");
+    }
+    let backend = &pool["backends"][0];
+    for key in ["ejected_ms", "tls", "requests", "failures"] {
+        assert!(backend.get(key).is_some(), "backend lacks {key}: {backend}");
+    }
+    assert!(s["cache"]["lock_timeout_seconds"].is_number());
+    // The summary exists without the console too (empty: nothing samples it).
+    let m = b.get("/api/v1/metrics/summary");
+    assert_eq!(m.status, 200);
+    let m = m.json();
+    assert_eq!(m["point_seconds"], 60);
+    assert!(m["points"].is_array() && m["blocked"].is_array());
+    assert_eq!(
+        request(env.admin, "GET", "/api/v1/metrics/summary", &[], None).status,
+        401
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Single sign-on: a provider in the test process (discovery, JWKS, token endpoint that
+// checks client authentication and PKCE), and conduit as the relying party.
+
+mod idp {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::{PKey, Private};
+    use openssl::rsa::Rsa;
+    use openssl::sign::Signer;
+    use std::sync::{Arc, Mutex};
+
+    pub const CLIENT: &str = "conduit";
+    pub const SECRET: &str = "s3cret value";
+
+    /// What the next token gets wrong.
+    #[derive(Default, Clone)]
+    pub struct Tamper {
+        pub issuer: Option<String>,
+        pub aud: Option<Value>,
+        pub nonce: Option<String>,
+        pub exp_in: Option<i64>,
+        pub alg_none: bool,
+        pub bad_signature: bool,
+        pub unpublished_key: bool,
+    }
+
+    pub struct Grant {
+        nonce: String,
+        challenge: String,
+        redirect_uri: String,
+        claims: Value,
+    }
+
+    pub struct State {
+        /// Published keys; `signing` names the one that signs.
+        pub keys: Vec<(String, PKey<Private>)>,
+        pub signing: String,
+        pub grants: HashMap<String, Grant>,
+        pub tamper: Tamper,
+        pub up: bool,
+        pub jwks_fetches: usize,
+        pub token_requests: usize,
+    }
+
+    pub struct Idp {
+        pub port: u16,
+        pub state: Arc<Mutex<State>>,
+    }
+
+    pub fn b64(b: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(b)
+    }
+
+    pub fn rsa_key() -> PKey<Private> {
+        PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+    }
+
+    fn form_decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match (
+                b[i],
+                b.get(i + 1).and_then(|&c| hex(c)),
+                b.get(i + 2).and_then(|&c| hex(c)),
+            ) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push(h << 4 | l);
+                    i += 3;
+                }
+                (b'+', _, _) => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                (c, _, _) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    pub fn params(query: &str) -> HashMap<String, String> {
+        query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (form_decode(k), form_decode(v)))
+            .collect()
+    }
+
+    impl Idp {
+        pub fn start() -> Idp {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(Mutex::new(State {
+                keys: vec![("k1".into(), rsa_key())],
+                signing: "k1".into(),
+                grants: HashMap::new(),
+                tamper: Tamper::default(),
+                up: true,
+                jwks_fetches: 0,
+                token_requests: 0,
+            }));
+            let st = state.clone();
+            thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut c) = conn else { continue };
+                    let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                    let st = st.clone();
+                    thread::spawn(move || serve(&mut c, port, &st));
+                }
+            });
+            Idp { port, state }
+        }
+
+        pub fn issuer(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        /// The provider's authorization endpoint after the person signed in: a code for these
+        /// claims, checked like a provider would check the request.
+        pub fn authorize(&self, location: &str, claims: Value) -> (String, String) {
+            let (endpoint, query) = location.split_once('?').expect("query");
+            assert_eq!(endpoint, format!("{}/authorize", self.issuer()));
+            let p = params(query);
+            assert_eq!(p["response_type"], "code");
+            assert_eq!(p["client_id"], CLIENT);
+            assert_eq!(p["code_challenge_method"], "S256");
+            assert!(
+                p["scope"].split(' ').any(|s| s == "openid"),
+                "{}",
+                p["scope"]
+            );
+            for k in ["state", "nonce", "code_challenge", "redirect_uri"] {
+                assert!(p.get(k).is_some_and(|v| !v.is_empty()), "no {k}");
+            }
+            let mut r = [0u8; 12];
+            openssl::rand::rand_bytes(&mut r).unwrap();
+            let code = format!("code-{}", b64(&r));
+            self.state.lock().unwrap().grants.insert(
+                code.clone(),
+                Grant {
+                    nonce: p["nonce"].clone(),
+                    challenge: p["code_challenge"].clone(),
+                    redirect_uri: p["redirect_uri"].clone(),
+                    claims,
+                },
+            );
+            (code, p["state"].clone())
+        }
+    }
+
+    fn reply(c: &mut TcpStream, status: u16, body: &Value) {
+        let b = body.to_string();
+        let _ = write!(
+            c,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+    }
+
+    fn serve(c: &mut TcpStream, port: u16, st: &Arc<Mutex<State>>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            match c.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + 4 + len {
+            match c.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        let body = String::from_utf8_lossy(&buf[head_end + 4..]).to_string();
+        if !st.lock().unwrap().up {
+            return; // An outage: the connection closes without an answer.
+        }
+        let line = head.lines().next().unwrap_or_default().to_string();
+        let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+        let issuer = format!("http://127.0.0.1:{port}");
+        match path.split('?').next().unwrap() {
+            "/.well-known/openid-configuration" => reply(
+                c,
+                200,
+                &json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "jwks_uri": format!("{issuer}/jwks"),
+                    "userinfo_endpoint": format!("{issuer}/userinfo"),
+                    "end_session_endpoint": format!("{issuer}/logout"),
+                    "code_challenge_methods_supported": ["S256"],
+                    "id_token_signing_alg_values_supported": ["RS256"],
+                }),
+            ),
+            "/jwks" => {
+                let mut s = st.lock().unwrap();
+                s.jwks_fetches += 1;
+                let keys: Vec<Value> = s
+                    .keys
+                    .iter()
+                    .map(|(kid, k)| {
+                        let r = k.rsa().unwrap();
+                        json!({ "kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
+                                "n": b64(&r.n().to_vec()), "e": b64(&r.e().to_vec()) })
+                    })
+                    .collect();
+                reply(c, 200, &json!({ "keys": keys }));
+            }
+            "/token" => {
+                let auth = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Authorization: Basic ")
+                            .or_else(|| l.strip_prefix("authorization: Basic "))
+                    })
+                    .map(|v| String::from_utf8(STANDARD.decode(v.trim()).unwrap()).unwrap());
+                let ok_client =
+                    auth.as_deref()
+                        .and_then(|a| a.split_once(':'))
+                        .is_some_and(|(id, secret)| {
+                            form_decode(id) == CLIENT && form_decode(secret) == SECRET
+                        });
+                if !ok_client {
+                    return reply(c, 401, &json!({ "error": "invalid_client" }));
+                }
+                let p = params(&body);
+                let mut s = st.lock().unwrap();
+                s.token_requests += 1;
+                let Some(g) = p.get("code").and_then(|code| s.grants.remove(code)) else {
+                    return reply(
+                        c,
+                        400,
+                        &json!({ "error": "invalid_grant", "error_description": "unknown or used code" }),
+                    );
+                };
+                let pkce = b64(&openssl::sha::sha256(
+                    p.get("code_verifier").map_or("", String::as_str).as_bytes(),
+                ));
+                if p.get("grant_type").map(String::as_str) != Some("authorization_code")
+                    || p.get("redirect_uri") != Some(&g.redirect_uri)
+                    || pkce != g.challenge
+                {
+                    return reply(
+                        c,
+                        400,
+                        &json!({ "error": "invalid_grant", "error_description": "redirect_uri or PKCE mismatch" }),
+                    );
+                }
+                let t = s.tamper.clone();
+                let now = super::store::now();
+                let mut claims = json!({
+                    "iss": t.issuer.clone().unwrap_or(issuer.clone()),
+                    "aud": t.aud.clone().unwrap_or(json!(CLIENT)),
+                    "nonce": t.nonce.clone().unwrap_or(g.nonce.clone()),
+                    "iat": now,
+                    "exp": now + t.exp_in.unwrap_or(300),
+                });
+                for (k, v) in g.claims.as_object().unwrap() {
+                    claims[k] = v.clone();
+                }
+                let access = "access-token-1";
+                // at_hash for RS256: left half of SHA-256.
+                claims["at_hash"] = json!(b64(&openssl::sha::sha256(access.as_bytes())[..16]));
+                let (kid, key) = if t.unpublished_key {
+                    ("k-unpublished".to_string(), rsa_key())
+                } else {
+                    let k = s.keys.iter().find(|(k, _)| *k == s.signing).unwrap();
+                    (k.0.clone(), k.1.clone())
+                };
+                let alg = if t.alg_none { "none" } else { "RS256" };
+                let input = format!(
+                    "{}.{}",
+                    b64(json!({ "alg": alg, "kid": kid, "typ": "JWT" })
+                        .to_string()
+                        .as_bytes()),
+                    b64(claims.to_string().as_bytes())
+                );
+                let mut sig = if t.alg_none {
+                    Vec::new()
+                } else {
+                    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+                    signer.update(input.as_bytes()).unwrap();
+                    signer.sign_to_vec().unwrap()
+                };
+                if t.bad_signature {
+                    sig[10] ^= 0xff;
+                }
+                s.tamper = Tamper::default();
+                drop(s);
+                reply(
+                    c,
+                    200,
+                    &json!({ "access_token": access, "token_type": "Bearer", "expires_in": 300,
+                             "id_token": format!("{input}.{}", b64(&sig)) }),
+                );
+            }
+            _ => reply(c, 404, &json!({ "error": "not_found" })),
+        }
+    }
+}
+
+/// The OIDC part of a management section.
+fn oidc_extra(idp: &idp::Idp, admin: u16, more: &str) -> String {
+    format!(
+        "    oidc:\n      issuer: \"{}\"\n      client_id: {}\n      client_secret: \"{}\"\n      redirect_url: \"http://127.0.0.1:{admin}/api/v1/auth/oidc/callback\"\n      roles: {{ claim: groups, admin: [conduit-admins], viewer: [conduit-viewers] }}\n      label: Example IdP\n{more}",
+        idp.issuer(),
+        idp::CLIENT,
+        idp::SECRET
+    )
+}
+
+fn sso_env(name: &str, idp: &idp::Idp, more: &str) -> Env {
+    let mut env = Env::new(name, "");
+    let extra = oidc_extra(idp, env.admin, more);
+    std::fs::write(&env.cfg, env.config(&extra, &site("alpha", "alpha"))).unwrap();
+    env.add_user("root", "admin", ADMIN_PW);
+    env.start();
+    env
+}
+
+fn cookie_value(set_cookie: &str, name: &str) -> Option<String> {
+    set_cookie
+        .split(", ")
+        .find_map(|c| c.strip_prefix(&format!("{name}=")))
+        .map(|v| v.split(';').next().unwrap().to_string())
+}
+
+/// One sign-in through the provider for `claims`; the callback's answer and the binding.
+fn sso(admin: u16, idp: &idp::Idp, claims: Value) -> (Resp, String, String) {
+    let start = request(
+        admin,
+        "GET",
+        "/api/v1/auth/oidc/start?return=/console/sites",
+        &[],
+        None,
+    );
+    assert_eq!(
+        start.status,
+        302,
+        "{}",
+        String::from_utf8_lossy(&start.body)
+    );
+    let location = start.headers["location"].clone();
+    let set = start.headers.get("set-cookie").cloned().unwrap_or_default();
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Lax"),
+        "{set}"
+    );
+    let binding = cookie_value(&set, "conduit_oidc").expect("binding cookie");
+    let (code, state) = idp.authorize(&location, claims);
+    let path = format!("/api/v1/auth/oidc/callback?code={code}&state={state}");
+    let cb = request(
+        admin,
+        "GET",
+        &path,
+        &[("Cookie", &format!("conduit_oidc={binding}"))],
+        None,
+    );
+    (cb, path, binding)
+}
+
+fn sso_session(cb: &Resp) -> String {
+    assert_eq!(cb.status, 302);
+    assert_eq!(cb.headers["location"], "/console/sites", "{:?}", cb.headers);
+    let set = &cb.headers["set-cookie"];
+    assert!(set.contains("SameSite=Strict"), "{set}");
+    assert!(set.contains("conduit_oidc=;"), "binding cleared: {set}");
+    format!(
+        "conduit_session={}",
+        cookie_value(set, "conduit_session").expect("session")
+    )
+}
+
+fn sso_error(cb: &Resp) -> String {
+    assert_eq!(cb.status, 302, "{}", String::from_utf8_lossy(&cb.body));
+    let loc = &cb.headers["location"];
+    assert!(
+        !cb.headers
+            .get("set-cookie")
+            .is_some_and(|s| s.contains("conduit_session=cds_"))
+    );
+    loc.strip_prefix("/console/?sso_error=")
+        .unwrap_or_else(|| panic!("{loc}"))
+        .to_string()
+}
+
+fn who(admin: u16, cookie: &str) -> Value {
+    request(
+        admin,
+        "GET",
+        "/api/v1/auth/session",
+        &[("Cookie", cookie)],
+        None,
+    )
+    .json()
+}
+
+#[test]
+fn single_sign_on_roles_bindings_and_refusals() {
+    let idp = idp::Idp::start();
+    let env = sso_env("sso", &idp, "      provider_logout: true\n");
+    let admin = env.admin;
+    let anon = request(admin, "GET", "/api/v1/auth/session", &[], None).json();
+    assert_eq!(anon["sso"]["label"], "Example IdP");
+
+    // An administrator by group.
+    let alice = json!({ "sub": "u-alice", "preferred_username": "alice", "groups": ["staff", "conduit-admins"] });
+    let (cb, replay, binding) = sso(admin, &idp, alice.clone());
+    let cookie = sso_session(&cb);
+    let me = who(admin, &cookie);
+    assert_eq!(
+        (
+            me["name"].as_str(),
+            me["role"].as_str(),
+            me["sso"].as_bool()
+        ),
+        (Some("alice"), Some("admin"), Some(true))
+    );
+
+    // The same callback again: the sign-in is used up.
+    let again = request(
+        admin,
+        "GET",
+        &replay,
+        &[("Cookie", &format!("conduit_oidc={binding}"))],
+        None,
+    );
+    assert_eq!(sso_error(&again), "expired");
+
+    // Another browser presenting someone's callback URL (no binding cookie).
+    let start = request(admin, "GET", "/api/v1/auth/oidc/start", &[], None);
+    let (code, state) = idp.authorize(&start.headers["location"], alice.clone());
+    let stolen = request(
+        admin,
+        "GET",
+        &format!("/api/v1/auth/oidc/callback?code={code}&state={state}"),
+        &[("Cookie", "conduit_oidc=someone-else")],
+        None,
+    );
+    assert_eq!(sso_error(&stolen), "expired");
+
+    // The role follows the provider's groups at every sign-in; the account stays the same.
+    let (cb, _, _) = sso(
+        admin,
+        &idp,
+        json!({ "sub": "u-alice", "preferred_username": "alice", "groups": ["conduit-viewers"] }),
+    );
+    let viewer_cookie = sso_session(&cb);
+    assert_eq!(who(admin, &viewer_cookie)["role"], "viewer");
+    // …and the earlier session reads the new role too.
+    assert_eq!(who(admin, &cookie)["role"], "viewer");
+
+    // A name already taken by a local account never takes it over.
+    env.add_user("bob", "viewer", VIEWER_PW);
+    let (cb, _, _) = sso(
+        admin,
+        &idp,
+        json!({ "sub": "u-bob", "preferred_username": "bob", "groups": ["conduit-viewers"] }),
+    );
+    let bob2 = sso_session(&cb);
+    assert_eq!(who(admin, &bob2)["name"], "bob-2");
+    Browser::login(admin, "bob", VIEWER_PW);
+    // A provider account has no password here.
+    let r = request(
+        admin,
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(&json!({"username": "bob-2", "password": "anything at all"})),
+    );
+    assert_eq!(r.status, 401);
+
+    // No matching group: refused, and the account's open sessions end.
+    let (cb, _, _) = sso(
+        admin,
+        &idp,
+        json!({ "sub": "u-alice", "preferred_username": "alice", "groups": ["guests"] }),
+    );
+    assert_eq!(sso_error(&cb), "no_role");
+    assert_eq!(who(admin, &viewer_cookie)["authenticated"], false);
+
+    // Tokens that must not pass.
+    let cases: Vec<(&str, idp::Tamper)> = vec![
+        (
+            "issuer",
+            idp::Tamper {
+                issuer: Some("http://evil.test".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "audience",
+            idp::Tamper {
+                aud: Some(json!("someone-else")),
+                ..Default::default()
+            },
+        ),
+        (
+            "authorized party",
+            idp::Tamper {
+                aud: Some(json!(["conduit", "other"])),
+                ..Default::default()
+            },
+        ),
+        (
+            "nonce",
+            idp::Tamper {
+                nonce: Some("replayed".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "expired",
+            idp::Tamper {
+                exp_in: Some(-600),
+                ..Default::default()
+            },
+        ),
+        (
+            "not accepted",
+            idp::Tamper {
+                alg_none: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "signature",
+            idp::Tamper {
+                bad_signature: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "key",
+            idp::Tamper {
+                unpublished_key: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    let root = Browser::login(admin, "root", ADMIN_PW);
+    for (why, tamper) in cases {
+        idp.state.lock().unwrap().tamper = tamper;
+        let (cb, _, _) = sso(admin, &idp, alice.clone());
+        assert_eq!(sso_error(&cb), "invalid", "{why}");
+        let audit = root
+            .get("/api/v1/audit?action=auth.login&outcome=failed&limit=1")
+            .json();
+        let reason = audit["audit"][0]["detail"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(reason.contains(why), "{why}: {reason}");
+    }
+
+    // The provider refusing (the person cancelled).
+    let start = request(admin, "GET", "/api/v1/auth/oidc/start", &[], None);
+    let binding = cookie_value(&start.headers["set-cookie"], "conduit_oidc").unwrap();
+    let state = idp::params(start.headers["location"].split_once('?').unwrap().1)["state"].clone();
+    let denied = request(
+        admin,
+        "GET",
+        &format!("/api/v1/auth/oidc/callback?error=access_denied&state={state}"),
+        &[("Cookie", &format!("conduit_oidc={binding}"))],
+        None,
+    );
+    assert_eq!(sso_error(&denied), "denied");
+
+    // Role and password of a provider account are the provider's; disabling works here.
+    let (cb, _, _) = sso(admin, &idp, alice.clone());
+    let alice_cookie = sso_session(&cb);
+    let users = root.get("/api/v1/users").json();
+    let alice_id = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["username"] == "alice")
+            .unwrap()["kind"],
+        "oidc"
+    );
+    let r = root.send(
+        "PATCH",
+        &format!("/api/v1/users/{alice_id}"),
+        &json!({"role": "viewer"}),
+        &[],
+    );
+    assert_eq!(
+        (r.status, r.json()["error"]["code"].as_str()),
+        (409, Some("sso_account"))
+    );
+    let csrf = who(admin, &alice_cookie)["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = request(
+        admin,
+        "POST",
+        "/api/v1/auth/password",
+        &[("Cookie", &alice_cookie), ("X-CSRF-Token", &csrf)],
+        Some(&json!({"current_password": "x", "new_password": "a new long password"})),
+    );
+    assert_eq!(r.status, 409);
+    // Signing out names the provider's end-session endpoint.
+    let r = request(
+        admin,
+        "POST",
+        "/api/v1/auth/logout",
+        &[("Cookie", &alice_cookie), ("X-CSRF-Token", &csrf)],
+        Some(&json!({})),
+    );
+    let url = r.json()["logout_url"].as_str().unwrap().to_string();
+    assert!(
+        url.starts_with(&format!(
+            "{}/logout?client_id=conduit&id_token_hint=ey",
+            idp.issuer()
+        )),
+        "{url}"
+    );
+    assert!(
+        url.ends_with(&format!(
+            "&post_logout_redirect_uri=http%3A%2F%2F127.0.0.1%3A{admin}%2Fconsole%2F"
+        )),
+        "{url}"
+    );
+    let r = root.send(
+        "PATCH",
+        &format!("/api/v1/users/{alice_id}"),
+        &json!({"disabled": true}),
+        &[],
+    );
+    assert_eq!(r.status, 200);
+    let (cb, _, _) = sso(admin, &idp, alice.clone());
+    assert_eq!(sso_error(&cb), "disabled");
+
+    // Every outcome is in the audit log, bound to issuer and subject.
+    let ok = root
+        .get("/api/v1/audit?action=auth.login&outcome=ok")
+        .json();
+    assert!(
+        ok["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["target"] == format!("oidc:{}#u-alice", idp.issuer())
+                && a["detail"]["method"] == "oidc")
+    );
+    let denied = root
+        .get("/api/v1/audit?action=auth.login&outcome=denied")
+        .json();
+    let reasons: Vec<String> = denied["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["detail"]["reason"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.contains("no role"))
+            && reasons.iter().any(|r| r.contains("disabled")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn single_sign_on_outage_assurance_and_key_rotation() {
+    let idp = idp::Idp::start();
+    idp.state.lock().unwrap().up = false;
+    let env = sso_env("sso-keys", &idp, "      require_amr: [mfa, hwk]\n");
+    let admin = env.admin;
+    // The provider is down: SSO says so, local accounts keep working.
+    let r = request(admin, "GET", "/api/v1/auth/oidc/start", &[], None);
+    assert_eq!(r.status, 302);
+    assert_eq!(r.headers["location"], "/console/?sso_error=provider");
+    Browser::login(admin, "root", ADMIN_PW);
+    idp.state.lock().unwrap().up = true;
+
+    // Multi-factor required: a password-only sign-in is refused, one with mfa passes.
+    let carol = |amr: Value| json!({ "sub": "u-carol", "preferred_username": "carol", "groups": ["conduit-admins"], "amr": amr });
+    let (cb, _, _) = sso(admin, &idp, carol(json!(["pwd"])));
+    assert_eq!(sso_error(&cb), "assurance");
+    let (cb, _, _) = sso(admin, &idp, carol(json!(["pwd", "mfa"])));
+    sso_session(&cb);
+    let fetched = idp.state.lock().unwrap().jwks_fetches;
+    assert_eq!(fetched, 1);
+
+    // The provider rotates its key: a token signed by a key the cache lacks makes conduit
+    // fetch the keys again (not more often than every 30 s).
+    {
+        let mut s = idp.state.lock().unwrap();
+        s.keys = vec![("k2".into(), idp::rsa_key())];
+        s.signing = "k2".into();
+    }
+    let (cb, _, _) = sso(admin, &idp, carol(json!(["mfa"])));
+    assert_eq!(sso_error(&cb), "invalid", "within 30 s of the last fetch");
+    thread::sleep(Duration::from_secs(31));
+    let (cb, _, _) = sso(admin, &idp, carol(json!(["mfa"])));
+    sso_session(&cb);
+    assert_eq!(idp.state.lock().unwrap().jwks_fetches, 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Structured edits: the forms' schema, field values, patches through the API and the CLI.
+
+#[test]
+fn structured_edits_keep_comments_unknown_keys_and_secrets() {
+    let (env, b) = started("patch", "");
+    env.add_user("bob", "viewer", VIEWER_PW);
+    let viewer = Browser::login(env.admin, "bob", VIEWER_PW);
+    let schema = viewer.get("/api/v1/config/schema").json();
+    let ids: Vec<&str> = schema["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["site", "upstream", "certificate"]);
+    assert!(
+        schema["sections"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["key"] == "hsts")
+    );
+
+    let v = viewer
+        .get("/api/v1/config/value?path=sites%5Bid%3Dalpha%5D.hosts")
+        .json();
+    assert_eq!(v["value"], json!(["alpha.test"]));
+    let base = v["revision"].as_i64().unwrap();
+    // The secret reads as its placeholder, never its value.
+    let secret = b
+        .get(
+            "/api/v1/config/value?path=sites%5Bid%3Dguarded%5D.plugins%5B0%5D.basic_auth.users.ops",
+        )
+        .json();
+    assert!(
+        secret["value"].as_str().unwrap().starts_with("<redacted:"),
+        "{secret}"
+    );
+
+    let ops = json!([
+        { "op": "set", "path": "sites[id=alpha].hsts", "value": "max-age=63072000" },
+        { "op": "set", "path": "sites[id=guarded].max_body_size", "value": "1m" },
+        { "op": "append", "path": "sites", "value": { "id": "beta", "hosts": ["beta.test", "*.beta.test"], "upstream": "http://127.0.0.1:1" } },
+    ]);
+    // A viewer may preview an edit…
+    let r = viewer.send(
+        "POST",
+        "/api/v1/config/patch",
+        &json!({ "base_revision": base, "ops": ops }),
+        &[],
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let p = r.json();
+    let doc = p["document"].as_str().unwrap().to_string();
+    assert!(doc.starts_with("# managed by the e2e test\n"), "{doc}");
+    assert!(
+        doc.contains("<redacted:")
+            && !doc.contains(ops_hash())
+            && !doc.contains("upstream-secret-value")
+    );
+    assert_eq!(p["validation"]["changed"], true);
+    let diff = p["validation"]["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("+    hsts: max-age=63072000") && diff.contains("+  - id: beta"),
+        "{diff}"
+    );
+    // …but not apply it.
+    assert_eq!(viewer.apply(base, &doc, "k-viewer").status, 403);
+
+    // An administrator applies the previewed document like any other.
+    let r = b.apply(base, &doc, "k-patch");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["operation"]["state"], "active");
+    let file = env.file();
+    assert!(file.starts_with("# managed by the e2e test\n"));
+    assert!(
+        file.contains(ops_hash()) && file.contains("upstream-secret-value"),
+        "secrets kept"
+    );
+    assert!(
+        file.contains("    hsts: max-age=63072000\n")
+            && file.contains("  - id: beta\n    hosts: [beta.test, \"*.beta.test\"]\n"),
+        "{file}"
+    );
+    wait_until("beta serves", Duration::from_secs(10), || {
+        env.site_body("beta.test").0 == 502
+    });
+
+    // Stale base, unknown item, bad path.
+    let stale = b.send(
+        "POST",
+        "/api/v1/config/patch",
+        &json!({ "base_revision": base, "ops": ops }),
+        &[],
+    );
+    assert_eq!(
+        (stale.status, stale.json()["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    let latest = b.get("/api/v1/config").json()["revision"].as_i64().unwrap();
+    for (op, why) in [
+        (
+            json!({ "op": "set", "path": "sites[id=nope].hsts", "value": "x" }),
+            "no item has id nope",
+        ),
+        (
+            json!({ "op": "set", "path": "sites[", "value": "x" }),
+            "bad path",
+        ),
+    ] {
+        let r = b.send(
+            "POST",
+            "/api/v1/config/patch",
+            &json!({ "base_revision": latest, "ops": [op] }),
+            &[],
+        );
+        assert_eq!(r.status, 422);
+        assert!(r.json()["error"]["message"].as_str().unwrap().contains(why));
+    }
+    // A value the configuration refuses is caught by validation, before anything applies.
+    let r = b.send("POST", "/api/v1/config/patch", &json!({ "base_revision": latest, "ops": [{ "op": "set", "path": "sites[id=alpha].max_body_size", "value": "lots" }] }), &[]);
+    assert_eq!(
+        (r.status, r.json()["error"]["code"].as_str()),
+        (422, Some("invalid_configuration"))
+    );
+
+    // The CLI edits with the same engine: a dry run changes nothing, then it applies.
+    let before = env.file();
+    let (ok, out, err) = env.manage(
+        &[
+            "config",
+            "edit",
+            "--set",
+            "sites[id=alpha].hsts=max-age=1",
+            "--remove",
+            "sites[id=guarded].max_body_size",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("-    hsts: max-age=63072000")
+            && out.contains("+    hsts: max-age=1")
+            && out.contains("dry run"),
+        "{out}"
+    );
+    assert_eq!(env.file(), before);
+    let (ok, out, err) = env.manage(
+        &[
+            "config",
+            "edit",
+            "--set",
+            "sites[id=alpha].hsts=max-age=1",
+            "--set",
+            "upstreams.extra={\"backends\":[\"http://127.0.0.1:1\"],\"retries\":2}",
+        ],
+        None,
+    );
+    assert!(ok, "{out}{err}");
+    let file = env.file();
+    assert!(file.contains("    hsts: max-age=1\n"), "{file}");
+    // A section that did not exist is added at the end of the document.
+    assert!(
+        file.contains("\nupstreams: { extra: { backends: [http://127.0.0.1:1], retries: 2 } }\n"),
+        "{file}"
+    );
+    assert!(file.starts_with("# managed by the e2e test\n") && file.contains(ops_hash()));
+    let audit = b.get("/api/v1/audit?action=config.apply&outcome=ok").json();
+    assert!(audit["audit"].as_array().unwrap().len() >= 2);
+}

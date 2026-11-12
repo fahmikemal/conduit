@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>conduit console: cache</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;600&amp;family=Geist+Mono:wght@400&amp;display=swap">
+<link rel="stylesheet" href="console.css">
+<script src="mockup.js" defer></script>
+</head>
+<body>
+<div class="cd ">
+<div class="shell">
+
+<nav class="side" aria-label="Console">
+  <a class="brand" href="overview.html" aria-label="conduit, overview">
+    <svg viewBox="6 6 88 88" width="26" height="26" aria-hidden="true"><path d="M90 10H50A40 40 0 0 0 50 90H90"></path><path d="M80 24H50A26 26 0 0 0 50 76H80"></path><path class="lane-in" d="M70 38H50A12 12 0 0 0 50 62H70"></path></svg>
+    <span>conduit</span>
+  </a>
+  <button type="button" class="ib menu-btn" aria-label="Menu"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg></button>
+  <div class="navs">
+    <div class="navg">
+      <span class="navl">Monitor</span>
+      <a class="nav" href="overview.html" title="Overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg><span class="lb">Overview</span></a>
+      <a class="nav" href="sites.html" title="Sites"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"></path></svg><span class="lb">Sites</span></a>
+      <a class="nav" href="upstreams.html" title="Upstreams"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1.5"></rect><rect x="4" y="14" width="16" height="6" rx="1.5"></rect><path d="M8 7h.01M8 17h.01"></path></svg><span class="lb">Upstreams</span></a>
+      <a class="nav" href="certificates.html" title="Certificates"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="2"></rect><path d="M8 8h8M8 12h4M14 16v5l2-1.5 2 1.5v-5"></path></svg><span class="lb">Certificates</span></a>
+      <a class="nav" href="security.html" title="Security"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"></path></svg><span class="lb">Security</span></a>
+      <a class="nav on" href="cache.html" title="Cache" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4"></path></svg><span class="lb">Cache</span></a>
+    </div>
+    <div class="navg">
+      <span class="navl">Change</span>
+      <a class="nav" href="configuration.html" title="Configuration"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"></path><circle cx="16" cy="7" r="2"></circle><circle cx="8" cy="17" r="2"></circle></svg><span class="lb">Configuration</span></a>
+    </div>
+    <div class="navg">
+      <span class="navl">Administer</span>
+      <a class="nav" href="audit.html" title="Audit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"></path></svg><span class="lb">Audit</span></a>
+      <a class="nav" href="access.html" title="Access"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"></circle><path d="M11 12l8-8M16 7l3 3"></path></svg><span class="lb">Access</span></a>
+    </div>
+  </div>
+  <div class="side-foot">
+    <a class="nav" href="account.html" title="Account"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"></path></svg><span class="lb">Account</span></a>
+  </div>
+</nav>
+
+<div class="main">
+  <header class="top">
+    <span class="id strong cut">edge-01</span>
+    <a class="tag t-warn" href="configuration.html"><span class="g g-warn"></span>Restart pending</a>
+    <span class="grow"></span>
+    <span class="live" role="status" aria-label="Updated 8 seconds ago"><span class="g g-ok"></span>Live · 8 s</span>
+    <button type="button" class="ib" aria-label="Switch theme"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 4v16a8 8 0 0 0 0-16z" fill="currentColor"></path></svg></button>
+    <a class="ib" href="account.html" aria-label="Account: alice, admin"><span class="av">A</span></a>
+  </header>
+
+  <main class="page">
+    <div class="head">
+      <div class="head-t">
+        <h1>Cache</h1>
+        <div class="chips"><span class="chip"><b>2</b> sites</span><span class="chip">max object <b>8 MB</b></span></div>
+      </div>
+    </div>
+
+    <section class="box" aria-label="Cache summary">
+      <div class="figs">
+        <div class="fig">
+          <span class="xs muted">Size</span>
+          <b>41.2 <small>/ 64 MB</small></b>
+          <span class="meter" role="img" aria-label="64 percent of the cache is in use" style="margin-top: 10px"><span style="width: 64%"></span></span>
+        </div>
+        <div class="fig">
+          <span class="xs muted">Objects</span>
+          <b>3,482</b>
+        </div>
+        <div class="fig">
+          <span class="xs muted">Evicted</span>
+          <b>1,207</b>
+          <span class="xs muted">since start</span>
+        </div>
+        <div class="fig">
+          <span class="xs muted">Lock timeout</span>
+          <b>5 <small>s</small></b>
+        </div>
+      </div>
+    </section>
+
+    <section class="box" aria-labelledby="h-sites">
+      <div class="box-h">
+        <h2 id="h-sites">Cached sites</h2>
+      </div>
+      <table class="tbl">
+        <thead>
+          <tr><th scope="col">Site</th><th scope="col">Default TTL</th><th scope="col">Stale on error</th><th scope="col">Hosts</th><th scope="col" class="num">Purge</th></tr>
+        </thead>
+        <tbody>
+          <tr class=""><td><a class="id strong" href="sites.html">portal</a></td><td data-l="TTL">10 m</td><td data-l="Stale">1 h</td><td class="id hide-s">portal.example.com</td><td class="st num"><button class="btn sm danger" type="button">Purge</button></td></tr>
+          <tr class=""><td><a class="id strong" href="sites.html">app</a></td><td data-l="TTL">from upstream</td><td class="muted" data-l="Stale">off</td><td class="id hide-s">app.example.com</td><td class="st num"><button class="btn sm danger" type="button">Purge</button></td></tr>
+        </tbody>
+      </table>
+
+      
+
+      
+    </section>
+  </main>
+</div>
+
+</div>
+</div>
+</body>
+</html>

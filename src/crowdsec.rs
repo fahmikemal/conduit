@@ -942,6 +942,28 @@ pub struct AppSec {
     client: httpc::Client,
 }
 
+impl AppSec {
+    /// The component's address without credentials or query, for status pages.
+    pub fn endpoint(&self) -> String {
+        let host = self.url.host().unwrap_or("");
+        let port = self
+            .url
+            .port_u16()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        format!(
+            "{}://{host}{port}{}",
+            self.url.scheme_str().unwrap_or("http"),
+            self.url.path()
+        )
+    }
+
+    /// Whether requests pass when AppSec gives no verdict.
+    pub fn fails_open(&self) -> bool {
+        !self.block_on_failure
+    }
+}
+
 pub enum Verdict {
     Allow,
     Block(u16),

@@ -182,6 +182,21 @@ pub struct MemberStatus<'a> {
     pub ejected: bool,
     pub in_flight: usize,
     pub http_version: &'static str,
+    /// Milliseconds until an ejected backend is tried again (0 when not ejected).
+    pub ejected_ms: u64,
+    pub tls: bool,
+    /// Requests sent and failures since the pool was built.
+    pub requests: u64,
+    pub failures: u64,
+}
+
+/// What a pool checks, for the status page.
+#[derive(Clone, Debug)]
+pub struct CheckInfo {
+    pub tcp: bool,
+    pub path: String,
+    pub interval: Duration,
+    pub timeout: Duration,
 }
 
 pub struct Pool {
@@ -195,6 +210,7 @@ pub struct Pool {
     passive_failures: u32,
     passive_eject: Duration,
     probe_interval: Option<Duration>,
+    pub check: Option<CheckInfo>,
     next_probe: AtomicU64,
     probing: AtomicBool,
     rotor: AtomicUsize,
@@ -385,6 +401,12 @@ impl Pool {
             passive_failures: cfg.passive.failures,
             passive_eject: cfg.passive.eject.0,
             probe_interval: cfg.health_check.as_ref().map(|h| h.interval.0),
+            check: cfg.health_check.as_ref().map(|h| CheckInfo {
+                tcp: h.kind == ProbeType::Tcp,
+                path: h.path.clone(),
+                interval: h.interval.0,
+                timeout: h.timeout.0,
+            }),
             next_probe: AtomicU64::new(0),
             probing: AtomicBool::new(false),
             rotor: AtomicUsize::new(0),
@@ -524,7 +546,28 @@ impl Pool {
             ejected: m.target.ejected(now),
             in_flight: m.target.in_flight.load(Relaxed),
             http_version: m.target.http_version.as_str(),
+            ejected_ms: m.target.ejected_until.load(Relaxed).saturating_sub(now),
+            tls: m.target.tls,
+            requests: m.target.requests.get(),
+            failures: m.target.failures.get(),
         })
+    }
+
+    /// Consecutive errors that eject a backend (0: off) and for how long.
+    pub fn passive(&self) -> (u32, Duration) {
+        (self.passive_failures, self.passive_eject)
+    }
+
+    /// What `hash` balancing keys on, in configuration terms (`None` for other modes).
+    pub fn hash_key(&self) -> Option<String> {
+        match &self.hash_key {
+            HashKey::None => None,
+            HashKey::ClientIp => Some("client_ip".into()),
+            HashKey::Uri => Some("uri".into()),
+            HashKey::Path => Some("path".into()),
+            HashKey::Header(h) => Some(format!("header:{h}")),
+            HashKey::Cookie(c) => Some(format!("cookie:{c}")),
+        }
     }
 
     /// Start a round of active checks if one is due and none is running.

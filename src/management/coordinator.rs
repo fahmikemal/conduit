@@ -48,7 +48,7 @@ impl Refusal {
         }
     }
 
-    fn with(mut self, detail: serde_json::Value) -> Refusal {
+    pub fn with(mut self, detail: serde_json::Value) -> Refusal {
         self.detail = Some(detail);
         self
     }

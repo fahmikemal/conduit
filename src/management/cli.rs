@@ -103,6 +103,25 @@ pub enum ConfigCmd {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
+    /// Change single fields, keeping the rest of the file as written (comments included),
+    /// e.g. --set 'sites[id=app].hsts=max-age=63072000' --remove 'upstreams.web.sni'.
+    /// Values are JSON when they parse as JSON (2, true, ["a","b"]), text otherwise.
+    Edit {
+        #[arg(long = "set", value_name = "PATH=VALUE")]
+        set: Vec<String>,
+        #[arg(long = "append", value_name = "PATH=VALUE")]
+        append: Vec<String>,
+        #[arg(long = "remove", value_name = "PATH")]
+        remove: Vec<String>,
+        /// The revision the edits are based on; the latest when omitted
+        #[arg(long)]
+        base_revision: Option<i64>,
+        /// Show the validated change without applying it
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
     /// Make an older revision's configuration the new one
     Rollback {
         revision: i64,
@@ -544,6 +563,84 @@ fn configure(c: &Ctx, actor: &Actor, cmd: ConfigCmd) -> Result<(), String> {
                     client_ip: "",
                     idempotency_key: &key,
                     base_revision,
+                    document: &document,
+                    kind: "apply",
+                })
+                .map_err(refusal)?;
+            report(&coord, r.operation.id, r.replayed)?;
+        }
+        ConfigCmd::Edit {
+            set,
+            append,
+            remove,
+            base_revision,
+            dry_run,
+            idempotency_key,
+        } => {
+            use super::patch::Op;
+            let pair = |s: &str| -> Result<(String, serde_json::Value), String> {
+                // The path ends at the first `=` outside `[k=v]` selectors.
+                let mut depth = 0i32;
+                let eq = s
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        match c {
+                            '[' => depth += 1,
+                            ']' => depth -= 1,
+                            _ => {}
+                        }
+                        c == '=' && depth == 0
+                    })
+                    .map(|(i, _)| i)
+                    .filter(|&i| i > 0)
+                    .ok_or_else(|| format!("{s:?}: expected PATH=VALUE"))?;
+                let raw = &s[eq + 1..];
+                let value = serde_json::from_str(raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.to_string()));
+                Ok((s[..eq].to_string(), value))
+            };
+            let mut ops = Vec::new();
+            for s in &set {
+                let (path, value) = pair(s)?;
+                ops.push(Op::Set { path, value });
+            }
+            for s in &append {
+                let (path, value) = pair(s)?;
+                ops.push(Op::Append { path, value });
+            }
+            for path in remove {
+                ops.push(Op::Remove { path });
+            }
+            let latest = coord.latest().map_err(refusal)?;
+            let base = base_revision.unwrap_or(latest.id);
+            let text = latest
+                .content
+                .clone()
+                .ok_or("the latest revision has no stored configuration")?;
+            let document = super::patch::apply(&text, &ops)?;
+            let v = coord.validate(base, &document).map_err(refusal)?;
+            if !v.changed {
+                println!("no change: revision {} already says this", latest.id);
+                return Ok(());
+            }
+            print!("{}", v.diff);
+            for w in &v.warnings {
+                println!("warning: {w}");
+            }
+            if !v.pending_restart.is_empty() {
+                println!("after a restart: {}", v.pending_restart.join(", "));
+            }
+            if dry_run {
+                println!("(dry run: nothing applied)");
+                return Ok(());
+            }
+            let key = idempotency_key.unwrap_or_else(|| crypto::new_token("cli-"));
+            let r = coord
+                .change(&ChangeRequest {
+                    actor,
+                    client_ip: "",
+                    idempotency_key: &key,
+                    base_revision: base,
                     document: &document,
                     kind: "apply",
                 })

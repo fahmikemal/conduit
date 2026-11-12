@@ -1,0 +1,70 @@
+# The web console against a real conduit: build (unit tests, type check, size budget), the
+# end-to-end flows and the sweep of every screen in Chrome and Firefox, and the visual
+# comparison. Visual baselines depend on the machine and browser build, so this job keeps its
+# own in the Actions cache: written on main, compared against on pull requests (a difference
+# fails the job and its screenshots and diffs are uploaded for review).
+name: console
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "console/**"
+      - "src/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build-console.sh"
+      - "scripts/console-*.sh"
+      - ".github/workflows/console.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CONSOLE_VISUAL_PLATFORM: ci
+      CONSOLE_SHOTS: ${{ github.workspace }}/console/e2e/shots
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare vendored Pingora
+        run: bash scripts/prepare-vendor.sh
+      - name: Restore visual baselines
+        id: baselines
+        uses: actions/cache/restore@v4
+        with:
+          path: console/e2e/visual/ci
+          key: console-visual-${{ hashFiles('console/e2e/visual/fixtures.json') }}-${{ github.sha }}
+          restore-keys: console-visual-${{ hashFiles('console/e2e/visual/fixtures.json') }}-
+      - name: Console checks
+        run: |
+          # No baselines yet (first run, or new fixtures): write them instead of comparing.
+          if [ -z "$(ls -A console/e2e/visual/ci 2>/dev/null)" ] || [ "$GITHUB_REF" = refs/heads/main ]; then
+            export CONSOLE_VISUAL=update
+          fi
+          CHROME_PATH=$(command -v google-chrome) FIREFOX_PATH=$(command -v firefox) scripts/console-check.sh
+      - name: Save visual baselines
+        if: github.ref == 'refs/heads/main' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: console/e2e/visual/ci
+          key: console-visual-${{ hashFiles('console/e2e/visual/fixtures.json') }}-${{ github.sha }}
+      - name: Upload screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-screenshots
+          path: console/e2e/shots
+          retention-days: 14

@@ -314,11 +314,49 @@ pub async fn audit_purge(
     .await;
 }
 
+/// One query parameter, percent- and `+`-decoded (invalid UTF-8 is replaced).
 fn query_param(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        (k == name).then(|| v.to_string())
+        (k == name).then(|| url_decode(v))
     })
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' => match (
+                b.get(i + 1).and_then(|&c| hex(c)),
+                b.get(i + 2).and_then(|&c| hex(c)),
+            ) {
+                (Some(h), Some(l)) => {
+                    out.push(h << 4 | l);
+                    i += 2;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A non-empty, decoded query parameter of at most `max` bytes.
+fn filter_param(query: &str, name: &str, max: usize) -> Result<Option<String>, Refusal> {
+    match query_param(query, name).filter(|v| !v.is_empty()) {
+        Some(v) if v.len() > max => Err(Refusal::new(
+            400,
+            "bad_request",
+            format!("{name} is longer than {max} bytes"),
+        )),
+        v => Ok(v),
+    }
 }
 
 fn page(query: &str) -> Result<(Option<i64>, i64), Refusal> {
@@ -350,6 +388,8 @@ fn identity_json(id: &Identity) -> Value {
         "role": id.role,
         "expires_at": id.expires_at,
         "session": id.session.is_some(),
+        "sso": id.sso,
+        "csrf_token": id.session.as_ref().map(|s| &s.csrf_token),
     })
 }
 
@@ -378,6 +418,29 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
         (["auth", "login"], &Method::POST) => login(m, session, ip).await,
         (["auth", "logout"], &Method::POST) => logout(m, session, ip).await,
         (["auth", "password"], &Method::POST) => change_password(m, session, ip).await,
+        (["auth", "oidc", "start"], &Method::GET) => oidc_start(m, &query).await,
+        (["auth", "oidc", "callback"], &Method::GET) => oidc_callback(m, session, &query, ip).await,
+        (["status"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let mut body = serde_json::to_vec(&crate::admin::status_json(m.core().shared()))
+                .unwrap_or_default();
+            body.push(b'\n');
+            let etag = format!("\"{}\"", &crypto::sha256_hex(&body)[..32]);
+            if header_str(session, "if-none-match") == Some(etag.as_str()) {
+                let mut r = base(304).body(Vec::new()).expect("valid response");
+                r.headers_mut()
+                    .insert(header::ETAG, HeaderValue::from_str(&etag).expect("ascii"));
+                return Ok(r);
+            }
+            let mut r = base(200)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body.len())
+                .body(body)
+                .expect("valid response");
+            r.headers_mut()
+                .insert(header::ETAG, HeaderValue::from_str(&etag).expect("ascii"));
+            Ok(r)
+        }
         (["config"], &Method::GET) => {
             authorize(m, session, Role::Viewer).await?;
             config_state(m).await
@@ -391,6 +454,41 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             let c = m.ready()?.clone();
             let v = blocking(move || c.validate(body.base_revision, &body.document)).await?;
             Ok(json_reply(200, &json!(v)))
+        }
+        (["config", "schema"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            Ok(json_reply(200, &super::schema::json()))
+        }
+        (["config", "value"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let path = filter_param(&query, "path", 512)?
+                .ok_or_else(|| Refusal::new(400, "bad_request", "send ?path=sites[id=…].…"))?;
+            let c = m.ready()?.clone();
+            blocking(move || {
+                let (revision, doc) = redacted_latest(&c, None)?;
+                let value =
+                    super::patch::get(&doc, &path).map_err(|e| Refusal::new(422, "bad_path", e))?;
+                Ok(json_reply(
+                    200,
+                    &json!({ "revision": revision, "path": path, "value": value }),
+                ))
+            })
+            .await
+        }
+        (["config", "patch"], &Method::POST) => {
+            authorize(m, session, Role::Viewer).await?;
+            need_json(session)?;
+            let body: PatchBody = parse_json(&read_body(session, SMALL_BODY * 8).await?)?;
+            let _slot = m.auth.slot().await?;
+            let c = m.ready()?.clone();
+            blocking(move || {
+                let (revision, doc) = redacted_latest(&c, Some(body.base_revision))?;
+                let document = super::patch::apply(&doc, &body.ops)
+                    .map_err(|e| Refusal::new(422, "bad_edit", e))?;
+                let validation = c.validate(revision, &document)?;
+                Ok(json_reply(200, &json!({ "base_revision": revision, "document": document, "validation": validation })))
+            })
+            .await
         }
         (["config", "apply"], &Method::POST) => {
             let id = authorize(m, session, Role::Admin).await?;
@@ -448,10 +546,82 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 None => Err(Refusal::new(404, "not_found", "no such operation")),
             }
         }
+        (["auth", "sessions"], &Method::GET) => {
+            let id = authorize(m, session, Role::Viewer).await?;
+            let (user, current) = own_session(&id)?;
+            let idle = idle_secs(m);
+            let c = m.ready()?.clone();
+            let mut list =
+                blocking(move || lock(&c).live_sessions(user, idle).map_err(Refusal::from)).await?;
+            for s in &mut list {
+                s.current = s.id == current;
+            }
+            Ok(json_reply(200, &json!({ "sessions": list })))
+        }
+        (["auth", "sessions", sid], &Method::DELETE) => {
+            let id = authorize(m, session, Role::Viewer).await?;
+            let (user, current) = own_session(&id)?;
+            let sid = id_segment(sid)?;
+            if sid == current {
+                return Err(Refusal::new(
+                    409,
+                    "current_session",
+                    "this is the session in use: sign out instead",
+                ));
+            }
+            let c = m.ready()?.clone();
+            blocking(move || {
+                lock(&c)
+                    .write(|tx| {
+                        if !store::revoke_own_session(tx, user, sid)? {
+                            return Ok(false);
+                        }
+                        store::audit_tx(
+                            tx,
+                            &Audit {
+                                actor: &id.actor,
+                                action: "auth.session_revoke",
+                                target: &format!("session:{sid}"),
+                                outcome: "ok",
+                                client_ip: &ip,
+                                detail: json!({}),
+                            },
+                        )?;
+                        Ok(true)
+                    })
+                    .map_err(Refusal::from)
+            })
+            .await?
+            .then(|| json_reply(200, &json!({ "revoked": sid })))
+            .ok_or_else(|| Refusal::new(404, "not_found", "no such session"))
+        }
+        (["metrics", "summary"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            Ok(json_reply(200, &crate::summary::json()))
+        }
         (["users"], &Method::GET) => {
             authorize(m, session, Role::Admin).await?;
+            let idle = idle_secs(m);
             let c = m.ready()?.clone();
-            let users = blocking(move || lock(&c).users().map_err(Refusal::from)).await?;
+            let users = blocking(move || {
+                let db = lock(&c);
+                let users = db.users()?;
+                let activity = db.user_activity(idle)?;
+                Ok::<_, Refusal>(
+                    users
+                        .into_iter()
+                        .map(|u| {
+                            let (sessions, last) =
+                                activity.get(&u.id).copied().unwrap_or((0, None));
+                            let mut v = json!(u);
+                            v["sessions"] = json!(sessions);
+                            v["last_sign_in"] = json!(last);
+                            v
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .await?;
             Ok(json_reply(200, &json!({ "users": users })))
         }
         (["users"], &Method::POST) => {
@@ -497,16 +667,60 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
         (["audit"], &Method::GET) => {
             authorize(m, session, Role::Admin).await?;
             let (before, limit) = page(&query)?;
+            let outcome = filter_param(&query, "outcome", 16)?;
+            if outcome
+                .as_deref()
+                .is_some_and(|o| !matches!(o, "ok" | "denied" | "failed" | "not_ok"))
+            {
+                return Err(Refusal::new(
+                    400,
+                    "bad_request",
+                    "outcome must be ok, denied, failed or not_ok",
+                ));
+            }
+            let since = filter_param(&query, "since", 20)?
+                .map(|s| {
+                    s.parse::<i64>()
+                        .map_err(|_| Refusal::new(400, "bad_request", "since must be unix seconds"))
+                })
+                .transpose()?;
+            let f = store::AuditFilter {
+                actor: filter_param(&query, "actor", 128)?,
+                action: filter_param(&query, "action", 64)?,
+                outcome,
+                since,
+                text: filter_param(&query, "q", 128)?,
+            };
             let c = m.ready()?.clone();
-            let list =
-                blocking(move || lock(&c).audit_records(before, limit).map_err(Refusal::from))
-                    .await?;
+            let list = blocking(move || {
+                lock(&c)
+                    .audit_query(&f, before, limit)
+                    .map_err(Refusal::from)
+            })
+            .await?;
             Ok(json_reply(200, &json!({ "audit": list })))
         }
+        (["audit", "actors"], &Method::GET) => {
+            authorize(m, session, Role::Admin).await?;
+            let c = m.ready()?.clone();
+            let list = blocking(move || lock(&c).audit_actors().map_err(Refusal::from)).await?;
+            Ok(json_reply(200, &json!({ "actors": list })))
+        }
         (
-            ["auth", "session" | "login" | "logout" | "password"]
+            [
+                "auth",
+                "session" | "login" | "logout" | "password" | "sessions",
+            ]
+            | ["auth", "sessions", _]
+            | ["auth", "oidc", "start" | "callback"]
+            | ["metrics", "summary"]
+            | ["audit", "actors"]
+            | ["status"]
             | ["config"]
-            | ["config", "validate" | "apply"]
+            | [
+                "config",
+                "validate" | "apply" | "schema" | "value" | "patch",
+            ]
             | ["revisions"]
             | ["revisions", _]
             | ["revisions", _, "rollback"]
@@ -519,6 +733,54 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             _,
         ) => Err(not_allowed()),
         _ => Err(Refusal::new(404, "not_found", "no such endpoint")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchBody {
+    base_revision: i64,
+    ops: Vec<super::patch::Op>,
+}
+
+/// The latest revision's document with secrets as placeholders, checked against the revision
+/// an edit was based on.
+fn redacted_latest(c: &Coordinator, base: Option<i64>) -> Result<(i64, String), Refusal> {
+    let latest = c.latest()?;
+    if let Some(b) = base
+        && b != latest.id
+    {
+        return Err(Refusal::new(
+            409,
+            "conflict",
+            format!(
+                "the configuration changed since revision {b}: revision {} is the latest",
+                latest.id
+            ),
+        )
+        .with(json!({ "latest_revision": latest.id })));
+    }
+    let text = latest
+        .content
+        .as_deref()
+        .ok_or_else(|| Refusal::unavailable("the latest revision has no stored configuration"))?;
+    let (doc, _) = redact::redact(text).map_err(Refusal::unavailable)?;
+    Ok((latest.id, doc))
+}
+
+fn idle_secs(m: &Management) -> i64 {
+    m.settings.session_idle_timeout.0.as_secs() as i64
+}
+
+/// The user and session of a browser session; tokens have no sessions.
+fn own_session(id: &Identity) -> Result<(i64, i64), Refusal> {
+    match (&id.session, id.actor.id) {
+        (Some(s), Some(user)) if id.actor.kind == "user" => Ok((user, s.id)),
+        _ => Err(Refusal::new(
+            400,
+            "bad_request",
+            "sessions belong to browser sign-ins; tokens have none",
+        )),
     }
 }
 
@@ -609,9 +871,219 @@ async fn auth_session(m: &Arc<Management>, session: &ServerSession) -> Result<Re
         200,
         &match id {
             Some(id) => identity_json(&id),
-            None => json!({ "authenticated": false, "setup_required": setup }),
+            None => json!({
+                "authenticated": false,
+                "setup_required": setup,
+                "sso": m.oidc.as_ref().map(|o| json!({ "label": o.label() })),
+            }),
         },
     ))
+}
+
+// ---------------------------------------------------------------------------------------
+// Sign-in through an OpenID Connect provider
+
+fn oidc_cookie_name(m: &Management) -> &'static str {
+    if m.tls {
+        "__Secure-conduit_oidc"
+    } else {
+        "conduit_oidc"
+    }
+}
+
+/// The browser binding of a sign-in in progress. `Lax`: it must come back on the provider's
+/// top-level redirect to the callback (the session cookie itself stays `Strict`).
+fn oidc_cookie(m: &Management, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if m.tls { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{}={value}; Path=/api/v1/auth/oidc/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
+        oidc_cookie_name(m)
+    ))
+    .expect("cookie is ASCII")
+}
+
+fn redirect(location: &str) -> Reply {
+    base(302)
+        .header(header::LOCATION, location)
+        .header(header::CONTENT_LENGTH, 0)
+        .body(Vec::new())
+        .expect("valid response")
+}
+
+/// Back to the console's sign-in, which explains `code`.
+fn sso_failed(m: &Management, code: &str) -> Reply {
+    let mut r = redirect(&format!("/console/?sso_error={code}"));
+    r.headers_mut()
+        .insert(header::SET_COOKIE, oidc_cookie(m, "", 0));
+    r
+}
+
+/// `GET /api/v1/auth/oidc/start?return=/console/…`: off to the provider.
+async fn oidc_start(m: &Arc<Management>, query: &str) -> Result<Reply, Refusal> {
+    let Some(o) = m.oidc.clone() else {
+        return Err(Refusal::new(
+            404,
+            "not_found",
+            "single sign-on is not configured",
+        ));
+    };
+    if m.ready().is_err() {
+        return Ok(sso_failed(m, "unavailable"));
+    }
+    let back = super::oidc::safe_return(query_param(query, "return").as_deref());
+    match o.start(&back).await {
+        Ok(s) => {
+            let mut r = redirect(&s.url);
+            r.headers_mut()
+                .insert(header::SET_COOKIE, oidc_cookie(m, &s.binding, 600));
+            Ok(r)
+        }
+        Err(f) => {
+            log::warn!("single sign-on could not start: {}", f.detail());
+            Ok(sso_failed(m, f.code()))
+        }
+    }
+}
+
+/// `GET /api/v1/auth/oidc/callback`: the provider sends the browser back here.
+async fn oidc_callback(
+    m: &Arc<Management>,
+    session: &ServerSession,
+    query: &str,
+    ip: String,
+) -> Result<Reply, Refusal> {
+    let Some(o) = m.oidc.clone() else {
+        return Err(Refusal::new(
+            404,
+            "not_found",
+            "single sign-on is not configured",
+        ));
+    };
+    let name = oidc_cookie_name(m);
+    let binding = session
+        .req_header()
+        .headers
+        .get_all(header::COOKIE)
+        .iter()
+        .find_map(|v| v.to_str().ok().and_then(|c| auth::session_cookie(c, name)));
+    let ua = header_str(session, "user-agent").unwrap_or("").to_string();
+    let verified = o.finish(query, binding.as_deref()).await;
+    let Ok(c) = m.ready().cloned() else {
+        return Ok(sso_failed(m, "unavailable"));
+    };
+    let lifetime = m
+        .settings
+        .session_lifetime
+        .0
+        .min(o.cfg.session_lifetime.0)
+        .as_secs() as i64;
+    let issuer = o.cfg.issuer.clone();
+    let opened = blocking(move || {
+        let mut db = lock(&c);
+        let anonymous = |name: String| Actor {
+            kind: "anonymous",
+            id: None,
+            name,
+        };
+        let v = match verified {
+            Ok(v) => v,
+            Err(f) => {
+                let outcome = match f {
+                    super::oidc::Failure::Provider(_) | super::oidc::Failure::Invalid(_) => "failed",
+                    _ => "denied",
+                };
+                db.audit(&Audit {
+                    actor: &anonymous("oidc".into()),
+                    action: "auth.login",
+                    target: &format!("oidc:{issuer}"),
+                    outcome,
+                    client_ip: &ip,
+                    detail: json!({ "method": "oidc", "reason": f.detail() }),
+                })?;
+                return Ok(Err(f.code()));
+            }
+        };
+        let target = format!("oidc:{}#{}", v.issuer, v.subject);
+        let detail = json!({
+            "method": "oidc",
+            "issuer": v.issuer,
+            "subject": v.subject,
+            "claims": v.role_values,
+            "acr": v.acr,
+            "amr": v.amr,
+        });
+        let Some(role) = v.role else {
+            // No role any more: whatever sessions the account still has end now.
+            db.write(|tx| {
+                if let Some(u) = store::oidc_user_id_tx(tx, &v.issuer, &v.subject)? {
+                    store::revoke_user_sessions(tx, u)?;
+                }
+                store::audit_tx(
+                    tx,
+                    &Audit {
+                        actor: &anonymous(v.name.clone()),
+                        action: "auth.login",
+                        target: &target,
+                        outcome: "denied",
+                        client_ip: &ip,
+                        detail: json!({ "method": "oidc", "reason": "no role matches", "claims": v.role_values }),
+                    },
+                )
+            })?;
+            return Ok(Err("no_role"));
+        };
+        let user_id = db.write(|tx| store::upsert_oidc_user(tx, &v.issuer, &v.subject, &v.name, role))?;
+        let user = db
+            .user(user_id)?
+            .ok_or_else(|| Refusal::unavailable("the account vanished"))?;
+        let actor = Actor {
+            kind: "user",
+            id: Some(user.id),
+            name: user.username.clone(),
+        };
+        if user.disabled {
+            db.audit(&Audit {
+                actor: &actor,
+                action: "auth.login",
+                target: &target,
+                outcome: "denied",
+                client_ip: &ip,
+                detail: json!({ "method": "oidc", "reason": "account disabled in conduit" }),
+            })?;
+            return Ok(Err("disabled"));
+        }
+        let opened = db.write(|tx| {
+            let s = auth::open_session(tx, user.id, lifetime, &ip, &ua)?;
+            store::audit_tx(
+                tx,
+                &Audit {
+                    actor: &actor,
+                    action: "auth.login",
+                    target: &target,
+                    outcome: "ok",
+                    client_ip: &ip,
+                    detail: detail.clone(),
+                },
+            )?;
+            Ok(s)
+        })?;
+        Ok(Ok((opened, v.return_to, v.id_token)))
+    })
+    .await?;
+    match opened {
+        Ok(((token, _csrf, expires_at, session_id), back, id_token)) => {
+            o.remember(session_id, id_token);
+            let mut r = redirect(&back);
+            let h = r.headers_mut();
+            h.append(
+                header::SET_COOKIE,
+                session_cookie(m, &token, expires_at - store::now()),
+            );
+            h.append(header::SET_COOKIE, oidc_cookie(m, "", 0));
+            Ok(r)
+        }
+        Err(code) => Ok(sso_failed(m, code)),
+    }
 }
 
 fn session_cookie(m: &Management, value: &str, max_age: i64) -> HeaderValue {
@@ -725,6 +1197,7 @@ async fn logout(
     ip: String,
 ) -> Result<Reply, Refusal> {
     let id = authorize(m, session, Role::Viewer).await?;
+    let sso = id.sso;
     let Some(s) = id.session.clone() else {
         return Err(Refusal::new(
             400,
@@ -752,7 +1225,23 @@ async fn logout(
         .map_err(Refusal::from)
     })
     .await?;
-    let mut reply = json_reply(200, &json!({ "authenticated": false }));
+    let logout_url = match (&m.oidc, sso) {
+        (Some(o), true) => {
+            let back =
+                o.cfg.redirect_url.parse::<http::Uri>().ok().and_then(|u| {
+                    Some(format!("{}://{}/console/", u.scheme_str()?, u.authority()?))
+                });
+            match back {
+                Some(b) => o.logout_url(s.id, &b).await,
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let mut reply = json_reply(
+        200,
+        &json!({ "authenticated": false, "logout_url": logout_url }),
+    );
     reply
         .headers_mut()
         .insert(header::SET_COOKIE, session_cookie(m, "", 0));
@@ -773,6 +1262,13 @@ async fn change_password(
             "only a logged-in user changes their password",
         ));
     };
+    if id.sso {
+        return Err(Refusal::new(
+            409,
+            "sso_account",
+            "this account signs in through single sign-on; its password is the provider's",
+        ));
+    }
     let body: PasswordBody = parse_json(&read_body(session, SMALL_BODY).await?)?;
     crypto::check_password_policy(&body.new_password)
         .map_err(|e| Refusal::new(422, "weak_password", e))?;
@@ -970,6 +1466,14 @@ fn patch_user(
     let user = db
         .user(id)?
         .ok_or_else(|| Refusal::new(404, "not_found", "no such user"))?;
+    if user.kind == "oidc" && (role.is_some_and(|r| r != user.role) || phc.is_some()) {
+        return Err(Refusal::new(
+            409,
+            "sso_account",
+            "a single sign-on account takes its role from the provider's claims and has no \
+             password here; disable it or end its sessions instead",
+        ));
+    }
     let changes = json!({
         "role": role,
         "disabled": body.disabled,

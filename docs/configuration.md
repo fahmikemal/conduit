@@ -219,6 +219,29 @@ offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
 | `revision_retention` | `200` | Revisions whose full YAML is kept for rollback and diffs (10 to 100000); older ones keep their metadata. |
 | `allow_insecure_http` | `false` | Allow management over plain HTTP on a non-loopback address. Passwords and session cookies then cross the network unencrypted. |
 | `allowed_hosts` | `[]` | Host names management answers for besides IP addresses and `localhost`. Other `Host` headers get `421`, which stops DNS rebinding. Open monitoring endpoints answer any host. |
+| `console` | `false` | Serve the web console under `/console/` (and redirect `/` there). Needs a binary built with the `console` cargo feature; see the [management guide](management.md#web-console). |
+| `oidc` | unset | Single sign-on with an OpenID Connect provider, besides local accounts. Keys below; see the [management guide](management.md#single-sign-on-oidc). |
+
+`admin.management.oidc`:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `issuer` | required | The provider's issuer, exactly as its discovery document states it. `https://`, or `http://` only for a provider on loopback. |
+| `client_id` | required | The client registered at the provider. |
+| `client_secret` | required unless `client_auth: none` | Redacted in the API, diffs and audit like other secrets. |
+| `client_auth` | `client_secret_basic` | `client_secret_basic`, `client_secret_post`, or `none` for a public client (PKCE only, no secret). |
+| `redirect_url` | required | This listener's callback, registered at the provider exactly: `https://<admin host>/api/v1/auth/oidc/callback`. |
+| `scopes` | `[openid, profile, email]` | Requested scopes; `openid` is always added. |
+| `username_claim` | `preferred_username` | The claim that names the account in conduit; a name a local account already has gets a suffix (`name-2`). |
+| `roles.claim` | required | The claim that grants roles, or a dotted path into nested claims (`realm_access.roles`). Strings, lists of strings and objects (their keys) are understood. |
+| `roles.admin`, `roles.viewer` | `[]` | Claim values granting each role; at least one is needed. Admin wins when both match; no match refuses the sign-in. |
+| `require_acr` | `[]` | When set, the ID token's `acr` must be one of these (they are also requested). |
+| `require_amr` | `[]` | When set, the ID token's `amr` must contain one of these, e.g. `[mfa]`, `[otp, hwk]`. |
+| `session_lifetime` | `8h` | Lifetime of a session from the provider: the longest a role removed at the provider keeps working. At most `management.session_lifetime`. |
+| `label` | `single sign-on` | Shown on the button: "Sign in with …" (1 to 40 characters). |
+| `ca_file` | system store | PEM CA certificates for the provider's TLS. |
+| `userinfo` | `false` | Also read claims from the userinfo endpoint, for providers that put groups only there. |
+| `provider_logout` | `false` | Signing out also ends the provider's session (RP-initiated logout), when the provider supports it. |
 
 All `admin` settings apply at start or graceful upgrade; a reload or managed change that alters
 them reports `admin` as pending restart. A binary built without the `management` feature

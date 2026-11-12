@@ -11,7 +11,10 @@ pub mod cli;
 pub mod coordinator;
 pub mod crypto;
 pub mod fsutil;
+pub mod oidc;
+pub mod patch;
 pub mod redact;
+pub mod schema;
 pub mod store;
 
 use std::path::PathBuf;
@@ -33,6 +36,8 @@ pub struct Management {
     /// The admin listener speaks TLS (session cookies get `Secure` and the `__Host-` name).
     pub tls: bool,
     pub auth: auth::Auth,
+    /// Sign-in through an OpenID Connect provider, when configured.
+    pub oidc: Option<Arc<oidc::Oidc>>,
     core: Arc<ReloadCore>,
     coordinator: OnceLock<Arc<Coordinator>>,
     open_error: Mutex<Option<String>>,
@@ -41,6 +46,7 @@ pub struct Management {
 impl Management {
     pub fn new(settings: ManagementSection, tls: bool, core: Arc<ReloadCore>) -> Arc<Management> {
         Arc::new(Management {
+            oidc: settings.oidc.clone().map(|o| Arc::new(oidc::Oidc::new(o))),
             settings,
             tls,
             auth: auth::Auth::default(),
@@ -124,6 +130,10 @@ pub struct Service {
 impl BackgroundService for Service {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let m = self.management.clone();
+        // The console's traffic summary samples counters the proxy keeps anyway.
+        if m.settings.console {
+            tokio::spawn(crate::summary::run(shutdown.clone()));
+        }
         let mut delay = Duration::from_secs(1);
         loop {
             let m2 = m.clone();

@@ -119,12 +119,16 @@ pub struct Identity {
     pub username: Option<String>,
     pub session: Option<SessionRef>,
     pub expires_at: Option<i64>,
+    /// An account of the OpenID Connect provider (no password here, role from its claims).
+    pub sso: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct SessionRef {
     pub id: i64,
     pub csrf_sha256: String,
+    /// The token to send in `X-CSRF-Token` (derived, see [csrf_for]).
+    pub csrf_token: String,
 }
 
 /// Credentials found on a request.
@@ -184,10 +188,12 @@ pub fn identify(
                     name: user.username.clone(),
                 },
                 role: user.role,
+                sso: user.kind == "oidc",
                 username: Some(user.username),
                 session: Some(SessionRef {
                     id: s.id,
                     csrf_sha256: s.csrf_sha256,
+                    csrf_token: csrf_for(token),
                 }),
                 expires_at: Some(s.expires_at.min(s.last_seen_at.max(now) + idle)),
             }))
@@ -213,9 +219,20 @@ pub fn identify(
                 username: None,
                 session: None,
                 expires_at: t.expires_at,
+                sso: false,
             }))
         }
     }
+}
+
+/// The CSRF token of a session, derived from its secret token: the console can ask for it
+/// again after a reload (it is never stored in the browser), and only a request that carries
+/// the session cookie can learn it.
+pub fn csrf_for(session_token: &str) -> String {
+    use base64::Engine;
+    let mut input = b"conduit-csrf\0".to_vec();
+    input.extend_from_slice(session_token.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(openssl::sha::sha256(&input))
 }
 
 /// Whether the request's `X-CSRF-Token` belongs to its session.
@@ -318,27 +335,20 @@ impl Auth {
             return Err(LoginError::BadCredentials { username });
         }
         self.record(&username, a.client_ip, true);
-        let token = crypto::new_token(SESSION_PREFIX);
-        let csrf = crypto::new_token("");
-        let expires_at = store::now() + settings.session_lifetime.0.as_secs() as i64;
         let rehash = crypto::needs_rehash(&user.password_hash)
             .then(|| crypto::hash_password(a.password).ok())
             .flatten();
-        lock()
+        let (token, csrf, expires_at, _) = lock()
             .write(|tx| {
                 if let Some(phc) = &rehash {
                     store::upgrade_password_hash(tx, user.id, phc)?;
                 }
-                store::insert_session(
+                open_session(
                     tx,
-                    &NewSession {
-                        user_id: user.id,
-                        token_sha256: &crypto::sha256_hex(token.as_bytes()),
-                        csrf_sha256: &crypto::sha256_hex(csrf.as_bytes()),
-                        expires_at,
-                        client_ip: a.client_ip,
-                        user_agent: &a.user_agent.chars().take(256).collect::<String>(),
-                    },
+                    user.id,
+                    settings.session_lifetime.0.as_secs() as i64,
+                    a.client_ip,
+                    a.user_agent,
                 )
             })
             .map_err(|e| LoginError::Refused(e.into()))?;
@@ -350,6 +360,31 @@ impl Auth {
             expires_at,
         })
     }
+}
+
+/// A new browser session: the secret token (for the cookie), its CSRF token, expiry and id.
+pub fn open_session(
+    tx: &rusqlite::Transaction,
+    user_id: i64,
+    lifetime_secs: i64,
+    client_ip: &str,
+    user_agent: &str,
+) -> Result<(String, String, i64, i64), String> {
+    let token = crypto::new_token(SESSION_PREFIX);
+    let csrf = csrf_for(&token);
+    let expires_at = store::now() + lifetime_secs;
+    let id = store::insert_session(
+        tx,
+        &NewSession {
+            user_id,
+            token_sha256: &crypto::sha256_hex(token.as_bytes()),
+            csrf_sha256: &crypto::sha256_hex(csrf.as_bytes()),
+            expires_at,
+            client_ip,
+            user_agent: &user_agent.chars().take(256).collect::<String>(),
+        },
+    )?;
+    Ok((token, csrf, expires_at, id))
 }
 
 /// Parse `Cookie:` for the session cookie.

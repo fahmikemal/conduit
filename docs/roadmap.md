@@ -1,8 +1,12 @@
 # Conduit management and Web UI roadmap
 
-Status: planned, recorded on 10 November 2026. This document captures the agreed product
-requirements; it does not describe released configuration keys or implemented management
-features. The current implementation is the proxy revision `03cae2b`, with the documentation
+Status: recorded on 10 November 2026. Milestone 4 (management foundation) was implemented
+on 11 November 2026: see the [management guide](management.md), the
+[design](design/management-foundation.md) and the
+[validation record](audit/MANAGEMENT_M4_VALIDATION.md). Milestones 5 and 6 (console, OIDC,
+revisions and structured editing) were implemented on 12 November 2026 (see the
+[console plan](design/web-console.md#implementation-status) for evidence and open items);
+this document keeps the agreed requirements. The current implementation is the proxy revision `03cae2b`, with the documentation
 refresh in `543a5d5`. See the [technical guide](technical.md#roadmap) for completed work and
 the [configuration reference](configuration.md) for options that exist today.
 
@@ -19,8 +23,10 @@ the [configuration reference](configuration.md) for options that exist today.
   Lanes mark and Ember palette from the [brand reference](../assets/brand/README.md).
   Require responsive layouts, light/dark themes, keyboard access, visible focus, appropriate
   contrast, reduced-motion support, and useful loading, empty, error and conflict states.
-- Svelte and TypeScript are the proposed frontend approach. Confirm the build integration
-  during implementation; this proposal does not add frontend dependencies yet.
+- The console is Svelte and TypeScript under `console/`, built into the binary by the
+  `console` cargo feature from the design in
+  [console-mockup/](design/console-mockup/design.md); screens, workflows, build, gates and
+  status are in the [web console plan](design/web-console.md).
 - Use SQLite for local management accounts, sessions, permissions, drafts, revision history
   and audit records. YAML remains the authoritative persisted proxy configuration.
 - Headless proxy operation without management must not create or open a management
@@ -30,24 +36,25 @@ the [configuration reference](configuration.md) for options that exist today.
 
 ## Current foundation and missing work
 
-The existing admin service provides `/status`, `/metrics`, `/healthz` and
-`POST /cache/purge`. It runs on a separate listener and currently has no authentication.
-The existing per-site `basic_auth` and `forward_auth` plugins do not automatically protect
-that admin listener. There is no native admin OIDC login, management SQLite database,
-configuration editing API or Web UI in the current release.
+Milestone 4 delivered the backend the console builds on (see the
+[management guide](management.md)): `admin.management` with SQLite storage, local accounts,
+sessions with CSRF and Origin/Host checks, API tokens, roles, TLS on the admin listener, the
+revisioned change coordinator, redaction, audit and `conduit manage`. `/metrics` and
+`/healthz` stay open by default (`monitoring: open`) so scrapers keep working.
 
-Existing snapshots, configuration compilation and reload behavior provide a starting point.
-The new management service must reuse those contracts while adding concurrency control,
-durable change tracking, authentication and recovery. Configure monitoring/health access
-explicitly so introducing management authentication does not silently break existing scrapers.
+The console itself (2026-11-12, see the plan's implementation status) adds asset serving,
+a bounded in-memory traffic summary, audit filters, own-session management and the
+raw-document editor with validate, review, merge and apply; OIDC sign-in tested against
+Authentik and ZITADEL (5c); a configuration schema endpoint, comment-preserving field-level
+edits and forms for sites, upstreams and certificates (6b).
 
 ## Milestones
 
 | Milestone | Scope | Completion requirement |
 |---|---|---|
-| 4. Management foundation | Common configuration contract, change coordinator, SQLite migrations, local authentication, authorization, sessions and audit | Concurrent-change, authorization, persistence and recovery tests pass before management access is released. |
-| 5. OIDC and monitoring UI | Generic OIDC login, tested Authentik/ZITADEL integrations, Hallmark-designed monitoring dashboard | Protected UI/API, provider integration tests, accessibility and asset/resource budgets pass. |
-| 6. Configuration management UI | Site/upstream/plugin editing, drafts, diff, validation, apply, rollback and cache purge | UI/API/CLI parity, conflict, secret-preservation, retry and failure E2E tests pass. |
+| 4. Management foundation (**implemented 2026-11-11**) | Common configuration contract, change coordinator, SQLite migrations, local authentication, authorization, sessions and audit | Concurrent-change, authorization, persistence and recovery tests pass before management access is released. |
+| 5. OIDC and monitoring UI (**implemented 2026-11-12**; Safari and a screen-reader pass open) | Console shell and monitoring screens built from the user's mockup on the milestone-4 API, generic OIDC login, tested Authentik/ZITADEL integrations | Protected UI/API, provider integration tests, accessibility and asset/resource budgets pass. |
+| 6. Configuration management UI (**implemented 2026-11-12**; plugin forms not built, plugins stay in the document editor) | Revision history, diff, rollback and validated document editing, then schema-driven site/upstream/TLS/plugin forms with comment-preserving patches | UI/API/CLI parity, conflict, secret-preservation, retry and failure E2E tests pass. |
 | Later enterprise extensions | More granular roles, external audit export, organization policies and optional multi-instance management | Separate designs and acceptance evidence; no implicit HA guarantee from the single-node implementation. |
 
 Authentication and backend authorization belong to the first releasable management system,
