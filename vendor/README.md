@@ -28,6 +28,9 @@ the earlier fork patches; the new H2 change and its validation are documented se
 - The `Dockerfile` copies `vendor/` into the release build. `.dockerignore` drops `.git` and
   `target` inside it.
 - `.graphifyignore` excludes `vendor/pingora/` from the graph. This file stays in.
+- Besides the fork commits, `scripts/prepare-vendor.sh` applies two checked-in patches over
+  the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below) and
+  `pingora-pre-handshake-plaintext.patch` (below).
 
 ## Patches
 
@@ -95,6 +98,28 @@ parent even though the child had started. The handler is now installed before fo
 records readiness in an atomic flag, so a notification arriving before the wait loop is
 retained. The child restores the default handler. Regression test:
 `readiness_signal_before_the_wait_is_kept`; the 234 server-related tests pass.
+
+### `pingora-pre-handshake-plaintext.patch`
+
+Pingora's `PreTlsProcess` callback (`Listeners::set_pre_tls_callback`), meant for PROXY
+protocol, ran only on TLS endpoints. Load balancers send the PROXY header on plaintext
+listeners too (an NLB in front of port 80), so the callback now runs on every endpoint, before
+the TLS handshake or the first byte of the application protocol. With no callback set,
+nothing changes. conduit uses it for `listen.proxy_protocol` and
+`crowdsec.drop_connections` (`src/proxyproto.rs`). Test:
+`test_pre_tls_callback_runs_on_plaintext_endpoints` in `pingora-core` (it fails without the
+patch: the request reads the PROXY bytes); conduit's e2e
+`proxy_protocol_and_crowdsec_connection_drops`. A candidate for upstream.
+
+### Known gap: the CA is not in `HttpPeer`'s reuse key
+
+`HttpPeer`'s `Hash` (the connection pool key) covers the address, SNI, the client certificate
+(by serial), `verify_cert` and `verify_hostname`, but not `PeerOptions::ca`. Two peers that
+differ only in the CA they verify the server with would share pooled connections, so a
+connection verified with one CA could serve a pool that trusts another. conduit puts the CA
+file's fingerprint into `group_key` (which the key does include) instead of patching Pingora;
+`upstream_mutual_tls_with_a_private_ca_and_renewal` fails without it. Worth reporting
+upstream.
 
 ### Backports from upstream
 

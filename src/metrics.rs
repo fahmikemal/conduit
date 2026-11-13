@@ -123,6 +123,13 @@ lazy!(CROWDSEC_BLOCKED: IntCounterVec = register_int_counter_vec!(
     "Requests refused because of a decision (crowdsec) or an AppSec verdict (appsec)",
     &["by"]
 ));
+lazy!(CONNECTIONS_REFUSED: IntCounterVec = register_int_counter_vec!(
+    "conduit_connections_refused_total",
+    "Connections closed before TLS or HTTP: proxy_protocol_untrusted (PROXY protocol listener, \
+     sender not trusted), proxy_protocol_invalid (no valid header in time), crowdsec (banned, \
+     with crowdsec.drop_connections)",
+    &["reason"]
+));
 lazy!(APPSEC: IntCounterVec = register_int_counter_vec!(
     "conduit_crowdsec_appsec_requests_total",
     "Requests inspected by CrowdSec AppSec by verdict (error: no verdict)",
@@ -264,6 +271,13 @@ pub fn init() {
     }
     for r in ["allow", "block", "error"] {
         APPSEC.with_label_values(&[r]);
+    }
+    for r in [
+        "proxy_protocol_untrusted",
+        "proxy_protocol_invalid",
+        "crowdsec",
+    ] {
+        CONNECTIONS_REFUSED.with_label_values(&[r]);
     }
     BUILD_INFO
         .with_label_values(&[env!("CARGO_PKG_VERSION")])

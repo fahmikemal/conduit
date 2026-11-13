@@ -28,6 +28,7 @@ Pingora yang diuji. Putaran pembaruan Markdown tidak mengubah implementasi aplik
 
 | Dokumen | Cakupan |
 |---|---|
+| [ENTERPRISE_NETWORK_VALIDATION.md](ENTERPRISE_NETWORK_VALIDATION.md) | PROXY protocol, mTLS ke upstream dengan CA privat, h2c, TCP keepalive dan drop koneksi CrowdSec: test, mutation check, interop nginx/Caddy/curl, satu celah Pingora (CA tidak masuk reuse key) yang ditangani. Soak dan benchmark belum. |
 | [ENTERPRISE_P1_P3_VALIDATION.md](ENTERPRISE_P1_P3_VALIDATION.md) | Management di belakang reverse proxy, mTLS dan HSTS listener admin, ekspor audit ke SIEM: test, mutation check, interop rsyslog/OpenSSL/nginx, security review dan satu temuan yang sudah diperbaiki. Soak dan benchmark belum. |
 | [MANAGEMENT_M4_VALIDATION.md](MANAGEMENT_M4_VALIDATION.md) | Fondasi management (milestone 4): test, performa idle, batas. |
 | [HTTP2_UPSTREAM_VALIDATION.md](HTTP2_UPSTREAM_VALIDATION.md) | Hasil final sesudah fitur H2, pemakaian, backport, seluruh suite, benchmark dan soak H2. |

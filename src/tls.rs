@@ -285,7 +285,30 @@ pub fn read_cas(path: &str) -> Result<Vec<X509>, String> {
     read_ca_file(path).map(|(_, cas)| cas)
 }
 
+/// The common name of the client certificate Cloudflare presents for global Authenticated
+/// Origin Pulls. Cloudflare sends that one certificate for every account's requests, so it
+/// shows a request came from Cloudflare, not from whose zone.
+const CLOUDFLARE_SHARED_ORIGIN_PULL: &str = "origin-pull.cloudflare.net";
+
+/// Whether these CAs include Cloudflare's shared origin-pull certificate.
+pub fn has_cloudflare_shared_origin_pull(cas: &[X509]) -> bool {
+    cas.iter().any(|ca| {
+        ca.subject_name()
+            .entries_by_nid(openssl::nid::Nid::COMMONNAME)
+            .any(|e| {
+                e.data()
+                    .as_slice()
+                    .eq_ignore_ascii_case(CLOUDFLARE_SHARED_ORIGIN_PULL.as_bytes())
+            })
+    })
+}
+
 impl ClientTrust {
+    /// Whether these CAs include Cloudflare's shared origin-pull certificate.
+    pub fn cloudflare_shared(&self) -> bool {
+        has_cloudflare_shared_origin_pull(&self.cas)
+    }
+
     pub fn load(path: &str) -> Result<ClientTrust, String> {
         let (pem, cas) = read_ca_file(path).map_err(|e| format!("mtls.ca {e}"))?;
         let err = |e: &dyn std::fmt::Display| format!("mtls.ca {path}: {e}");

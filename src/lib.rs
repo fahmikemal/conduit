@@ -26,6 +26,7 @@ pub mod metrics;
 pub mod pathnorm;
 pub mod plugin;
 pub mod proxy;
+pub mod proxyproto;
 pub mod realip;
 pub mod reload;
 pub mod replace;

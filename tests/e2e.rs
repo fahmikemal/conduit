@@ -117,9 +117,33 @@ fn serve_echo(mut stream: TcpStream, port: u16) {
                     .map(|v| v.trim().parse().unwrap_or(0))
             })
             .unwrap_or(0usize);
+        let chunked = head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked");
         let mut body = vec![0; len];
         if reader.read_exact(&mut body).is_err() {
             return;
+        }
+        if chunked {
+            // Decoded, so a chunked request is echoed like one with a length.
+            loop {
+                let mut size = String::new();
+                if reader.read_line(&mut size).unwrap_or(0) == 0 {
+                    return;
+                }
+                let n = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16)
+                    .unwrap_or(0);
+                if n == 0 {
+                    let mut end = String::new();
+                    let _ = reader.read_line(&mut end);
+                    break;
+                }
+                let mut chunk = vec![0; n + 2];
+                if reader.read_exact(&mut chunk).is_err() {
+                    return;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
         }
         // The head lowercased, then the body as received.
         let mut echo = head.to_ascii_lowercase();
@@ -2122,6 +2146,8 @@ admin:
   listen: "127.0.0.1:{admin}"
 access_log:
   path: {d}/access.log
+real_ip:
+  trusted: [127.0.0.1/32]
 tls:
   watch_interval: 1s
   certs:
@@ -2221,6 +2247,86 @@ sites:
             .resp
             .status,
         403
+    );
+
+    // Forwarding headers count only on a connection whose certificate verified: one that
+    // showed none is refused with the address that connected (behind Cloudflare, a request
+    // from another account, which can name any client address).
+    let forged = [("X-Real-IP", "203.0.113.9")];
+    let r = mtls_get(
+        https_port,
+        "secure.mtls.test",
+        "secure.mtls.test",
+        v13,
+        None,
+        None,
+        &forged,
+    );
+    assert_eq!(r.resp.status, 403);
+    let r = mtls_get(
+        https_port,
+        "secure.mtls.test",
+        "secure.mtls.test",
+        v13,
+        Some(&mallory),
+        None,
+        &[("X-Real-IP", "203.0.113.10")],
+    );
+    assert_eq!(r.resp.status, 403);
+    let r = mtls_get(
+        https_port,
+        "secure.mtls.test",
+        "secure.mtls.test",
+        v13,
+        Some(&alice),
+        None,
+        &[("X-Real-IP", "203.0.113.11")],
+    );
+    assert!(
+        r.resp.body.contains("x-real-ip: 203.0.113.11\r\n"),
+        "{:?}",
+        r.resp
+    );
+    let r = mtls_get(
+        https_port,
+        "opt.mtls.test",
+        "opt.mtls.test",
+        v13,
+        None,
+        None,
+        &[("X-Real-IP", "203.0.113.12")],
+    );
+    assert!(
+        r.resp.body.contains("x-real-ip: 203.0.113.12\r\n"),
+        "{:?}",
+        r.resp
+    );
+    let clients = || -> Vec<(String, u64)> {
+        std::fs::read_to_string(dir.join("access.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .map(|v| {
+                (
+                    v["client"].as_str().unwrap_or("").to_string(),
+                    v["status"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    };
+    wait_until("the access log", Duration::from_secs(5), || {
+        clients().iter().any(|(c, _)| c == "203.0.113.12")
+    });
+    let clients = clients();
+    assert!(
+        clients.contains(&("203.0.113.11".into(), 200)),
+        "{clients:?}"
+    );
+    assert!(
+        !clients
+            .iter()
+            .any(|(c, _)| c == "203.0.113.9" || c == "203.0.113.10"),
+        "{clients:?}"
     );
 
     // A connection set up for another host does not carry over, unless the CAs are the same.
@@ -5919,4 +6025,694 @@ fn admin_client_ca_is_checked() {
     assert!(!ok && err.contains("no wildcards"), "{err}");
     let (ok, err) = check(&format!("    client_ca: {}/ca.pem\n", dir.display()));
     assert!(ok, "{err}");
+}
+
+// ---- PROXY protocol, connection drops, h2c, TCP keepalive, upstream mutual TLS ----
+
+/// Write `bytes` on a new connection (from `source` when given) and read until it closes.
+/// An empty answer means conduit closed the connection without responding.
+fn exchange_from(port: u16, source: Option<&str>, bytes: &[u8]) -> Vec<u8> {
+    let mut s = match source {
+        None => TcpStream::connect(("127.0.0.1", port)).unwrap(),
+        Some(src) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                sock.bind(format!("{src}:0").parse().unwrap()).unwrap();
+                let s = sock
+                    .connect(format!("127.0.0.1:{port}").parse().unwrap())
+                    .await
+                    .unwrap();
+                let s = s.into_std().unwrap();
+                s.set_nonblocking(false).unwrap();
+                s
+            })
+        }
+    };
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _ = s.write_all(bytes);
+    read_all(&mut s)
+}
+
+fn pp_v1(src: &str, port: u16) -> String {
+    format!("PROXY TCP4 {src} 127.0.0.1 40000 {port}\r\n")
+}
+
+fn pp_v2(cmd: u8, src: [u8; 4]) -> Vec<u8> {
+    let mut b = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    b.extend_from_slice(&[0x20 | cmd, 0x11, 0, 12]);
+    b.extend_from_slice(&src);
+    b.extend_from_slice(&[127, 0, 0, 1, 0x9c, 0x40, 0x01, 0xbb]);
+    b
+}
+
+/// A CrowdSec local API that serves `banned` (one decision each) at startup.
+fn mock_lapi(banned: &[&str]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let decisions: Vec<String> = banned
+        .iter()
+        .enumerate()
+        .map(|(i, ip)| {
+            format!(
+                r#"{{"duration":"4h","id":{},"origin":"cscli","scenario":"manual","scope":"Ip","type":"ban","value":"{ip}"}}"#,
+                i + 1
+            )
+        })
+        .collect();
+    let startup = format!(r#"{{"new":[{}],"deleted":[]}}"#, decisions.join(","));
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let body = if String::from_utf8_lossy(&head).contains("startup=true") {
+                startup.clone()
+            } else {
+                r#"{"new":null,"deleted":null}"#.to_string()
+            };
+            let _ = s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    port
+}
+
+#[test]
+fn proxy_protocol_and_crowdsec_connection_drops() {
+    let dir = test_dir("proxyproto");
+    let (up, _) = echo_upstream();
+    let (pp, plain, pps, admin) = (free_port(), free_port(), free_port(), free_port());
+    let lapi = mock_lapi(&["198.51.100.66", "127.0.0.2"]);
+    let (c, k) = self_signed(&dir, "pp", &["pp.test"]);
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{pp}", "127.0.0.1:{plain}"]
+  https: ["127.0.0.1:{pps}"]
+  proxy_protocol:
+    listeners: ["127.0.0.1:{pp}", "127.0.0.1:{pps}"]
+    trusted: ["127.0.0.1/32"]
+    timeout: 500ms
+admin:
+  listen: "127.0.0.1:{admin}"
+access_log:
+  path: {d}/access.log
+crowdsec:
+  lapi_url: http://127.0.0.1:{lapi}
+  api_key: e2e-key
+  update_interval: 1s
+  drop_connections: true
+tls:
+  certs:
+    - {{ name: pp, cert: {c}, key: {k} }}
+sites:
+  - id: pp
+    hosts: [pp.test]
+    upstream: http://127.0.0.1:{up}
+    plugins:
+      - ip_filter: {{ deny: [203.0.113.0/24] }}
+"#,
+            d = dir.display(),
+            c = c.display(),
+            k = k.display(),
+        ),
+    )
+    .unwrap();
+    let child = spawn(&cfg, &[], "stderr.log");
+    let _p = Proxy {
+        child,
+        dir: dir.clone(),
+    };
+    wait_for_port(admin);
+    wait_until("decisions pulled", Duration::from_secs(10), || {
+        let m = http(admin, "localhost", "/metrics", &[]).body;
+        metric(&m, "conduit_crowdsec_decisions", &[]).is_some_and(|n| n >= 2.0)
+    });
+    let get = "GET /ip HTTP/1.1\r\nHost: pp.test\r\nConnection: close\r\n\r\n";
+    let forwarded = |raw: &[u8]| -> (u16, String) {
+        let r = parse(raw);
+        let xff = r
+            .body
+            .lines()
+            .find_map(|l| l.strip_prefix("x-forwarded-for: "))
+            .unwrap_or_default()
+            .to_string();
+        (r.status, xff)
+    };
+
+    // Version 1, then version 2: the header's address is the client, for the upstream and
+    // for plugins. Header and request arrive in one segment.
+    let r = exchange_from(
+        pp,
+        None,
+        format!("{}{get}", pp_v1("198.51.100.7", pp)).as_bytes(),
+    );
+    assert_eq!(forwarded(&r), (200, "198.51.100.7".into()));
+    let mut b = pp_v2(1, [198, 51, 100, 8]);
+    b.extend_from_slice(get.as_bytes());
+    assert_eq!(
+        forwarded(&exchange_from(pp, None, &b)),
+        (200, "198.51.100.8".into())
+    );
+    // LOCAL (the balancer's own health check) keeps the balancer's address.
+    let mut b = pp_v2(0, [0, 0, 0, 0]);
+    b.extend_from_slice(get.as_bytes());
+    assert_eq!(
+        forwarded(&exchange_from(pp, None, &b)),
+        (200, "127.0.0.1".into())
+    );
+    let r = exchange_from(
+        pp,
+        None,
+        format!("{}{get}", pp_v1("203.0.113.9", pp)).as_bytes(),
+    );
+    assert_eq!(parse(&r).status, 403, "ip_filter sees the header's address");
+    // Requests after the first on a keep-alive connection keep the header's address.
+    let mut ka = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+    ka.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let one_response = |s: &mut TcpStream| -> Resp {
+        let mut buf = Vec::new();
+        let mut b = [0u8; 4096];
+        loop {
+            let n = s.read(&mut b).unwrap();
+            assert!(n > 0, "closed early");
+            buf.extend_from_slice(&b[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    return parse(&buf);
+                }
+            }
+        }
+    };
+    ka.write_all(
+        format!(
+            "{}GET /a HTTP/1.1\r\nHost: pp.test\r\n\r\n",
+            pp_v1("198.51.100.10", pp)
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let first = one_response(&mut ka);
+    ka.write_all(b"GET /b HTTP/1.1\r\nHost: pp.test\r\n\r\n")
+        .unwrap();
+    let second = one_response(&mut ka);
+    for r in [&first, &second] {
+        assert_eq!(r.status, 200);
+        assert!(
+            r.body.contains("x-forwarded-for: 198.51.100.10"),
+            "{}",
+            r.body
+        );
+    }
+    assert!(second.body.starts_with("get /b"), "{}", second.body);
+    drop(ka);
+
+    // Over TLS: the header comes before the handshake.
+    let mut s = TcpStream::connect(("127.0.0.1", pps)).unwrap();
+    s.write_all(&pp_v2(1, [198, 51, 100, 9])).unwrap();
+    let mut cb = SslConnector::builder(SslMethod::tls()).unwrap();
+    cb.set_verify(SslVerifyMode::NONE);
+    let mut tls = cb.build().connect("pp.test", s).unwrap();
+    tls.write_all(get.as_bytes()).unwrap();
+    assert_eq!(forwarded(&read_all(&mut tls)), (200, "198.51.100.9".into()));
+
+    // No header, a bad one, one sent too slowly: closed without an answer.
+    assert!(exchange_from(pp, None, get.as_bytes()).is_empty());
+    assert!(exchange_from(pp, None, b"PROXY TCP4 bogus\r\n").is_empty());
+    let mut slow = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+    slow.write_all(b"PROXY TCP4 198.51.100.7 ").unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let started = Instant::now();
+    assert!(read_all(&mut slow).is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    // A sender that is not a trusted balancer (127.0.0.3) is closed before its header is read.
+    let r = exchange_from(
+        pp,
+        Some("127.0.0.3"),
+        format!("{}{get}", pp_v1("198.51.100.7", pp)).as_bytes(),
+    );
+    assert!(r.is_empty());
+    // A balancer's TCP health check (connect, close) is neither an error nor counted.
+    drop(TcpStream::connect(("127.0.0.1", pp)).unwrap());
+    // A listener without PROXY protocol takes the header for a bad request.
+    let r = exchange_from(
+        plain,
+        None,
+        format!("{}{get}", pp_v1("198.51.100.7", plain)).as_bytes(),
+    );
+    assert_eq!(parse(&r).status, 400);
+    assert_eq!(
+        forwarded(&exchange_from(plain, None, get.as_bytes())).0,
+        200
+    );
+
+    // drop_connections: a banned client named by the header, or connecting directly, is
+    // closed before TLS or HTTP, for a site without the crowdsec plugin too.
+    let r = exchange_from(
+        pp,
+        None,
+        format!("{}{get}", pp_v1("198.51.100.66", pp)).as_bytes(),
+    );
+    assert!(r.is_empty(), "{}", String::from_utf8_lossy(&r));
+    assert!(exchange_from(plain, Some("127.0.0.2"), get.as_bytes()).is_empty());
+    assert_eq!(
+        forwarded(&exchange_from(plain, Some("127.0.0.4"), get.as_bytes())).0,
+        200
+    );
+
+    let m = http(admin, "localhost", "/metrics", &[]).body;
+    let refused = |reason: &str| {
+        metric(
+            &m,
+            "conduit_connections_refused_total",
+            &[&format!("reason=\"{reason}\"")],
+        )
+        .unwrap_or(0.0)
+    };
+    assert_eq!(refused("proxy_protocol_invalid"), 3.0, "{m}");
+    assert_eq!(refused("proxy_protocol_untrusted"), 1.0);
+    assert_eq!(refused("crowdsec"), 2.0);
+    // The access log names the header's address.
+    wait_until("the access log", Duration::from_secs(10), || {
+        std::fs::read_to_string(dir.join("access.log"))
+            .unwrap_or_default()
+            .contains("\"198.51.100.8\"")
+    });
+}
+
+#[test]
+fn proxy_protocol_settings_are_checked() {
+    let dir = test_dir("proxyprotocheck");
+    let check = |listen: &str| {
+        let cfg = dir.join("c.yaml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "listen:\n  http: [\"127.0.0.1:18080\"]\n{listen}sites:\n  - {{ id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\" }}\n"
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .args(["check", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (bad, why) in [
+        (
+            "  proxy_protocol: { listeners: [\"127.0.0.1:18081\"], trusted: [10.0.0.0/8] }\n",
+            "is not one of",
+        ),
+        (
+            "  proxy_protocol: { listeners: [\"127.0.0.1:18080\"], trusted: [] }\n",
+            "trusted is empty",
+        ),
+        (
+            "  proxy_protocol: { listeners: [\"127.0.0.1:18080\"], trusted: [0.0.0.0/0] }\n",
+            "every address",
+        ),
+        (
+            "  proxy_protocol: { listeners: [\"127.0.0.1:18080\"], trusted: [10.0.0.0/8], timeout: 0s }\n",
+            "timeout",
+        ),
+        (
+            "  proxy_protocol: { listeners: [], trusted: [10.0.0.0/8] }\n",
+            "names none",
+        ),
+        (
+            "  proxy_protocol: { listeners: [\"127.0.0.1:18080\"], trusted: [cloudflare] }\n",
+            "every Cloudflare",
+        ),
+        ("  tcp_keepalive: { count: 0 }\n", "count"),
+        ("  tcp_keepalive: { idle: 500ms }\n", "whole seconds"),
+    ] {
+        let (ok, err) = check(bad);
+        assert!(!ok && err.contains(why), "{bad}: {err}");
+    }
+    let (ok, err) = check(
+        "  proxy_protocol: { listeners: [\"127.0.0.1:18080\"], trusted: [10.0.0.0/8, \"192.0.2.7\"] }\n  h2c: true\n  tcp_keepalive: { idle: 30s }\n",
+    );
+    assert!(ok, "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn h2c_and_tcp_keepalive() {
+    let dir = test_dir("h2c");
+    let (up, _) = echo_upstream();
+    let (http_port, admin) = (free_port(), free_port());
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+  h2c: true
+  tcp_keepalive: {{ idle: 7s, interval: 3s, count: 4 }}
+admin:
+  listen: "127.0.0.1:{admin}"
+sites:
+  - id: a
+    hosts: [a.test]
+    upstream: http://127.0.0.1:{up}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let child = spawn(&cfg, &[], "stderr.log");
+    let _p = Proxy {
+        child,
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    // HTTP/1.1 keeps working on the same listener.
+    assert_eq!(http(http_port, "a.test", "/one", &[]).status, 200);
+    // HTTP/2 with prior knowledge.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (status, body, version) = rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+            .await
+            .unwrap();
+        let (h2, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut h2 = h2.ready().await.unwrap();
+        let req = http::Request::builder()
+            .uri(format!("http://a.test:{http_port}/two"))
+            .body(())
+            .unwrap();
+        let (resp, _) = h2.send_request(req, true).unwrap();
+        let resp = resp.await.unwrap();
+        let (parts, mut body) = resp.into_parts();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        (
+            parts.status.as_u16(),
+            String::from_utf8_lossy(&data).into_owned(),
+            parts.version,
+        )
+    });
+    assert_eq!((status, version), (200, http::Version::HTTP_2));
+    assert!(body.starts_with("get /two http/1.1"), "{body}");
+
+    // The accepted socket has keepalive with the configured timer.
+    let mut hold = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+    hold.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let _ = hold.read(&mut buf).unwrap();
+    let ss = Command::new("ss")
+        .args([
+            "-tnoH",
+            "state",
+            "established",
+            &format!("( sport = :{http_port} )"),
+        ])
+        .output()
+        .unwrap();
+    let ss = String::from_utf8_lossy(&ss.stdout);
+    assert!(ss.contains("timer:(keepalive,"), "{ss}");
+    drop(hold);
+}
+
+/// An HTTPS backend that requires a client certificate from `client_ca` and answers every
+/// request with the common name of the certificate it was shown (`cn=<name>`).
+fn mtls_backend(cert: &(X509, PKey<Private>), client_ca: &X509) -> u16 {
+    use openssl::ssl::SslAcceptor;
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    a.set_certificate(&cert.0).unwrap();
+    a.set_private_key(&cert.1).unwrap();
+    a.cert_store_mut().add_cert(client_ca.clone()).unwrap();
+    a.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+    let a = Arc::new(a.build());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let a = a.clone();
+            thread::spawn(move || {
+                let Ok(mut s) = a.accept(tcp) else { return };
+                let cn = s
+                    .ssl()
+                    .peer_certificate()
+                    .and_then(|c| {
+                        c.subject_name()
+                            .entries_by_nid(Nid::COMMONNAME)
+                            .next()
+                            .and_then(|e| e.data().to_string().ok())
+                    })
+                    .unwrap_or_default();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    head.clear();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match s.read(&mut b) {
+                            Ok(1) => head.push(b[0]),
+                            _ => return,
+                        }
+                    }
+                    let body = format!("cn={cn}");
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if s.write_all(r.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn upstream_mutual_tls_with_a_private_ca_and_renewal() {
+    let dir = test_dir("upmtls");
+    let backend_ca = Ca::new("Backends CA");
+    let client_ca = Ca::new("Edge clients CA");
+    let other_ca = Ca::new("Someone else");
+    let server = backend_ca.issue_named("backend", &["backend.test"], false);
+    let up = mtls_backend(&server, &client_ca.cert);
+    let pem = |name: &str, bytes: Vec<u8>| {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p.display().to_string()
+    };
+    let ca = pem("backends-ca.pem", backend_ca.cert.to_pem().unwrap());
+    let wrong_ca = pem("other-ca.pem", other_ca.cert.to_pem().unwrap());
+    let write_client = |cn: &str| {
+        let (c, k) = client_ca.issue_named(cn, &[], true);
+        // Replaced in place, as cert-manager or a renewal job does: key first, then cert.
+        let key = pem("edge.key.tmp", k.private_key_to_pem_pkcs8().unwrap());
+        let cert = pem("edge.pem.tmp", c.to_pem().unwrap());
+        std::fs::rename(&key, dir.join("edge.key")).unwrap();
+        std::fs::rename(&cert, dir.join("edge.pem")).unwrap();
+    };
+    write_client("edge-1");
+    let (http_port, admin) = (free_port(), free_port());
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+tls:
+  watch_interval: 300ms
+upstreams:
+  secure:
+    backends: [https://127.0.0.1:{up}]
+    sni: backend.test
+    ca: {ca}
+    client_cert: {d}/edge.pem
+    client_key: {d}/edge.key
+    health_check: {{ path: /health, interval: 300ms, timeout: 1s, rise: 1, fall: 1 }}
+  nocert:
+    backends: [https://127.0.0.1:{up}]
+    sni: backend.test
+    ca: {ca}
+  wrongca:
+    backends: [https://127.0.0.1:{up}]
+    sni: backend.test
+    ca: {wrong_ca}
+    client_cert: {d}/edge.pem
+    client_key: {d}/edge.key
+sites:
+  - {{ id: secure, hosts: [secure.test], upstream: secure }}
+  - {{ id: nocert, hosts: [nocert.test], upstream: nocert }}
+  - {{ id: wrongca, hosts: [wrongca.test], upstream: wrongca }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let child = spawn(&cfg, &[], "stderr.log");
+    let _p = Proxy {
+        child,
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    let r = http(http_port, "secure.test", "/", &[]);
+    assert_eq!((r.status, r.body.as_str()), (200, "cn=edge-1"), "{r:?}");
+    // The backend refuses a handshake without a client certificate; one whose certificate
+    // the configured CA did not sign is refused by conduit.
+    assert_eq!(http(http_port, "nocert.test", "/", &[]).status, 502);
+    assert_eq!(http(http_port, "wrongca.test", "/", &[]).status, 502);
+    // Health probes present the certificate too.
+    wait_until(
+        "the probe through mutual TLS",
+        Duration::from_secs(10),
+        || backend_state(admin, "secure", &format!("127.0.0.1:{up}"))["healthy"] == true,
+    );
+
+    // A renewed certificate is used without a restart, and the pool keeps its state.
+    write_client("edge-2");
+    wait_until(
+        "the renewed client certificate",
+        Duration::from_secs(10),
+        || http(http_port, "secure.test", "/", &[]).body == "cn=edge-2",
+    );
+    let log = std::fs::read_to_string(dir.join("stderr.log")).unwrap();
+    assert!(log.contains("upstream secure: client certificate"), "{log}");
+    // A key that does not match the certificate is refused, and the running one stays.
+    let (_, other_key) = client_ca.issue_named("edge-3", &[], true);
+    pem("edge.key", other_key.private_key_to_pem_pkcs8().unwrap());
+    wait_until("the refused reload", Duration::from_secs(10), || {
+        std::fs::read_to_string(dir.join("stderr.log"))
+            .unwrap()
+            .contains("does not match client_cert")
+    });
+    let r = http(http_port, "secure.test", "/", &[]);
+    assert_eq!((r.status, r.body.as_str()), (200, "cn=edge-2"));
+
+    // A reload that fails for another reason does not switch certificates either: a valid
+    // edge-3 pair while the file has an error elsewhere keeps edge-2 until the file is fixed.
+    let good = std::fs::read_to_string(&cfg).unwrap();
+    let broken = good.replace(
+        "sites:\n",
+        "sites:\n  - { id: broken, hosts: [broken.test], upstream: nowhere }\n",
+    );
+    std::fs::write(&cfg, &broken).unwrap();
+    write_client("edge-3");
+    wait_until("the failed reload", Duration::from_secs(10), || {
+        std::fs::read_to_string(dir.join("stderr.log"))
+            .unwrap()
+            .contains("unknown upstream")
+    });
+    for _ in 0..5 {
+        let r = http(http_port, "secure.test", "/", &[]);
+        assert_eq!((r.status, r.body.as_str()), (200, "cn=edge-2"));
+        thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::write(&cfg, &good).unwrap();
+    wait_until("edge-3 after the fix", Duration::from_secs(10), || {
+        http(http_port, "secure.test", "/", &[]).body == "cn=edge-3"
+    });
+}
+
+#[test]
+fn http1_pipelining_is_opt_in() {
+    let (up, _) = echo_upstream();
+    // GET, a POST with a length, a chunked POST and a GET, sent before reading anything.
+    let pipeline = "GET /a HTTP/1.1\r\nHost: a.test\r\n\r\n\
+         POST /b HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\n\r\nhello\
+         POST /c HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n\
+         GET /d HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n";
+    for pipelining in [true, false] {
+        let dir = test_dir(&format!("pipelining-{pipelining}"));
+        let port = free_port();
+        let cfg = dir.join("conduit.yaml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "server:\n  threads: 1\n  shutdown_grace: 1s\n  pid_file: {d}/conduit.pid\n  upgrade_sock: {d}/upgrade.sock\n\
+                 listen:\n  http: [\"127.0.0.1:{port}\"]\n  http1_pipelining: {pipelining}\n\
+                 sites:\n  - {{ id: a, hosts: [a.test], upstream: \"http://127.0.0.1:{up}\" }}\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        let child = spawn(&cfg, &[], "stderr.log");
+        let _p = Proxy {
+            child,
+            dir: dir.clone(),
+        };
+        wait_for_port(port);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(pipeline.as_bytes()).unwrap();
+        let out = String::from_utf8_lossy(&read_all(&mut s)).into_owned();
+        let answered: Vec<usize> = ["get /a ", "post /b ", "post /c ", "get /d "]
+            .iter()
+            .filter_map(|r| out.find(r))
+            .collect();
+        if pipelining {
+            assert_eq!(out.matches("HTTP/1.1 200").count(), 4, "{out}");
+            assert_eq!(answered.len(), 4, "{out}");
+            assert!(answered.windows(2).all(|w| w[0] < w[1]), "in order: {out}");
+            assert!(out.contains("hello"), "{out}");
+            assert!(out.contains("abc"), "the chunked body: {out}");
+        } else {
+            // RFC 9112 9.3.2: the first is answered, then the connection closes.
+            assert_eq!(out.matches("HTTP/1.1 200").count(), 1, "{out}");
+            assert!(out.contains("get /a "), "{out}");
+        }
+    }
 }

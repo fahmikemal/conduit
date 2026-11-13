@@ -172,6 +172,19 @@ pub fn check_admin(admin: &AdminSection) -> Result<(), String> {
                 .into(),
         );
     }
+    if m.password_login == PasswordLogin::Loopback
+        && crate::realip::trusts_cloudflare(&m.real_ip.trusted)
+    {
+        // Cloudflare never connects on behalf of a browser on this host, so through those
+        // addresses only a forged header can name a loopback client.
+        return Err(
+            "admin.management.password_login: loopback cannot be combined with real_ip.trusted \
+             naming cloudflare: any Cloudflare account can send requests from those addresses \
+             with a header naming 127.0.0.1, and a browser behind Cloudflare is never local \
+             (with Cloudflare Tunnel, trust the loopback address cloudflared connects from)"
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -514,6 +527,130 @@ impl Default for ServerSection {
 pub struct ListenSection {
     pub http: Vec<String>,
     pub https: Vec<String>,
+    /// PROXY protocol (versions 1 and 2) from layer-4 load balancers on some of the
+    /// addresses above.
+    pub proxy_protocol: Option<ProxyProtocolSection>,
+    /// HTTP/2 without TLS (prior knowledge, RFC 9113 section 3.3) on the `http` addresses,
+    /// next to HTTP/1.1: a connection that opens with the HTTP/2 preface speaks HTTP/2.
+    pub h2c: bool,
+    /// TCP keepalive on accepted connections, so peers that vanished without a FIN are
+    /// noticed on long idle connections (WebSocket, gRPC streams). Off: the system default.
+    pub tcp_keepalive: Option<TcpKeepaliveSection>,
+    /// HTTP/1.1 pipelining: answer requests a client sends before reading the previous
+    /// response, in order. Off (Pingora's default): the first is answered, the connection
+    /// closes and the client resends the rest on a new one.
+    pub http1_pipelining: bool,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyProtocolSection {
+    /// The listening addresses (as written under `http` or `https`) that expect a header.
+    pub listeners: Vec<String>,
+    /// The balancers' addresses (CIDRs, or `cloudflare`): connections from anyone else to
+    /// these listeners are closed.
+    pub trusted: Vec<String>,
+    /// How long a connection may take to send its header.
+    #[serde(default = "proxy_protocol_timeout")]
+    pub timeout: Dur,
+}
+
+fn proxy_protocol_timeout() -> Dur {
+    Dur(Duration::from_secs(5))
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct TcpKeepaliveSection {
+    /// Idle time before the first probe.
+    pub idle: Dur,
+    /// Time between probes.
+    pub interval: Dur,
+    /// Unanswered probes before the connection is closed.
+    pub count: usize,
+    /// TCP_USER_TIMEOUT: how long sent data may stay unacknowledged before the connection
+    /// is closed; 0 leaves the system default.
+    pub user_timeout: Dur,
+}
+
+impl Default for TcpKeepaliveSection {
+    fn default() -> Self {
+        TcpKeepaliveSection {
+            idle: Dur(Duration::from_secs(60)),
+            interval: Dur(Duration::from_secs(10)),
+            count: 6,
+            user_timeout: Dur(Duration::ZERO),
+        }
+    }
+}
+
+/// `listen`: listener options that refer to the listed addresses.
+pub fn check_listen(l: &ListenSection) -> Result<(), String> {
+    let all: Vec<&String> = l.http.iter().chain(&l.https).collect();
+    if let Some(p) = &l.proxy_protocol {
+        let e = |why: String| format!("listen.proxy_protocol: {why}");
+        if p.listeners.is_empty() {
+            return Err(e("listeners names none of the listen addresses".into()));
+        }
+        for a in &p.listeners {
+            if !all.contains(&a) {
+                return Err(e(format!(
+                    "{a:?} is not one of the listen.http or listen.https addresses"
+                )));
+            }
+            a.parse::<std::net::SocketAddr>()
+                .map_err(|_| e(format!("{a:?} must be ip:port to be matched")))?;
+        }
+        if p.trusted.is_empty() {
+            return Err(e(
+                "trusted is empty: list the load balancers' addresses, or any client could \
+                 name its own address"
+                    .into(),
+            ));
+        }
+        if p.trusted
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("cloudflare"))
+        {
+            // Cloudflare's ranges carry every Cloudflare customer's traffic: another
+            // customer's Spectrum application without PROXY protocol could pass bytes of its
+            // choosing, a forged header included, from those addresses.
+            return Err(e(
+                "trusted must not be `cloudflare`: those addresses carry every Cloudflare \
+                 customer's traffic, and another customer's Spectrum application could send a \
+                 header of its choosing; list addresses only your own balancers use (BYOIP \
+                 or dedicated egress)"
+                    .into(),
+            ));
+        }
+        let cidrs =
+            crate::realip::parse_list(&p.trusted).map_err(|w| e(format!("trusted: {w}")))?;
+        if cidrs.iter().any(|c| c.prefix() == 0) {
+            return Err(e(
+                "trusted must not include every address (0.0.0.0/0, ::/0): any client could \
+                 name its own address"
+                    .into(),
+            ));
+        }
+        if p.timeout.0.is_zero() || p.timeout.0 > Duration::from_secs(60) {
+            return Err(e("timeout must be between 1ms and 60s".into()));
+        }
+    }
+    if l.h2c && l.http.is_empty() {
+        return Err("listen.h2c needs listen.http addresses".into());
+    }
+    if let Some(k) = &l.tcp_keepalive {
+        let secs = |d: &Dur| d.0.as_secs();
+        if secs(&k.idle) == 0 || secs(&k.interval) == 0 {
+            return Err(
+                "listen.tcp_keepalive: idle and interval are whole seconds, at least 1s".into(),
+            );
+        }
+        if !(1..=127).contains(&k.count) {
+            return Err("listen.tcp_keepalive: count must be between 1 and 127".into());
+        }
+    }
+    Ok(())
 }
 
 /// Operator endpoints: `/metrics` (Prometheus), `/healthz`, `/status` (JSON), and with
@@ -1297,6 +1434,10 @@ pub struct CrowdSecSection {
     pub ban_page: Option<String>,
     /// The AppSec component (WAF), for sites with `crowdsec: { appsec: true }`.
     pub appsec: Option<AppSecSection>,
+    /// Close connections from addresses with a decision before TLS or HTTP, for every site
+    /// on the listeners (not only those with the `crowdsec` plugin). Cheaper than a 403 per
+    /// request under attack; the client sees the connection closed instead of the ban page.
+    pub drop_connections: bool,
 }
 
 impl Default for CrowdSecSection {
@@ -1312,6 +1453,7 @@ impl Default for CrowdSecSection {
             ca_file: None,
             ban_page: None,
             appsec: None,
+            drop_connections: false,
         }
     }
 }
@@ -1629,6 +1771,16 @@ pub struct PoolConfig {
     /// Concurrent streams allowed on one HTTP/2 upstream connection.
     #[serde(default = "default_h2_streams")]
     pub http2_max_streams: usize,
+    /// CA certificates (PEM) that sign the `https://` backends' certificates, instead of the
+    /// system store: a private PKI.
+    #[serde(default)]
+    pub ca: Option<String>,
+    /// Certificate chain (PEM) and key conduit presents to `https://` backends that ask for
+    /// one (mutual TLS). Both or neither; reloaded when the files change.
+    #[serde(default)]
+    pub client_cert: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<String>,
 }
 
 impl PoolConfig {
@@ -1644,6 +1796,9 @@ impl PoolConfig {
             sni: None,
             http_version: None,
             http2_max_streams: default_h2_streams(),
+            ca: None,
+            client_cert: None,
+            client_key: None,
         }
     }
 }
@@ -2504,6 +2659,14 @@ mod tests {
         admin_with("  public_url: http://localhost:8080\n  password_login: loopback\n").unwrap();
         admin_with("  real_ip: { trusted: [127.0.0.1/32, 10.0.0.0/8, \"::1\", cloudflare] }\n")
             .unwrap();
+        // Through Cloudflare, only a forged header names a loopback client.
+        for extra in [
+            "  password_login: loopback\n  real_ip: { trusted: [cloudflare] }\n",
+            "  public_url: https://conduit-admin.example.com\n  password_login: loopback\n  real_ip: { trusted: [127.0.0.1/32, CloudFlare] }\n",
+        ] {
+            let e = admin_with(extra).unwrap_err();
+            assert!(e.contains("cannot be combined with real_ip.trusted"), "{e}");
+        }
         for (bad, why) in [
             (
                 "  real_ip: { trusted: [0.0.0.0/0] }\n",

@@ -218,6 +218,9 @@ impl Gate<'_> {
             .count();
         shared.certs.store(Arc::new(built.certs));
         pingora::protocols::http::set_server_header(built.runtime.server_header.clone());
+        for swap in built.tls_swaps {
+            swap.apply();
+        }
         shared.runtime.store(Arc::new(built.runtime));
         *self.core.active_text.lock().unwrap() = Some(text.to_string());
         record(shared, None);

@@ -91,6 +91,30 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Whether a trusted list names `cloudflare`. Those ranges carry every Cloudflare account's
+/// requests, and a Worker of any account sets `CF-Connecting-IP`, `X-Real-IP` and
+/// `X-Forwarded-For` to what it likes on requests to an origin outside Cloudflare, so a
+/// Cloudflare address alone does not show that a request came through the operator's zone
+/// (<https://developers.cloudflare.com/fundamentals/reference/http-headers/>).
+pub fn trusts_cloudflare(list: &[String]) -> bool {
+    list.iter().any(|t| t.eq_ignore_ascii_case("cloudflare"))
+}
+
+/// CIDRs and bare addresses, with `cloudflare` for Cloudflare's published ranges.
+pub fn parse_list(list: &[String]) -> Result<Vec<Cidr>, String> {
+    let mut cidrs = Vec::new();
+    for t in list {
+        if t.eq_ignore_ascii_case("cloudflare") {
+            for c in CLOUDFLARE {
+                cidrs.push(Cidr::parse(c)?);
+            }
+        } else {
+            cidrs.push(Cidr::parse(t)?);
+        }
+    }
+    Ok(cidrs)
+}
+
 #[derive(Clone, Debug)]
 pub struct RealIp {
     pub header: HeaderName,
@@ -102,19 +126,9 @@ impl RealIp {
     pub fn new(header: &str, trusted: &[String], recursive: bool) -> Result<RealIp, String> {
         let header = HeaderName::try_from(header)
             .map_err(|_| format!("invalid real_ip header {header:?}"))?;
-        let mut cidrs = Vec::new();
-        for t in trusted {
-            if t.eq_ignore_ascii_case("cloudflare") {
-                for c in CLOUDFLARE {
-                    cidrs.push(Cidr::parse(c)?);
-                }
-            } else {
-                cidrs.push(Cidr::parse(t)?);
-            }
-        }
         Ok(RealIp {
             header,
-            trusted: cidrs,
+            trusted: parse_list(trusted)?,
             recursive,
         })
     }

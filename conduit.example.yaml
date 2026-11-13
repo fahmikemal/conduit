@@ -26,6 +26,17 @@ server:
 listen:
   http: ["0.0.0.0:80", "[::]:80"]
   https: ["0.0.0.0:443", "[::]:443"]
+  # Behind a layer-4 load balancer (AWS NLB, HAProxy send-proxy, nginx stream): read the
+  # client's address from its PROXY protocol header (v1 or v2). Only these senders may
+  # connect to those listeners; every connection there must carry a header.
+  # proxy_protocol:
+  #   listeners: ["0.0.0.0:443", "[::]:443"]   # as written above
+  #   trusted: [10.0.0.0/16]                    # the balancers' addresses
+  #   timeout: 5s
+  # h2c: true                       # cleartext HTTP/2 (prior knowledge) on the http listeners
+  # tcp_keepalive: { idle: 60s, interval: 10s, count: 6 }   # notice vanished clients
+  # http1_pipelining: true          # answer pipelined HTTP/1.1 requests in order; off, the
+                                    # first is answered and the connection closes
 
 # /metrics (Prometheus), /healthz, /status (JSON) and POST /cache/purge?site=<id>[&prefix=/p]
 # (drops a site's cached responses, or those whose path and query start with the prefix,
@@ -92,9 +103,14 @@ access_log:
 # Client address for X-Real-IP / X-Forwarded-For, plugins and the access log. The header is
 # believed only when the TCP peer is trusted; otherwise the peer address is the client.
 # Trusted peers may also pass X-Forwarded-Proto, X-Forwarded-Host and X-Request-Id through.
+#
+# Behind Cloudflare, prefer Cloudflare Tunnel (cloudflared on this host, trusted as below).
+# `trusted: [cloudflare]` alone believes any Cloudflare account: a Worker can send requests
+# with a CF-Connecting-IP of its choosing. With it, give every site `mtls:` with the CA of your
+# own Authenticated Origin Pulls certificate (docs/configuration.md, "Behind Cloudflare").
 real_ip:
   header: CF-Connecting-IP
-  trusted: [cloudflare]             # CIDRs, or `cloudflare` for its published ranges
+  trusted: [127.0.0.1/32]           # CIDRs, or `cloudflare` for its published ranges
   recursive: true
 
 tls:
@@ -139,6 +155,8 @@ crowdsec:
   # scenarios_not_containing: [ssh]
   # ca_file: /etc/conduit/crowdsec-ca.pem    # for https:// URLs with a private CA
   # ban_page: /etc/conduit/blocked.html      # served with 403; a built-in page by default
+  # drop_connections: true          # also close banned clients' connections before TLS,
+                                    # for every site (not only those with the plugin)
   # AppSec (WAF) for sites with `crowdsec: { appsec: true }`: headers, and bodies of known
   # length up to body_limit, are inspected before the request is proxied.
   appsec:
@@ -181,6 +199,9 @@ upstreams:
       fall: 3                       # consecutive failures to go out
     # verify_tls: true              # for https:// backends
     # sni: app.internal             # default: the URL's host
+    # ca: /etc/conduit/internal-ca.pem          # private CA of https:// backends
+    # client_cert: /etc/conduit/edge-client.pem # mutual TLS to https:// backends; renewed
+    # client_key: /etc/conduit/edge-client.key  # files are picked up without a restart
     # http_version: "1.1"          # "1.1" (default), "2" (required), auto (TLS ALPN)
     # http2_max_streams: 128        # concurrent streams per upstream H2 connection
     # For internal gRPC: backends: [h2c://127.0.0.1:50051], or http_version: "2"

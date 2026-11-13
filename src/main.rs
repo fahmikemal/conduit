@@ -4,6 +4,7 @@ use conduit::acme;
 use conduit::admin;
 use conduit::cache;
 use conduit::config;
+use conduit::config::TcpKeepaliveSection;
 use conduit::crowdsec;
 use conduit::logger;
 use conduit::metrics;
@@ -21,8 +22,10 @@ use std::time::SystemTime;
 use arc_swap::ArcSwap;
 use clap::{Parser, Subcommand};
 use log::{info, warn};
+use pingora::apps::HttpServerOptions;
 use pingora::listeners::tls::TlsSettings;
 use pingora::listeners::{L4BufferSettings, ListenerConfig, TcpSocketOptions};
+use pingora::protocols::TcpKeepalive;
 use pingora::proxy::http_proxy_service_with_name;
 use pingora::server::configuration::{Opt, ServerConf};
 use pingora::server::{RunArgs, Server};
@@ -37,11 +40,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// `[::]` is IPv6-only so it can sit next to `0.0.0.0` on the same port instead of failing
 /// with "address in use" on dual-stack hosts.
-fn socket_options(addr: &str) -> TcpSocketOptions {
+fn socket_options(addr: &str, keepalive: Option<&TcpKeepaliveSection>) -> TcpSocketOptions {
     let mut o = TcpSocketOptions::default();
     if addr.starts_with('[') {
         o.ipv6_only = Some(true);
     }
+    o.tcp_keepalive = keepalive.map(|k| TcpKeepalive {
+        idle: k.idle.0,
+        interval: k.interval.0,
+        count: k.count,
+        user_timeout: k.user_timeout.0,
+    });
     o
 }
 
@@ -49,9 +58,13 @@ fn socket_options(addr: &str) -> TcpSocketOptions {
 /// write buffer and flushes it before any body that does not fit; with its 1460-byte
 /// default a 2 KB response goes out as two packets, and the client ACKs the first one on
 /// its own. A larger buffer sends header and body together.
-fn listener(addr: &str, write_buffer: usize) -> ListenerConfig {
+fn listener(
+    addr: &str,
+    write_buffer: usize,
+    keepalive: Option<&TcpKeepaliveSection>,
+) -> ListenerConfig {
     ListenerConfig::tcp(addr)
-        .tcp_socket_options(socket_options(addr))
+        .tcp_socket_options(socket_options(addr, keepalive))
         .l4_buffer(L4BufferSettings::default().write(write_buffer))
 }
 
@@ -272,8 +285,37 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         "conduit",
     );
     let write_buffer = cfg.server.write_buffer.0.unwrap_or(0) as usize;
+    let keepalive = cfg.listen.tcp_keepalive.as_ref();
+    // Before TLS or HTTP: PROXY protocol headers and connections CrowdSec has banned.
+    let proxy_listeners = cfg
+        .listen
+        .proxy_protocol
+        .as_ref()
+        .map(conduit::proxyproto::ProxyListeners::new)
+        .transpose()
+        .map_err(|e| format!("listen.proxy_protocol: {e}"))?;
+    if let Some(p) = &cfg.listen.proxy_protocol {
+        info!(
+            "PROXY protocol expected on {} from {}",
+            p.listeners.join(", "),
+            p.trusted.join(", ")
+        );
+    }
+    proxy
+        .endpoints()
+        .set_pre_tls_callback(Arc::new(conduit::proxyproto::Arrival {
+            proxy: proxy_listeners,
+            shared: shared.clone(),
+        }));
+    if cfg.listen.h2c {
+        let mut o = HttpServerOptions::default();
+        o.h2c = true;
+        if let Some(app) = proxy.app_logic_mut() {
+            app.server_options = Some(o);
+        }
+    }
     for addr in &cfg.listen.http {
-        proxy.add_listener(listener(addr, write_buffer));
+        proxy.add_listener(listener(addr, write_buffer, keepalive));
     }
     for addr in &cfg.listen.https {
         let resolver = tls::CertResolver::new(shared.certs.clone());
@@ -281,7 +323,7 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
             .map_err(|e| format!("tls settings: {e}"))?;
         settings.enable_h2();
         tls::ask_client_certs(&mut settings, shared.clone());
-        proxy.add_listener(listener(addr, write_buffer).tls(settings));
+        proxy.add_listener(listener(addr, write_buffer, keepalive).tls(settings));
     }
     server.add_service(proxy).add_dependency(&bootstrap);
     #[cfg(feature = "management")]

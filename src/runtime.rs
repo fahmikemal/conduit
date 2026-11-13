@@ -22,7 +22,7 @@ use crate::metrics::SiteMetrics;
 use crate::plugin::Chain;
 use crate::realip::RealIp;
 use crate::tls::{CertKey, CertStore, ClientTrust};
-use crate::upstream::Pool;
+use crate::upstream::{Pool, TlsSwap};
 
 pub struct Site {
     pub id: Arc<str>,
@@ -50,6 +50,83 @@ pub struct Site {
 pub struct Mtls {
     pub trust: Arc<ClientTrust>,
     pub optional: bool,
+}
+
+/// What trusting `cloudflare` leaves open, as `conduit check` and reloads report it.
+///
+/// Cloudflare's addresses carry every Cloudflare account's requests. A Worker of any account
+/// sets `CF-Connecting-IP`, `X-Real-IP` and `X-Forwarded-For` to what it likes on requests to
+/// an origin outside Cloudflare, and an account's own zone can send any `Host` to any origin
+/// (<https://developers.cloudflare.com/fundamentals/reference/http-headers/>). Only a client
+/// certificate from the operator's own CA (zone-level or per-hostname Authenticated Origin
+/// Pulls, checked by a site's required `mtls` or `admin.tls.client_ca`) shows that a request
+/// came through the operator's zone; Cloudflare Tunnel avoids the question.
+fn cloudflare_warnings(cfg: &Config, sites: &[Arc<Site>], warnings: &mut Vec<String>) {
+    use crate::realip::trusts_cloudflare;
+    if trusts_cloudflare(&cfg.real_ip.trusted) {
+        let mut open = Vec::new();
+        for site in sites {
+            let shared = site
+                .mtls
+                .as_ref()
+                .is_some_and(|m| m.trust.cloudflare_shared());
+            if shared {
+                warnings.push(format!(
+                    "site {:?}: mtls.ca is Cloudflare's shared origin-pull certificate, which \
+                     Cloudflare presents for every account; use zone-level or per-hostname \
+                     Authenticated Origin Pulls with a CA of your own",
+                    site.id
+                ));
+            }
+            if shared || site.mtls.as_ref().is_none_or(|m| m.optional) {
+                open.push(format!("{:?}", site.id));
+            }
+            if site.real_ip_header.is_none() && cfg.real_ip.header.eq_ignore_ascii_case("x-real-ip")
+            {
+                warnings.push(format!(
+                    "site {:?}: real_ip.trusted includes cloudflare but the site reads \
+                     X-Real-IP, which Cloudflare removes; set real_ip_header: CF-Connecting-IP",
+                    site.id
+                ));
+            }
+        }
+        if !open.is_empty() {
+            let more = open.len().saturating_sub(5);
+            open.truncate(5);
+            let tail = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            warnings.push(format!(
+                "real_ip.trusted includes cloudflare: any Cloudflare account can send requests \
+                 to sites {}{tail} with a client address of its choosing (for ip_filter, limits, \
+                 CrowdSec and the access log); require Authenticated Origin Pulls with your own \
+                 CA through mtls, or use Cloudflare Tunnel",
+                open.join(", ")
+            ));
+        }
+    }
+    if let Some(m) = &cfg.admin.management
+        && trusts_cloudflare(&m.real_ip.trusted)
+    {
+        let own_ca = cfg
+            .admin
+            .tls
+            .as_ref()
+            .and_then(|t| t.client_ca.as_deref())
+            .and_then(|ca| crate::tls::read_cas(ca).ok())
+            .is_some_and(|cas| !crate::tls::has_cloudflare_shared_origin_pull(&cas));
+        if !own_ca {
+            warnings.push(
+                "admin.management.real_ip.trusted includes cloudflare: any Cloudflare account \
+                 can choose the client address the audit log records and sign-in throttling \
+                 counts; require admin.tls.client_ca with your own Authenticated Origin Pulls \
+                 CA, or use Cloudflare Tunnel"
+                    .into(),
+            );
+        }
+    }
 }
 
 /// A site whose certificate conduit obtains and renews over ACME.
@@ -253,6 +330,8 @@ pub struct Built {
     pub runtime: Runtime,
     pub certs: CertStore,
     pub warnings: Vec<String>,
+    /// Renewed TLS identities of carried-over upstream pools, applied on publish.
+    pub tls_swaps: Vec<TlsSwap>,
 }
 
 fn valid_id(s: &str) -> bool {
@@ -274,6 +353,9 @@ fn normalize_host(h: &str) -> Result<String, String> {
     Ok(h)
 }
 
+// The build's accumulators (pools, client trusts, watched files, TLS renewals) travel as
+// separate arguments, as everywhere else in this module.
+#[allow(clippy::too_many_arguments)]
 fn compile_site(
     sc: &SiteConfig,
     cfg: &Config,
@@ -282,6 +364,7 @@ fn compile_site(
     crowdsec: Option<&Arc<crowdsec::Plan>>,
     trusts: &mut HashMap<String, Arc<ClientTrust>>,
     watched: &mut Vec<PathBuf>,
+    swaps: &mut Vec<TlsSwap>,
 ) -> Result<Site, String> {
     let d = &cfg.defaults;
     if !valid_id(&sc.id) {
@@ -299,7 +382,7 @@ fn compile_site(
             .ok_or_else(|| format!("unknown upstream {n:?}")),
         UpstreamRef::Inline(pc) => {
             let old = prev.and_then(|p| p.pools.get(&name));
-            let pool = Pool::build(&name, pc, old).map_err(|e| format!("upstream: {e}"))?;
+            let pool = Pool::build(&name, pc, old, swaps).map_err(|e| format!("upstream: {e}"))?;
             pools.insert(name, pool.clone());
             Ok(pool)
         }
@@ -400,6 +483,7 @@ pub fn build(
     watched.extend(cert_files);
 
     let mut pools = BTreeMap::new();
+    let mut tls_swaps = Vec::new();
     for (name, pc) in &cfg.upstreams {
         if !valid_id(name) {
             return Err(format!(
@@ -407,7 +491,8 @@ pub fn build(
             ));
         }
         let old = prev.and_then(|p| p.pools.get(name));
-        let pool = Pool::build(name, pc, old).map_err(|e| format!("upstream {name:?}: {e}"))?;
+        let pool = Pool::build(name, pc, old, &mut tls_swaps)
+            .map_err(|e| format!("upstream {name:?}: {e}"))?;
         pools.insert(name.clone(), pool);
     }
 
@@ -435,6 +520,7 @@ pub fn build(
                 crowdsec.as_ref(),
                 &mut trusts,
                 &mut watched,
+                &mut tls_swaps,
             )
             .map_err(|e| format!("site {:?}: {e}", sc.id))?,
         );
@@ -510,6 +596,7 @@ pub fn build(
         &cfg.real_ip.trusted,
         cfg.real_ip.recursive,
     )?;
+    cloudflare_warnings(cfg, &sites, &mut warnings);
     let default_page = match &cfg.default_site.page {
         Some(p) => {
             watched.push(PathBuf::from(p));
@@ -531,6 +618,15 @@ pub fn build(
     if cfg.listen.http.is_empty() && cfg.listen.https.is_empty() {
         return Err("listen: no http or https addresses".into());
     }
+    // A renewed upstream client certificate is picked up like a server one.
+    for p in pools.values() {
+        for f in &p.tls_files {
+            if !watched.contains(f) {
+                watched.push(f.clone());
+            }
+        }
+    }
+    crate::config::check_listen(&cfg.listen)?;
     let server_header = match &cfg.defaults.server_header {
         ServerHeader::Off => None,
         ServerHeader::Value(v) => Some(server_header(v)?),
@@ -564,6 +660,7 @@ pub fn build(
         },
         certs,
         warnings,
+        tls_swaps,
     })
 }
 
@@ -679,6 +776,118 @@ sites:
         let bad = parse("listen: { http: [\"127.0.0.1:0\"] }\nsites:\n  - { id: a, hosts: [a], upstream: nope }\n").unwrap();
         let err = build(&bad, None, None).err().unwrap();
         assert!(err.contains("unknown upstream"), "{err}");
+    }
+
+    #[test]
+    fn trusting_cloudflare_is_reported() {
+        let dir = std::env::temp_dir().join(format!("conduit-cf-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, shared) = (dir.join("own.pem"), dir.join("shared.pem"));
+        std::fs::write(
+            &own,
+            crate::tls::test_certs::self_signed(&["aop.example.com"]).0,
+        )
+        .unwrap();
+        std::fs::write(
+            &shared,
+            crate::tls::test_certs::self_signed(&["origin-pull.cloudflare.net"]).0,
+        )
+        .unwrap();
+        let yaml = |real_ip: &str| {
+            format!(
+                r#"
+listen: {{ http: ["127.0.0.1:0"], https: ["127.0.0.1:0"] }}
+real_ip: {real_ip}
+sites:
+  - {{ id: own, hosts: [own.test], upstream: "http://127.0.0.1:3000", real_ip_header: CF-Connecting-IP, mtls: {{ ca: {own} }} }}
+  - {{ id: shared, hosts: [shared.test], upstream: "http://127.0.0.1:3000", real_ip_header: CF-Connecting-IP, mtls: {{ ca: {shared} }} }}
+  - {{ id: optional, hosts: [optional.test], upstream: "http://127.0.0.1:3000", real_ip_header: CF-Connecting-IP, mtls: {{ ca: {own}, optional: true }} }}
+  - {{ id: open, hosts: [open.test], upstream: "http://127.0.0.1:3000" }}
+"#,
+                own = own.display(),
+                shared = shared.display()
+            )
+        };
+        let warnings = |real_ip: &str| {
+            build(&parse(&yaml(real_ip)).unwrap(), None, None)
+                .unwrap()
+                .warnings
+        };
+
+        let w = warnings("{ trusted: [cloudflare] }");
+        let all = w
+            .iter()
+            .find(|w| w.starts_with("real_ip.trusted includes cloudflare"))
+            .unwrap_or_else(|| panic!("{w:?}"));
+        assert!(
+            all.contains(r#"sites "shared", "optional", "open" with"#),
+            "{all}"
+        );
+        assert!(
+            w.iter()
+                .any(|w| w.starts_with(r#"site "shared": mtls.ca is Cloudflare's shared"#)),
+            "{w:?}"
+        );
+        // Only the site left on the default header, which Cloudflare removes.
+        let header: Vec<_> = w.iter().filter(|w| w.contains("reads X-Real-IP")).collect();
+        assert_eq!(header.len(), 1, "{w:?}");
+        assert!(header[0].starts_with(r#"site "open""#), "{w:?}");
+
+        // A header chosen for every site, or nothing of Cloudflare's trusted: no warnings.
+        let w = warnings("{ trusted: [cloudflare], header: CF-Connecting-IP }");
+        assert!(!w.iter().any(|w| w.contains("X-Real-IP")), "{w:?}");
+        let w = warnings("{ trusted: [10.0.0.0/8] }");
+        assert!(!w.iter().any(|w| w.contains("loudflare")), "{w:?}");
+    }
+
+    #[cfg(feature = "management")]
+    #[test]
+    fn management_trusting_cloudflare_is_reported() {
+        let dir = std::env::temp_dir().join(format!("conduit-cf-admin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = crate::tls::test_certs::self_signed(&["admin.test"]);
+        let (cert_path, key_path) = (dir.join("admin.pem"), dir.join("admin.key"));
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        let (own, shared) = (dir.join("own.pem"), dir.join("shared.pem"));
+        std::fs::write(
+            &own,
+            crate::tls::test_certs::self_signed(&["aop.example.com"]).0,
+        )
+        .unwrap();
+        std::fs::write(
+            &shared,
+            crate::tls::test_certs::self_signed(&["origin-pull.cloudflare.net"]).0,
+        )
+        .unwrap();
+        let reported = |client_ca: Option<&std::path::Path>| {
+            let ca = client_ca.map_or(String::new(), |p| format!(", client_ca: {}", p.display()));
+            let cfg = parse(&format!(
+                r#"
+listen: {{ http: ["127.0.0.1:0"] }}
+admin:
+  listen: "127.0.0.1:0"
+  tls: {{ cert: {cert}, key: {key}{ca} }}
+  management:
+    database: {db}
+    real_ip: {{ trusted: [cloudflare] }}
+sites:
+  - {{ id: a, hosts: [a.test], upstream: "http://127.0.0.1:3000" }}
+"#,
+                cert = cert_path.display(),
+                key = key_path.display(),
+                db = dir.join("m.db").display(),
+            ))
+            .unwrap();
+            build(&cfg, None, None)
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("admin.management.real_ip.trusted includes cloudflare"))
+        };
+        assert!(reported(None));
+        assert!(reported(Some(&shared)));
+        assert!(!reported(Some(&own)));
     }
 
     #[test]

@@ -1,0 +1,83 @@
+diff --git a/pingora-core/src/listeners/mod.rs b/pingora-core/src/listeners/mod.rs
+index 4786e60..aa7e0fd 100644
+--- a/pingora-core/src/listeners/mod.rs
++++ b/pingora-core/src/listeners/mod.rs
+@@ -127,7 +127,9 @@ pub(crate) type SharedTlsAcceptCallbacks = Arc<dyn TlsAccept + Send + Sync>;
+ ///
+ /// This trait allows applications to read and process data from the raw TCP stream
+ /// before the TLS handshake occurs. This is useful for protocols like HAProxy's
+-/// PROXY protocol, which sends client address information before TLS.
++/// PROXY protocol, which sends client address information before TLS. On a plaintext
++/// endpoint the callback runs before the application protocol's first byte, for the same
++/// reason: a load balancer sends the PROXY header there too.
+ ///
+ /// # Example
+ ///
+@@ -315,12 +317,13 @@ pub(crate) struct UninitializedStream {
+ impl UninitializedStream {
+     pub async fn handshake(mut self) -> Result<Stream> {
+         self.l4.set_buffer(self.l4_buffer);
++        // Process data that precedes the application protocol if a callback is configured
++        // (e.g., PROXY protocol): before the TLS handshake on a TLS endpoint, and before the
++        // first HTTP byte on a plaintext one, where load balancers send it too.
++        if let Some(ref callback) = self.pre_tls_callback {
++            callback.process(&mut self.l4).await?;
++        }
+         if let Some(tls) = self.tls {
+-            // Process pre-TLS data if a callback is configured (e.g., PROXY protocol)
+-            if let Some(ref callback) = self.pre_tls_callback {
+-                callback.process(&mut self.l4).await?;
+-            }
+-
+             let tls_stream = tls.tls_handshake(self.l4).await?;
+             Ok(Box::new(tls_stream))
+         } else {
+@@ -606,6 +609,48 @@ mod test {
+         assert_eq!(&response, b"pong");
+     }
+ 
++    #[tokio::test]
++    async fn test_pre_tls_callback_runs_on_plaintext_endpoints() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        // Consumes a fixed preamble, as a PROXY protocol handler would, and leaves the rest.
++        struct Preamble;
++        #[async_trait]
++        impl PreTlsProcess for Preamble {
++            async fn process(&self, stream: &mut L4Stream) -> Result<()> {
++                let mut head = [0; 6];
++                stream.read_exact(&mut head).await.unwrap();
++                assert_eq!(&head, b"PROXY ");
++                Ok(())
++            }
++        }
++
++        let mut listeners = Listeners::new();
++        listeners.set_pre_tls_callback(Arc::new(Preamble));
++        listeners.add_tcp("127.0.0.1:0");
++        let listener = listeners
++            .build(
++                #[cfg(unix)]
++                None,
++            )
++            .await
++            .unwrap()
++            .pop()
++            .unwrap();
++        let addr = listener.l4.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            let mut stream = listener.accept().await.unwrap().handshake().await.unwrap();
++            let mut request = [0; 4];
++            stream.read_exact(&mut request).await.unwrap();
++            assert_eq!(&request, b"ping");
++        });
++
++        let mut client = TcpStream::connect(addr).await.unwrap();
++        client.write_all(b"PROXY ping").await.unwrap();
++        server.await.unwrap();
++    }
++
+     #[test]
+     fn test_add_listener_config_tcp_l4_buffer() {
+         let mut listeners = Listeners::new();

@@ -128,6 +128,12 @@ proxy verify it.
 | Traefik, Caddy | kept | `X-Forwarded-For` by default |
 | Cloudflare Tunnel (`cloudflared` on the same host) | kept | `X-Forwarded-For` by default; trust `127.0.0.1/32` |
 
+Management served through Cloudflare's proxy without a tunnel is reachable from Cloudflare's
+addresses by every Cloudflare account, which can name any client address in the header. There,
+set `admin.tls.client_ca` to the CA of your own Authenticated Origin Pulls certificate, so only
+your zone's requests complete the handshake; `password_login: loopback` cannot be combined
+with `trusted: [cloudflare]` ([behind Cloudflare](configuration.md#behind-cloudflare)).
+
 nginx, for example:
 
 ```nginx

@@ -253,6 +253,27 @@ const POOL: &[Field] = &[
         "Name sent and checked for https:// backends; the URL's host by default",
         "api.internal",
     ),
+    f(
+        "ca",
+        "CA file",
+        "text",
+        "PEM CA certificates for https:// backends from a private PKI; the system store by default",
+        "/etc/conduit/backends-ca.pem",
+    ),
+    f(
+        "client_cert",
+        "Client certificate",
+        "text",
+        "PEM chain conduit presents to https:// backends that require mutual TLS",
+        "/etc/conduit/edge-client.pem",
+    ),
+    f(
+        "client_key",
+        "Client key",
+        "text",
+        "Private key of the client certificate",
+        "/etc/conduit/edge-client.key",
+    ),
     c(
         d(
             f(

@@ -26,6 +26,10 @@ rather than imitating nginx.
   change.
 - Built-in ACME (HTTP-01, ARI renewal windows); no certbot.
 - Mutual TLS per site, with the client certificate passed to the upstream.
+- PROXY protocol v1 and v2 from layer-4 load balancers (AWS NLB, HAProxy, nginx `stream`,
+  Caddy, Cloudflare Spectrum), only from trusted senders.
+- Cleartext HTTP/2 to clients (`listen.h2c`) next to HTTP/1.1, and TCP keepalive on client
+  connections.
 - Force HTTPS, HSTS, body size limits and timeouts per site.
 - WebSocket and other protocol upgrades (`upgrade: websocket | any | off`). `any` covers
   non-WebSocket upgrades such as headscale/Tailscale.
@@ -42,6 +46,8 @@ rather than imitating nginx.
 - Pools and their health state survive reloads.
 - HTTP/1.1 upstreams by default; optional HTTP/2 over TLS or cleartext (`h2c://`),
   TLS negotiation with HTTP/1.1 fallback, and concurrent HTTP/2 streams for gRPC.
+- Mutual TLS to backends (a client certificate per pool) and private CAs, renewed without a
+  restart.
 
 **Per-site plugins**, run in order
 - `rules`: match method, path, query, header or scheme. Actions: deny, redirect, respond, serve
@@ -56,7 +62,8 @@ rather than imitating nginx.
 - `basic_auth` (bcrypt, htpasswd files) and `forward_auth` (Authelia, Authentik,
   oauth2-proxy).
 - `ip_filter`, `headers`, `body_replace` (streaming `sub_filter`).
-- `crowdsec`: a CrowdSec bouncer (Local API stream) and optional AppSec checks, built in.
+- `crowdsec`: a CrowdSec bouncer (Local API stream) and optional AppSec checks, built in;
+  optionally banned clients' connections are closed before TLS (`drop_connections`).
 
 **Serving and caching**
 - Static file server with ranges, conditional requests, precompressed files, SPA fallback, and

@@ -604,6 +604,28 @@ impl Store {
     }
 }
 
+/// With `crowdsec.drop_connections`, refuse a connection from a client with a decision
+/// before its TLS handshake or first HTTP byte, whatever site it is for. Called with the
+/// client's own address (the one a PROXY protocol header names); connections from proxies
+/// that name the client in a header are judged per request instead.
+pub fn drop_banned(shared: &Shared, ip: IpAddr) -> pingora::Result<()> {
+    let rt = shared.runtime.load();
+    let Some(plan) = &rt.crowdsec else {
+        return Ok(());
+    };
+    if !plan.drop_connections || rt.realip.is_trusted(ip) || STORE.check(ip).is_none() {
+        return Ok(());
+    }
+    metrics::CONNECTIONS_REFUSED
+        .with_label_values(&["crowdsec"])
+        .inc();
+    log::debug!("{ip}: CrowdSec decision; connection closed before TLS or HTTP");
+    pingora::Error::e_explain(
+        pingora::ErrorType::ConnectRefused,
+        "CrowdSec decision for this address",
+    )
+}
+
 // ---------------------------------------------------------------------------------------
 // Compiled configuration
 
@@ -626,6 +648,8 @@ pub struct Plan {
     lapi: httpc::Client,
     ban_page: Bytes,
     pub appsec: Option<AppSec>,
+    /// `drop_connections`: close a banned client's connections before TLS or HTTP.
+    pub drop_connections: bool,
 }
 
 impl fmt::Debug for Plan {
@@ -744,6 +768,7 @@ impl Plan {
             lapi: httpc::Client::new(c.ca_file.as_deref(), LAPI_TIMEOUT, LAPI_MAX_RESPONSE, 2),
             ban_page,
             appsec,
+            drop_connections: c.drop_connections,
         })
     }
 

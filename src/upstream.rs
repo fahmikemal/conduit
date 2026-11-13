@@ -7,9 +7,12 @@
 //! change is carried over by a reload together with all of that state.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -21,9 +24,11 @@ use pingora::http::RequestHeader;
 use pingora::lb::health_check::HealthCheck;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backend, Backends, LoadBalancer, discovery};
+use pingora::protocols::tls::CaType;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use pingora::upstreams::peer::HttpPeer;
+use pingora::utils::tls::CertKey;
 use pingora::{Error, ErrorType, Result};
 use prometheus::IntCounter;
 
@@ -51,6 +56,8 @@ pub struct Target {
     pub http_version: UpstreamHttpVersion,
     pub http2_max_streams: usize,
     pub weight: usize,
+    /// The pool's CA and client certificate for TLS backends, swapped when the files change.
+    tls_identity: Arc<ArcSwap<TlsIdentity>>,
     /// `ip:port`, as logged and used as the metrics label.
     pub label: Arc<str>,
     /// Host of the backend URL, sent by health probes.
@@ -62,9 +69,17 @@ pub struct Target {
     failures: IntCounter,
 }
 
+/// Bits of `HttpPeer::group_key`, which Pingora's connection reuse key includes:
+/// 0-1 the protocol preference ([`Target::peer`]), 2-15 free, 16-61 the CA backends are
+/// verified with, 62-63 the protocol again when the proxy puts a worker group in 0-15.
+pub const GROUP_PROTOCOL: u64 = 0b11;
+pub const GROUP_TRUST: u64 = ((1 << 62) - 1) & !0xffff;
+
 impl Target {
     /// Protocol preferences are part of the pool group: Pingora's reuse hash does not
-    /// include ALPN, so strict H2 must not borrow a previously pooled H1 connection.
+    /// include ALPN, so strict H2 must not borrow a previously pooled H1 connection. Nor does
+    /// it include the CA (`ca`): a connection verified with one pool's CA must not serve a
+    /// pool that trusts another, so the CA's fingerprint is in the group too.
     pub fn peer(&self) -> HttpPeer {
         let mut peer = HttpPeer::new(self.addr, self.tls, self.sni.clone());
         let (max, min, group) = match self.http_version {
@@ -80,11 +95,132 @@ impl Target {
         }
         peer.options.verify_cert = self.verify;
         peer.options.verify_hostname = self.verify;
+        if self.tls {
+            let id = self.tls_identity.load();
+            peer.group_key |= id.ca_group;
+            peer.options.ca = id.ca.clone();
+            // Part of Pingora's reuse key (by serial number): a renewed certificate gets
+            // connections of its own, and old ones age out of the pool.
+            peer.client_cert_key = id.client.clone();
+        }
         peer
     }
 
     fn ejected(&self, now: u64) -> bool {
         self.ejected_until.load(Relaxed) > now
+    }
+}
+
+/// What a pool's TLS backends are verified with and what conduit presents to them.
+#[derive(Default)]
+pub struct TlsIdentity {
+    ca: Option<Arc<CaType>>,
+    /// The CA file's fingerprint in the [`GROUP_TRUST`] bits; 0 for the system store.
+    ca_group: u64,
+    client: Option<Arc<CertKey>>,
+    /// The client certificate's serial number, for the log.
+    serial: Option<String>,
+}
+
+impl TlsIdentity {
+    /// Load `ca`, `client_cert` and `client_key`; the files to watch go into `files`.
+    fn load(cfg: &PoolConfig, files: &mut Vec<PathBuf>) -> Result<TlsIdentity, String> {
+        use openssl::pkey::PKey;
+        use openssl::x509::X509;
+        let read = |what: &str, f: &str| std::fs::read(f).map_err(|e| format!("{what} {f}: {e}"));
+        let mut id = TlsIdentity::default();
+        if let Some(ca) = &cfg.ca {
+            files.push(ca.into());
+            let pem = read("ca", ca)?;
+            let certs = X509::stack_from_pem(&pem).map_err(|e| format!("ca {ca}: {e}"))?;
+            if certs.is_empty() {
+                return Err(format!("ca {ca}: no certificate in it"));
+            }
+            let digest = openssl::sha::sha256(&pem);
+            let fp = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+            // Never 0, which stands for the system store.
+            id.ca_group = (fp & GROUP_TRUST).max(1 << 16);
+            id.ca = Some(Arc::new(certs.into_boxed_slice()));
+        }
+        match (&cfg.client_cert, &cfg.client_key) {
+            (None, None) => {}
+            (Some(cert), Some(key)) => {
+                files.push(cert.into());
+                files.push(key.into());
+                let chain = X509::stack_from_pem(&read("client_cert", cert)?)
+                    .map_err(|e| format!("client_cert {cert}: {e}"))?;
+                let Some(leaf) = chain.first() else {
+                    return Err(format!("client_cert {cert}: no certificate in it"));
+                };
+                let pkey = PKey::private_key_from_pem(&read("client_key", key)?)
+                    .map_err(|e| format!("client_key {key}: {e}"))?;
+                let public = leaf
+                    .public_key()
+                    .map_err(|e| format!("client_cert {cert}: {e}"))?;
+                if !public.public_eq(&pkey) {
+                    return Err(format!(
+                        "client_key {key} does not match client_cert {cert}"
+                    ));
+                }
+                if !client_auth_allowed(leaf) {
+                    return Err(format!(
+                        "client_cert {cert}: its extended key usage does not allow client \
+                         authentication, so a backend that checks it refuses the handshake"
+                    ));
+                }
+                let now = openssl::asn1::Asn1Time::days_from_now(0).map_err(|e| e.to_string())?;
+                if leaf.not_after() < now {
+                    warn!("client_cert {cert}: expired on {}", leaf.not_after());
+                } else if leaf.not_before() > now {
+                    warn!("client_cert {cert}: not valid before {}", leaf.not_before());
+                }
+                id.serial = leaf
+                    .serial_number()
+                    .to_bn()
+                    .and_then(|b| b.to_hex_str().map(|h| h.to_string()))
+                    .ok();
+                id.client = Some(Arc::new(CertKey::new(chain, pkey)));
+            }
+            _ => return Err("client_cert and client_key go together".into()),
+        }
+        Ok(id)
+    }
+}
+
+/// A carried-over pool's TLS identity as the new configuration loaded it, applied on publish.
+pub struct TlsSwap {
+    pool: Arc<str>,
+    live: Arc<ArcSwap<TlsIdentity>>,
+    next: Arc<TlsIdentity>,
+}
+
+impl TlsSwap {
+    pub fn apply(self) {
+        let old = self.live.swap(self.next.clone());
+        if old.serial != self.next.serial {
+            info!(
+                "upstream {}: client certificate {} now (was {})",
+                self.pool,
+                self.next.serial.as_deref().unwrap_or("none"),
+                old.serial.as_deref().unwrap_or("none")
+            );
+        }
+    }
+}
+
+/// A certificate without extended key usage may authenticate a client; one with it must
+/// list clientAuth (or anyExtendedKeyUsage).
+fn client_auth_allowed(cert: &openssl::x509::X509Ref) -> bool {
+    // SAFETY: `cert` is a valid X509 for the call; X509_get_extension_flags and
+    // X509_get_extended_key_usage only read it (and cache the parsed extensions).
+    unsafe {
+        let x = foreign_types::ForeignTypeRef::as_ptr(cert);
+        let flags = openssl_sys::X509_get_extension_flags(x);
+        if flags & openssl_sys::EXFLAG_XKUSAGE == 0 {
+            return true;
+        }
+        let xku = openssl_sys::X509_get_extended_key_usage(x);
+        xku & (openssl_sys::XKU_SSL_CLIENT | openssl_sys::XKU_ANYEKU) != 0
     }
 }
 
@@ -217,6 +353,9 @@ pub struct Pool {
     retries_total: IntCounter,
     /// The resolved definition; equal signatures mean the pool can be reused.
     signature: String,
+    tls_identity: Arc<ArcSwap<TlsIdentity>>,
+    /// `ca`, `client_cert` and `client_key`, watched for changes.
+    pub tls_files: Vec<PathBuf>,
 }
 
 /// A backend URL resolved to one address.
@@ -316,10 +455,16 @@ fn resolve(cfg: &PoolConfig) -> Result<Vec<Resolved>, String> {
 impl Pool {
     /// Build a pool, or return `prev` when its definition (after DNS) is unchanged so health
     /// and ejection state carry over.
+    ///
+    /// A renewed client certificate or CA for a carried-over pool goes into `swaps` rather
+    /// than into the pool: it takes effect when the runtime is published
+    /// ([`TlsSwap::apply`]), so a configuration that is only validated, or a reload that
+    /// fails later, changes nothing.
     pub fn build(
         name: &str,
         cfg: &PoolConfig,
         prev: Option<&Arc<Pool>>,
+        swaps: &mut Vec<TlsSwap>,
     ) -> Result<Arc<Pool>, String> {
         if cfg.http2_max_streams == 0 || cfg.http2_max_streams > u32::MAX as usize {
             return Err("http2_max_streams must be between 1 and 4294967295".into());
@@ -337,20 +482,50 @@ impl Pool {
                 ));
             }
         }
+        let tls_backends = resolved.iter().any(|r| r.tls);
+        if !tls_backends
+            && let Some(k) = [
+                ("ca", cfg.ca.is_some()),
+                ("client_cert", cfg.client_cert.is_some()),
+                ("client_key", cfg.client_key.is_some()),
+            ]
+            .iter()
+            .find_map(|(k, set)| set.then_some(k))
+        {
+            return Err(format!(
+                "{k} is for https:// backends, and this pool has none"
+            ));
+        }
+        if cfg.ca.is_some() && !cfg.verify_tls {
+            return Err("ca has no effect with verify_tls: false".into());
+        }
+        let mut tls_files = Vec::new();
+        let identity = TlsIdentity::load(cfg, &mut tls_files)?;
+        // The files' names are part of the definition, their contents are not: a renewed
+        // certificate is swapped into the pool, which keeps its health state.
         let signature = format!(
-            "{resolved:?}|{:?}|{hash_key:?}|{:?}|{:?}|{}|{}|{}",
+            "{resolved:?}|{:?}|{hash_key:?}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}",
             cfg.balance,
             cfg.health_check,
             cfg.passive,
             cfg.retries,
             cfg.verify_tls,
-            cfg.http2_max_streams
+            cfg.http2_max_streams,
+            cfg.ca,
+            cfg.client_cert,
+            cfg.client_key
         );
         if let Some(p) = prev
             && p.signature == signature
         {
+            swaps.push(TlsSwap {
+                pool: p.name.clone(),
+                live: p.tls_identity.clone(),
+                next: Arc::new(identity),
+            });
             return Ok(p.clone());
         }
+        let tls_identity = Arc::new(ArcSwap::from_pointee(identity));
 
         let name: Arc<str> = Arc::from(name);
         let mut members = Vec::with_capacity(resolved.len());
@@ -364,6 +539,7 @@ impl Pool {
                 http_version: r.http_version,
                 http2_max_streams: cfg.http2_max_streams,
                 weight: r.weight,
+                tls_identity: tls_identity.clone(),
                 host: r.host.clone(),
                 in_flight: AtomicUsize::new(0),
                 consecutive_errors: AtomicU32::new(0),
@@ -411,6 +587,8 @@ impl Pool {
             probing: AtomicBool::new(false),
             rotor: AtomicUsize::new(0),
             signature,
+            tls_identity,
+            tls_files,
         }))
     }
 
@@ -851,6 +1029,7 @@ mod tests {
                 Balance::RoundRobin,
             ),
             None,
+            &mut Vec::new(),
         )
         .unwrap();
         let mut seen: Vec<String> = (0..6).filter_map(|_| pick(&p, b"", &[])).collect();
@@ -880,7 +1059,7 @@ mod tests {
             failures: 2,
             eject: crate::units::Dur(Duration::from_secs(60)),
         };
-        let p = Pool::build("passive", &c, None).unwrap();
+        let p = Pool::build("passive", &c, None, &mut Vec::new()).unwrap();
         let bad = p.members[0].target.clone();
         p.report_failure(&bad);
         assert!(!bad.ejected(now_ms()));
@@ -909,6 +1088,7 @@ mod tests {
                 Balance::LeastConn,
             ),
             None,
+            &mut Vec::new(),
         )
         .unwrap();
         let busy = p.select(b"", &[]).unwrap();
@@ -929,7 +1109,7 @@ mod tests {
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let mut c = pool_cfg(&urls, Balance::Hash);
         c.hash_key = Some("cookie:sid".into());
-        let p = Pool::build("hash", &c, None).unwrap();
+        let p = Pool::build("hash", &c, None, &mut Vec::new()).unwrap();
         let mut req = RequestHeader::build("GET", b"/", None).unwrap();
         req.insert_header("cookie", "a=1; sid=user-42; b=2")
             .unwrap();
@@ -950,12 +1130,211 @@ mod tests {
     #[test]
     fn unchanged_pool_is_reused() {
         let c = pool_cfg(&["http://127.0.0.1:1"], Balance::RoundRobin);
-        let a = Pool::build("reuse", &c, None).unwrap();
-        let b = Pool::build("reuse", &c, Some(&a)).unwrap();
+        let a = Pool::build("reuse", &c, None, &mut Vec::new()).unwrap();
+        let b = Pool::build("reuse", &c, Some(&a), &mut Vec::new()).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         let mut c2 = c.clone();
         c2.retries = 3;
-        let d = Pool::build("reuse", &c2, Some(&a)).unwrap();
+        let d = Pool::build("reuse", &c2, Some(&a), &mut Vec::new()).unwrap();
         assert!(!Arc::ptr_eq(&a, &d));
+    }
+
+    /// A CA-signed certificate and key in `dir`, with the given extended key usage.
+    fn issue(dir: &std::path::Path, name: &str, eku: Option<&str>) -> (String, String, String) {
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::BigNum;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage};
+        use openssl::x509::{X509Builder, X509NameBuilder};
+        let key = || {
+            PKey::from_ec_key(
+                EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        let named = |cn: &str| {
+            let mut n = X509NameBuilder::new().unwrap();
+            n.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+            n.build()
+        };
+        let (ca_key, leaf_key) = (key(), key());
+        let mut ca = X509Builder::new().unwrap();
+        ca.set_version(2).unwrap();
+        ca.set_subject_name(&named("ca")).unwrap();
+        ca.set_issuer_name(&named("ca")).unwrap();
+        ca.set_pubkey(&ca_key).unwrap();
+        ca.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        ca.set_not_after(&Asn1Time::days_from_now(2).unwrap())
+            .unwrap();
+        ca.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        ca.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        let ca = ca.build();
+        let mut x = X509Builder::new().unwrap();
+        x.set_version(2).unwrap();
+        x.set_serial_number(
+            &BigNum::from_u32(rand_serial())
+                .unwrap()
+                .to_asn1_integer()
+                .unwrap(),
+        )
+        .unwrap();
+        x.set_subject_name(&named(name)).unwrap();
+        x.set_issuer_name(&named("ca")).unwrap();
+        x.set_pubkey(&leaf_key).unwrap();
+        x.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        x.set_not_after(&Asn1Time::days_from_now(2).unwrap())
+            .unwrap();
+        match eku {
+            Some("client") => {
+                x.append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
+                    .unwrap();
+            }
+            Some("server") => {
+                x.append_extension(ExtendedKeyUsage::new().server_auth().build().unwrap())
+                    .unwrap();
+            }
+            _ => {}
+        }
+        x.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        let x = x.build();
+        let path = |f: &str| dir.join(format!("{name}-{f}")).display().to_string();
+        std::fs::write(path("cert.pem"), x.to_pem().unwrap()).unwrap();
+        std::fs::write(
+            path("key.pem"),
+            leaf_key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(path("ca.pem"), ca.to_pem().unwrap()).unwrap();
+        (path("cert.pem"), path("key.pem"), path("ca.pem"))
+    }
+
+    fn rand_serial() -> u32 {
+        let mut b = [0u8; 4];
+        openssl::rand::rand_bytes(&mut b).unwrap();
+        u32::from_be_bytes(b) | 1
+    }
+
+    #[test]
+    fn upstream_tls_identity_is_checked_and_swapped_on_renewal() {
+        let dir = std::env::temp_dir().join(format!("conduit-upstream-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key, ca) = issue(&dir, "edge", Some("client"));
+        let mut c = pool_cfg(&["https://127.0.0.1:8443"], Balance::RoundRobin);
+        c.ca = Some(ca.clone());
+        c.client_cert = Some(cert.clone());
+        c.client_key = Some(key.clone());
+        let a = Pool::build("mtls", &c, None, &mut Vec::new()).unwrap();
+        assert_eq!(a.tls_files.len(), 3);
+        let peer = a.members[0].target.peer();
+        assert!(peer.client_cert_key.is_some());
+        assert_eq!(peer.options.ca.as_ref().map(|c| c.len()), Some(1));
+        let first = a.tls_identity.load().serial.clone();
+
+        // A renewed certificate at the same paths: same pool (health state kept), new identity.
+        issue(&dir, "edge", Some("client"));
+        let mut swaps = Vec::new();
+        let b = Pool::build("mtls", &c, Some(&a), &mut swaps).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        // Nothing changes until the runtime is published.
+        assert_eq!(a.tls_identity.load().serial, first);
+        assert_eq!(swaps.len(), 1);
+        swaps.into_iter().for_each(TlsSwap::apply);
+        assert_ne!(a.tls_identity.load().serial, first);
+        let renewed = b.members[0].target.peer();
+        assert_ne!(
+            renewed.client_cert_key.as_ref().map(Arc::as_ptr),
+            peer.client_cert_key.as_ref().map(Arc::as_ptr)
+        );
+
+        // No EKU is fine; serverAuth only is refused, as a key that is not the certificate's.
+        let (plain, plain_key, _) = issue(&dir, "plain", None);
+        let mut ok = c.clone();
+        ok.client_cert = Some(plain.clone());
+        ok.client_key = Some(plain_key.clone());
+        Pool::build("plain", &ok, None, &mut Vec::new()).unwrap();
+        let (server, server_key, _) = issue(&dir, "server", Some("server"));
+        let mut bad = c.clone();
+        bad.client_cert = Some(server);
+        bad.client_key = Some(server_key);
+        let e = Pool::build("bad", &bad, None, &mut Vec::new())
+            .err()
+            .unwrap();
+        assert!(e.contains("client authentication"), "{e}");
+        let mut bad = c.clone();
+        bad.client_key = Some(plain_key);
+        let e = Pool::build("bad", &bad, None, &mut Vec::new())
+            .err()
+            .unwrap();
+        assert!(e.contains("does not match"), "{e}");
+        let mut bad = c.clone();
+        bad.client_key = None;
+        assert!(
+            Pool::build("bad", &bad, None, &mut Vec::new())
+                .err()
+                .unwrap()
+                .contains("go together")
+        );
+        // Only for https:// backends, and ca needs verification on.
+        let mut bad = pool_cfg(&["http://127.0.0.1:8080"], Balance::RoundRobin);
+        bad.client_cert = Some(cert.clone());
+        bad.client_key = Some(key.clone());
+        let e = Pool::build("bad", &bad, None, &mut Vec::new())
+            .err()
+            .unwrap();
+        assert!(e.contains("https:// backends"), "{e}");
+        let mut bad = c.clone();
+        bad.verify_tls = false;
+        assert!(
+            Pool::build("bad", &bad, None, &mut Vec::new())
+                .err()
+                .unwrap()
+                .contains("no effect")
+        );
+        let mut bad = c.clone();
+        bad.ca = Some(dir.join("missing.pem").display().to_string());
+        assert!(
+            Pool::build("bad", &bad, None, &mut Vec::new())
+                .err()
+                .unwrap()
+                .contains("missing.pem")
+        );
+        // Pools that trust different CAs never share pooled connections (Pingora's reuse key
+        // leaves the CA out; the group key carries it).
+        use pingora::upstreams::peer::Peer;
+        let (_, _, other_ca) = issue(&dir, "other", Some("client"));
+        let mut d = c.clone();
+        d.ca = Some(other_ca);
+        let other = Pool::build("other", &d, None, &mut Vec::new()).unwrap();
+        let mut sys = c.clone();
+        sys.ca = None;
+        let system = Pool::build("system", &sys, None, &mut Vec::new()).unwrap();
+        let hash = |p: &Pool| {
+            let mut peer = p.members[0].target.peer();
+            peer.client_cert_key = None;
+            peer.reuse_hash()
+        };
+        assert_ne!(hash(&b), hash(&other));
+        assert_ne!(hash(&b), hash(&system));
+        assert_eq!(system.members[0].target.peer().group_key & GROUP_TRUST, 0);
+        assert_eq!(b.members[0].target.peer().group_key & GROUP_PROTOCOL, 0);
+        // Plain http:// backends in a mixed pool get none of it.
+        let mut mixed = pool_cfg(
+            &["http://127.0.0.1:8080", "https://127.0.0.1:8443"],
+            Balance::RoundRobin,
+        );
+        mixed.client_cert = Some(cert);
+        mixed.client_key = Some(key);
+        let m = Pool::build("mixed", &mixed, None, &mut Vec::new()).unwrap();
+        for t in m.members.iter().map(|m| &m.target) {
+            assert_eq!(t.peer().client_cert_key.is_some(), t.tls, "{}", t.label);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

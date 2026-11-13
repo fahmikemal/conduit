@@ -30,6 +30,17 @@ scope. They do not validate the separate Krynox run or imply this revision was d
   or cleartext HTTP/2 prior knowledge (`h2c://`). HTTP/2 connections multiplex streams;
   gRPC streaming and response trailers are forwarded. See the configuration reference for
   `http_version` and `http2_max_streams`.
+- Before TLS or HTTP, each connection passes one step (Pingora's pre-handshake callback,
+  which the fork also runs on plaintext listeners, `src/proxyproto.rs`): PROXY protocol v1/v2
+  on the listeners that expect it, from trusted senders only, replacing the peer address in
+  the socket digest; then, with `crowdsec.drop_connections`, closing banned clients.
+- Cleartext HTTP/2 to clients with prior knowledge (`listen.h2c`), detected per connection
+  by the preface; TCP keepalive on accepted sockets (`listen.tcp_keepalive`).
+- Mutual TLS and private CAs to `https://` backends (`ca`, `client_cert`, `client_key` per
+  pool). The identity sits in an `ArcSwap` shared by the pool's targets, so a renewed
+  certificate is swapped in on reload without rebuilding the pool. Pingora's connection
+  reuse key includes the client certificate (by serial) but not the CA, so the CA's
+  fingerprint goes into `group_key` bits 16-61.
 - Force HTTPS, HSTS, body size limits, timeouts per site, a default page for unknown hosts, an
   ACME webroot.
 - HTTP/1.1 clients that sit idle between requests are disconnected after `keepalive_timeout`

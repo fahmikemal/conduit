@@ -414,6 +414,11 @@ fn client_cert(session: &Session) -> Option<&ClientCert> {
         .get::<ClientCert>()
 }
 
+/// Whether the connection's handshake verified a certificate against this site's CAs.
+fn cert_verified(m: &Mtls, cert: Option<&ClientCert>) -> bool {
+    cert.is_some_and(|c| c.trust == m.trust.id && matches!(c.status, ClientStatus::Valid { .. }))
+}
+
 /// Whether an mTLS site refuses the request, from what the connection's handshake showed.
 fn check_client_cert(m: &Mtls, conn: &Conn<'_>) -> Option<Local> {
     let status = match conn.client_cert {
@@ -876,6 +881,17 @@ impl ProxyHttp for Conduit {
         Ctx::new()
     }
 
+    async fn early_request_filter(&self, session: &mut Session, _ctx: &mut Ctx) -> Result<()> {
+        // `listen.http1_pipelining`: serve requests a client sent before reading the previous
+        // response, in order (RFC 9112 section 9.3.2). Off, Pingora answers the first one and
+        // closes, and the client sends the rest again on a new connection. Pingora keeps the
+        // setting for the rest of the connection.
+        if self.shared.listen.http1_pipelining {
+            session.set_pipelining_enabled(true);
+        }
+        Ok(())
+    }
+
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
         let rt = self.shared.runtime.load_full();
         // Pingora keeps an idle HTTP/1.1 client connection open forever, or as long as the
@@ -896,7 +912,20 @@ impl ProxyHttp for Conduit {
                 .as_ref()
                 .and_then(|s| s.real_ip_header.as_ref())
                 .unwrap_or(&rt.realip.header);
-            let (client, trusted) = rt.realip.resolve(peer, req.headers.get_all(name));
+            // A site that requires a client certificate believes forwarding headers only on
+            // a connection that presented one. Behind a shared network such as Cloudflare's,
+            // the certificate is what shows the request came through the operator's own
+            // proxy; anything else is refused below, and its access log line and metrics
+            // then carry the address that connected, not one the sender chose.
+            let unproven = site
+                .as_ref()
+                .and_then(|s| s.mtls.as_ref())
+                .is_some_and(|m| !m.optional && !cert_verified(m, client_cert(session)));
+            let (client, trusted) = if unproven {
+                (rt.realip.resolve(peer, std::iter::empty()).0, false)
+            } else {
+                rt.realip.resolve(peer, req.headers.get_all(name))
+            };
             ctx.client = Some(client);
             ctx.trusted_peer = trusted;
         }
@@ -1041,13 +1070,16 @@ impl ProxyHttp for Conduit {
             peer.options.max_h2_streams = 1;
             // Keep upgrade connections separate from ordinary auto-negotiated H2 sessions.
             if t.http_version == crate::config::UpstreamHttpVersion::Auto {
-                peer.group_key = 3;
+                peer.group_key = (peer.group_key & !crate::upstream::GROUP_PROTOCOL) | 3;
             }
         }
         if self.shared.pool_per_worker {
             // Preserve the original worker keys (and pool shard placement) for default H1.
-            // Reserve the top two bits for protocol/upgrade isolation instead.
-            peer.group_key = (peer.group_key << 62) | worker_pool_group();
+            // Reserve the top two bits for protocol/upgrade isolation instead; the CA bits
+            // stay where they are.
+            let protocol = peer.group_key & crate::upstream::GROUP_PROTOCOL;
+            let trust = peer.group_key & crate::upstream::GROUP_TRUST;
+            peer.group_key = (protocol << 62) | trust | (worker_pool_group() & 0xffff);
         }
         let o = &mut peer.options;
         o.connection_timeout = Some(site.connect_timeout);

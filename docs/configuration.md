@@ -92,6 +92,7 @@ files are:
 - every certificate and key in `tls.certs`, and the ACME certificate file of each site;
 - `htpasswd` files of `basic_auth`;
 - `mtls.ca` files;
+- `ca`, `client_cert` and `client_key` of [upstream pools](#4-upstream-pools);
 - files served by the `file` action of rules;
 - `default_site.page` and `crowdsec.ban_page`.
 
@@ -192,11 +193,57 @@ Process settings, read at start only.
 |-----|---------|-------------|
 | `http` | `[]` | Addresses for plain HTTP, as `host:port`: `0.0.0.0:80`, `[::]:80`, `127.0.0.1:8080`. |
 | `https` | `[]` | Addresses for HTTPS. HTTP/2 is offered over ALPN next to HTTP/1.1. |
+| `h2c` | `false` | Cleartext HTTP/2 on the `http` addresses, with prior knowledge (RFC 9113 §3.3): a connection that opens with the HTTP/2 preface speaks HTTP/2, any other HTTP/1.1. For gRPC or HTTP/2 clients behind a load balancer that ends TLS. There is no `Upgrade: h2c`. |
+| `proxy_protocol` | unset | PROXY protocol from layer-4 load balancers on some addresses; keys below. |
+| `http1_pipelining` | `false` | HTTP/1.1 pipelining (RFC 9112 §9.3.2): requests a client sends before reading the previous response are answered in order, one after another. Off (Pingora's default), the first request is answered, the connection then closes, and the client sends the rest again on a new connection, which RFC 9112 expects clients to do. Browsers do not pipeline; turn it on for clients that do (some HTTP/1.1 libraries, load testers, IoT devices). |
+| `tcp_keepalive` | unset (system default, usually off) | TCP keepalive on accepted connections, so clients that vanished without closing (a NAT timeout, a lost mobile link) are noticed on idle WebSocket, gRPC or keep-alive connections. Keys below. |
 
 At least one address is required. `[::]` listens on IPv6 only, so `0.0.0.0:443` and
-`[::]:443` can be listed together on dual-stack hosts. These client-facing listeners do not
-offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
-[upstream pools](#4-upstream-pools). Read at start only.
+`[::]:443` can be listed together on dual-stack hosts. Upstream `h2c://` is set separately in
+[upstream pools](#4-upstream-pools). Read at start only: changes need a restart or graceful
+upgrade.
+
+`listen.proxy_protocol` (HAProxy's PROXY protocol, versions 1 and 2, as AWS NLB, HAProxy
+`send-proxy`, nginx `stream` `proxy_protocol on`, Caddy, Traefik TCP and Cloudflare Spectrum
+send it):
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `listeners` | required | The addresses, exactly as listed under `http` or `https` and as `ip:port`, that expect a header. Others never read one. |
+| `trusted` | required | The balancers' addresses (CIDRs or bare addresses). A connection to one of `listeners` from any other address is closed before anything is read. `0.0.0.0/0`, `::/0` and `cloudflare` are refused: Cloudflare's ranges carry every Cloudflare customer's traffic, and another customer's Spectrum application without PROXY protocol could send a header of its choosing from them. With Spectrum, list only addresses your own account uses (BYOIP or dedicated egress). |
+| `timeout` | `5s` | How long a connection may take to send its header (at most `60s`). |
+
+On those listeners every connection must start with a valid header (before the TLS handshake
+on `https` addresses); one without, with a malformed header or too late is closed and counted.
+The client address in the header replaces the connection's address everywhere after:
+[`real_ip`](#real_ip) (its `trusted` list then applies to the client, not the balancer),
+`ip_filter`, rate limits, CrowdSec, `X-Forwarded-For` to upstreams, the access log and
+management. `LOCAL` headers (the balancer's health checks), `UNKNOWN` and families other
+than TCP over IPv4 or IPv6 keep the balancer's address. Version 2 TLVs (AWS VPC endpoint IDs,
+TLS information) are skipped. Connections closed here are counted in
+`conduit_connections_refused_total` with `reason="proxy_protocol_untrusted"` or
+`"proxy_protocol_invalid"`, and the second kind is logged with the sender's address. A
+connection closed before sending a byte (a balancer's TCP health check) is neither.
+
+`listen.tcp_keepalive`:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `idle` | `60s` | Idle time before the first probe (whole seconds). |
+| `interval` | `10s` | Time between probes (whole seconds). |
+| `count` | `6` | Unanswered probes before the connection is closed (1 to 127). |
+| `user_timeout` | `0s` | `TCP_USER_TIMEOUT`: how long sent data may stay unacknowledged before the connection is closed. `0s` keeps the system default. |
+
+```yaml
+listen:
+  http: ["0.0.0.0:80"]
+  https: ["0.0.0.0:443"]
+  proxy_protocol:
+    listeners: ["0.0.0.0:80", "0.0.0.0:443"]
+    trusted: [10.0.0.0/16]        # the load balancer's subnet
+  h2c: true
+  tcp_keepalive: { idle: 60s, interval: 10s, count: 6 }
+```
 
 ### `admin`
 
@@ -227,7 +274,7 @@ offer cleartext HTTP/2 (h2c). Upstream `h2c://` is supported separately in
 | `password_login` | `true` | Password sign-in (the console's form, `POST /api/v1/auth/login`) and the sessions it creates. `false`: single sign-on only (needs `oidc`). `loopback`: only from a loopback address, e.g. through an SSH tunnel, as a way in when the provider is down; a request addressed to a `public_url` that is not this machine never counts, and through a trusted proxy only a header naming a client at a loopback address does (with a `public_url`, `real_ip.trusted` is required). API tokens, single sign-on and `conduit manage` are never affected; local accounts are kept. See the [management guide](management.md#password-sign-in). |
 | `public_url` | unset | The origin browsers use when a reverse proxy, load balancer or tunnel serves management to them, e.g. `https://conduit-admin.example.com` (a port only when not the default), at the root of a host. Requests addressed to it: the `Origin` must be exactly it, its host passes the `Host` check, cookies are `Secure` with the `__Host-` name on `https://`, and `oidc.redirect_url` defaults to it. `http://` needs `allow_insecure_http` unless the host is loopback. See [behind a reverse proxy](management.md#behind-a-reverse-proxy). |
 | `real_ip.header` | `X-Forwarded-For` | Header the proxy puts the client address in. |
-| `real_ip.trusted` | `[]` | The proxies' addresses (CIDRs, or `cloudflare`). Only connections from them have the header believed; empty: the connection's address is the client. `0.0.0.0/0` and `::/0` are refused. The resulting address is what the audit log records, sign-in throttling counts and `password_login: loopback` checks. |
+| `real_ip.trusted` | `[]` | The proxies' addresses (CIDRs, or `cloudflare`). Only connections from them have the header believed; empty: the connection's address is the client. `0.0.0.0/0` and `::/0` are refused. The resulting address is what the audit log records, sign-in throttling counts and `password_login: loopback` checks. `cloudflare` is refused with `password_login: loopback` (through Cloudflare only a forged header names a local client), and without `admin.tls.client_ca` holding your own Authenticated Origin Pulls CA any Cloudflare account can choose the address recorded (`conduit check` warns; see [behind Cloudflare](#behind-cloudflare)). Cloudflare Tunnel with `127.0.0.1/32` avoids both. |
 | `real_ip.recursive` | `true` | Walk the header from the right and take the first address that is not trusted (`false`: the rightmost entry), as the top-level [`real_ip`](#real_ip). |
 | `audit_export` | `[]` | Copies of the audit log for a SIEM or log pipeline, each delivered in order and at least once. Keys below; see the [management guide](management.md#audit-export). |
 
@@ -303,7 +350,7 @@ The address conduit treats as the client: for `ip_filter`, limits, CrowdSec, `X-
 | Key | Default | Description |
 |-----|---------|-------------|
 | `header` | `X-Real-IP` | Header holding the client address. Sites can override it with `real_ip_header` (for example `CF-Connecting-IP`). |
-| `trusted` | `[]` | Peers whose header is believed: CIDRs, or `cloudflare` for Cloudflare's published ranges. |
+| `trusted` | `[]` | Peers whose header is believed: CIDRs, or `cloudflare` for Cloudflare's published ranges (read [behind Cloudflare](#behind-cloudflare) first). |
 | `recursive` | `true` | For a comma-separated header such as `X-Forwarded-For`: walk it from the right and take the first address that is not trusted. `false`: take the rightmost entry. |
 
 How the client address is resolved:
@@ -323,17 +370,56 @@ IPv4-mapped IPv6 addresses (`::ffff:192.0.2.7`, from dual-stack sockets) count a
 everywhere. A trusted peer may also pass `X-Forwarded-Proto`, `X-Forwarded-Host` and
 `x-request-id` through ([section 12](#12-headers-conduit-adds-and-passes)).
 
-Behind Cloudflare:
+#### Behind Cloudflare
 
-```yaml
-real_ip:
-  trusted: [cloudflare]
-sites:
-  - id: www
-    hosts: [www.example.com]
-    upstream: http://127.0.0.1:3000
-    real_ip_header: CF-Connecting-IP
-```
+Cloudflare's published ranges carry the requests of every Cloudflare account, not only yours.
+A Worker of any account can send requests to your origin with `CF-Connecting-IP`,
+`X-Real-IP` and `X-Forwarded-For` set to whatever it likes, and an Enterprise zone's origin
+rules can send any `Host` to any origin (Cloudflare documents both:
+[HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/),
+[origin rules](https://developers.cloudflare.com/rules/origin-rules/)). A connection from a
+Cloudflare address therefore shows that a request came through Cloudflare, not through your
+zone, and with `trusted: [cloudflare]` alone the address such a request names counts for
+`ip_filter`, limits, CrowdSec and the access log. Use one of these:
+
+- **Cloudflare Tunnel.** `cloudflared` on the host connects to conduit over loopback; bind
+  the listeners to loopback too, so nothing reaches them from outside, and trust only the
+  address `cloudflared` connects from:
+
+  ```yaml
+  listen:
+    http: ["127.0.0.1:8080"]
+  real_ip:
+    header: CF-Connecting-IP
+    trusted: [127.0.0.1/32]
+  ```
+
+- **Authenticated Origin Pulls with your own certificate**, zone-level or per-hostname, and
+  the SSL mode Full (strict). Cloudflare then presents a client certificate from your CA on
+  your zone's requests only, and every site requires it with [`mtls`](#client-certificates-mtls):
+
+  ```yaml
+  real_ip:
+    header: CF-Connecting-IP
+    trusted: [cloudflare]
+  sites:
+    - id: www
+      hosts: [www.example.com]
+      upstream: http://127.0.0.1:3000
+      mtls:
+        ca: /etc/conduit/origin-pull-ca.pem   # the CA of the certificate you uploaded
+  ```
+
+  The certificate of *global* Authenticated Origin Pulls (`origin-pull.cloudflare.net`) does
+  not help: Cloudflare presents that one for every account. On a site that requires a client
+  certificate, forwarding headers count only on connections whose certificate verified; the
+  others get 403 and are logged with the address that connected.
+
+Cloudflare removes the `X-Real-IP` a client sends, so read `CF-Connecting-IP` (or
+`True-Client-IP` with that managed transform on). With `cloudflare` in `trusted`,
+`conduit check` warns about every site without a required `mtls` of your own CA, an
+`mtls.ca` that is Cloudflare's shared certificate, and a site left on the default
+`X-Real-IP`.
 
 ### `tls`
 
@@ -367,6 +453,7 @@ section the plugin is an error.
 | `ca_file` | unset | CA certificate (PEM) for an `https://` local API or AppSec URL, instead of the system store. |
 | `ban_page` | built-in page | HTML file returned with 403 to refused clients. |
 | `appsec` | unset | The AppSec component (WAF), for sites with `crowdsec: { appsec: true }`. |
+| `drop_connections` | `false` | Also close connections from addresses with a decision before the TLS handshake or the first HTTP byte, for every site on the listeners, not only those with the `crowdsec` plugin. Under attack this costs far less than a TLS handshake and a 403 per request; the client sees the connection closed instead of the ban page. Counted as `conduit_connections_refused_total{reason="crowdsec"}`. Behind [PROXY protocol](#listen) the address the header names is judged; a connection from a [`real_ip`](#real_ip) trusted proxy is judged per request by the plugin instead. Applies at once on reload. |
 
 `crowdsec.appsec`:
 
@@ -457,6 +544,26 @@ from 1); these names appear in `/status`, metrics and logs.
 | `sni` | the URL's host | SNI and expected certificate name for `https://` backends. |
 | `http_version` | `"1.1"` | `"1.1"`, `"2"`, or `auto`. HTTP/2 is required with `"2"`; `auto` negotiates HTTP/2 or HTTP/1.1 on TLS and uses HTTP/1.1 on plain HTTP. `h2c://` implies `"2"` when this key is omitted. |
 | `http2_max_streams` | `128` | Maximum concurrent streams per HTTP/2 connection, further bounded by the upstream's SETTINGS. Range: 1 to 4294967295. |
+| `ca` | system store | PEM file of the CA certificates that sign the `https://` backends' certificates (a private PKI). Needs `verify_tls: true`. |
+| `client_cert`, `client_key` | unset | Certificate chain (PEM) and key conduit presents to `https://` backends that require mutual TLS, health probes included. Both or neither; the key must match, and the certificate's extended key usage must allow client authentication. |
+
+`ca`, `client_cert` and `client_key` apply to the pool's `https://` backends only (a pool with
+none of them refuses the keys). They are watched: a renewed certificate (cert-manager, a
+renewal job, SPIFFE) is used for new upstream connections without a restart, and the pool
+keeps its health and ejection state; existing pooled connections age out. A replacement that
+does not load (a key that does not match yet) is refused like any invalid reload, and the
+running certificate stays; write the key before the certificate, or both atomically. A pool's
+connections are never shared with a pool that trusts another CA or presents another
+certificate.
+
+```yaml
+upstreams:
+  payments:
+    backends: [https://payments.internal:8443]
+    ca: /etc/conduit/internal-ca.pem
+    client_cert: /etc/conduit/edge-client.pem
+    client_key: /etc/conduit/edge-client.key
+```
 
 ### Backends and DNS
 
@@ -1636,6 +1743,9 @@ Enabling it accepts the CA's terms of service. How it works:
 - A request reaching an mTLS site over a connection whose handshake was for another host
   (an HTTP/2 connection reused across hosts, or an SNI naming another host) gets 421, which
   makes clients retry on a connection of their own.
+- On a site that requires a certificate (`optional: false`), [`real_ip`](#real_ip) headers
+  count only on connections whose certificate verified, so a refused request is logged with
+  the address that connected, not one it named.
 - The upstream receives `X-Client-Verify` (`SUCCESS` or `NONE`), `X-Client-Cert-Subject`
   (RFC 4514, e.g. `CN=alice,O=Example`) and `X-Client-Cert-Fingerprint` (SHA-256, hex).
   Clients cannot set these headers themselves: any they send are removed.
@@ -1673,7 +1783,9 @@ When the TCP peer is in `real_ip.trusted`, conduit also believes:
 - `x-request-id`: kept as the request id when it is 1 to 128 characters of letters,
   digits and `-_.:/+=`.
 
-From other peers these are replaced by conduit's own values. Note that `scheme` in match
+From other peers these are replaced by conduit's own values, as they are on a connection to
+a site that requires a client certificate when that connection's certificate did not verify.
+Note that `scheme` in match
 conditions, `{scheme}` in redirects, `force_https` and `hsts` use the connection's own
 scheme, not `X-Forwarded-Proto`.
 
