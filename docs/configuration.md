@@ -266,7 +266,7 @@ listen:
 | `session_lifetime` | `12h` | Absolute lifetime of a browser session (at most `30d`). |
 | `session_idle_timeout` | `30m` | A session unused this long ends; not more than `session_lifetime`. |
 | `audit_retention` | `365d` | Audit records older than this are deleted (between `1d` and `3650d`). |
-| `revision_retention` | `200` | Revisions whose full YAML is kept for rollback and diffs (10 to 100000); older ones keep their metadata. |
+| `revision_retention` | `200` | How many of the newest revisions keep their full YAML for rollback and diffs (10 to 100000), checked hourly; older ones keep their metadata. The running configuration is always the newest revision. |
 | `allow_insecure_http` | `false` | Allow management over plain HTTP on a non-loopback address. Passwords and session cookies then cross the network unencrypted. |
 | `allowed_hosts` | `[]` | Host names management answers for besides IP addresses and `localhost`. Other `Host` headers get `421`, which stops DNS rebinding. Open monitoring endpoints answer any host. |
 | `console` | `false` | Serve the web console under `/console/` (and redirect `/` there). Needs a binary built with the `console` cargo feature; see the [management guide](management.md#web-console). |
@@ -2016,5 +2016,6 @@ Metrics:
   case-insensitively; values are compared exactly.
 - **No equivalent** for: variables and `map`, `if`, `error_page` and
   `proxy_intercept_errors` (conduit's error pages are fixed), `return 444`, `satisfy any`
-  (plugins all have to pass), per-location certificates, client-facing cleartext HTTP/2, streams (TCP and
-  UDP proxying), and Lua or njs scripting.
+  (plugins all have to pass), per-location certificates, streams (TCP and UDP proxying), and
+  Lua or njs scripting. Cleartext HTTP/2 to clients (`listen 80 http2`) is
+  [`listen.h2c`](#listen), with prior knowledge only.

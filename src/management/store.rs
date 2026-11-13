@@ -1562,15 +1562,17 @@ impl Store {
             )
             .map_err(db)
         })?;
-        // The newest `keep_revisions` keep their YAML, and so does any revision whose
-        // fingerprint is the newest's (the running configuration).
+        // The newest `keep_revisions` keep their YAML. The running configuration is the
+        // newest revision (one is recorded once the file is written, and at startup when the
+        // file changed), so it is always among them. Older revisions with the same text are
+        // not kept for it: a configuration that goes back and forth would otherwise keep half
+        // of all revisions forever.
         out.revision_contents = self.write(|tx| {
             tx.execute(
                 "UPDATE revisions SET content = NULL
                  WHERE content IS NOT NULL
-                   AND id <= (SELECT coalesce(max(id), 0) FROM revisions) - ?1
-                   AND sha256 != coalesce((SELECT sha256 FROM revisions ORDER BY id DESC LIMIT 1), '')",
-                [keep_revisions as i64],
+                   AND id <= (SELECT coalesce(max(id), 0) FROM revisions) - ?1",
+                [keep_revisions.max(1) as i64],
             )
             .map_err(db)
         })?;
@@ -1842,6 +1844,31 @@ mod tests {
         let latest = s.revisions(None, 5).unwrap();
         assert_eq!(latest.len(), 5);
         assert!(latest[0].content_available);
+    }
+
+    #[test]
+    fn retention_is_bounded_when_a_configuration_comes_back() {
+        // Two configurations in turn (an edit and its rollback), as in the 24-hour soak:
+        // only the newest `keep` revisions keep their text, whichever is running.
+        let mut s = Store::memory();
+        for i in 0..100 {
+            let sha = if i % 2 == 0 { "a" } else { "b" };
+            s.write(|tx| insert_revision(tx, sha, "api", "user:a", None, sha))
+                .unwrap();
+            if i % 7 == 6 {
+                s.prune(0, 10).unwrap();
+                let kept: i64 = s
+                    .conn()
+                    .query_row(
+                        "SELECT count(*) FROM revisions WHERE content IS NOT NULL",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(kept, (i + 1).min(10), "after {} revisions", i + 1);
+            }
+        }
+        assert!(s.revision(100).unwrap().unwrap().content.is_some());
     }
 
     #[test]

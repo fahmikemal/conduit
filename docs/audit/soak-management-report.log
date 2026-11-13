@@ -1,0 +1,125 @@
+Run: Thu Nov 12 13:23:43 2026 → Fri Nov 13 13:24:08 2026 (24.0 h)
+   start target_seconds=86400 pid=2782067 hours=24 upgrade_at=2,6 retention=200 sha256=2a76cb8a2511c90a
+Events: access 48, certificate 24, end 1, flap 286, reload 288, start 1, upgrade 2
+   upgrade old=2782067 new=2833401 served_by=2833401 old_gone=yes quit=1794468623 exit_s=15.1
+   upgrade old=2833401 new=2927315 served_by=2927315 old_gone=yes quit=1794483022 exit_s=15.0
+
+Samples: 2847 (dead process seen in 0)
+hour         rss_kb            fds        threads upstream_conns       ws_conns   client_conns      time_wait  cpu%
+   0          61660            218             16             13             40            108           1666   19.8
+   1          62672            218             16             13             40            108           1646   19.9
+   2          62194            218             16             13             40            108           1736   19.9
+   3          62840            218             16             12             40            108           1703   19.9
+   4          62830            218             16             13             40            108           1579   19.8
+   5          62868            218             16             13             40            108           1544   19.8
+   6          61168            218             16             13             40            108           1688   19.8
+   7          61008            217             16             12             40            108           1770   19.7
+   8          60988            218             16             13             40            108           1724   19.7
+   9          61774            218             16             13             40            108           1714   19.9
+  10          61564            218             16             13             40            108           1530   19.6
+  11          61282            218             16             13             40            108           1704   19.5
+  12          61540            218             16             13             40            108           1569   19.5
+  13          62062            218             16             13             40            108           1544   19.5
+  14          62060            218             16             13             40            108           1730   19.5
+  15          61648            218             16             13             40            108           1705   19.6
+  16          61868            217             16             12             40            108           1734   19.5
+  17          61120            218             16             13             40            108           1631   19.5
+  18          61344            218             16             13             40            108           1492   19.6
+  19          61444            218             16             13             40            108           1525   19.6
+  20          61348            218             16             13             40            108           1825   19.6
+  21          62026            218             16             13             40            108           1578   19.7
+  22          62076            218             16             13             40            108           1547   19.6
+  23          61718            218             16             13             40            108           1521   19.6
+  24          54248             57             14              0              0              0           1253    0.0  (partial)
+rss_kb: hour 1 median 62672, hour 23 median 61718 (-954)
+fds: hour 1 median 218, hour 23 median 218 (+0)
+threads: hour 1 median 16, hour 23 median 16 (+0)
+Per process:
+  pid 2782067: 2.1 h, RSS 63.6 MB at 15 min, 60.4 MB at the end, peak 65.6 MB, trend +0.28 MB/h; fds 215–226
+  pid 2833401: 4.0 h, RSS 61.1 MB at 15 min, 62.0 MB at the end, peak 67.2 MB, trend +0.06 MB/h; fds 215–223
+  pid 2927315: 17.9 h, RSS 62.7 MB at 15 min, 61.1 MB at the end, peak 66.7 MB, trend +0.04 MB/h; fds 202–226
+max RSS 67.2 MB, max fds 226
+access log lines dropped: 0, idle upstream reuse lost: 0
+
+Load (oha):
+  big      1,728,128 requests,      0 failed (0.0000%), p99 median 4.97 ms, worst 6.59 ms
+  churn    2,592,018 requests,      0 failed (0.0000%), p99 median 2.62 ms, worst 5.83 ms
+  h1      21,596,288 requests,      1 failed (0.0000%), p99 median 2.58 ms, worst 3.49 ms
+  h2      12,958,488 requests,     32 failed (0.0002%), p99 median 2.76 ms, worst 3.91 ms
+         plus 2,752 cancelled by oha at the end of its windows
+  h2c     12,958,338 requests,      0 failed (0.0000%), p99 median 2.79 ms, worst 3.92 ms
+  h2tls   12,958,488 requests,      0 failed (0.0000%), p99 median 2.97 ms, worst 3.90 ms
+  post     4,319,888 requests,     38 failed (0.0009%), p99 median 1.04 ms, worst 3.72 ms
+  tls     12,958,488 requests,      0 failed (0.0000%), p99 median 2.42 ms, worst 3.56 ms
+  total 82,070,124 requests
+
+Failed requests by the disruption in their window:
+  h1     upgrade             1  {'operation was canceled': 1}
+  h2     upgrade            32  {'operation was canceled': 32}
+  post   flap               38  {'502': 38}
+Windows with failures and no disruption: 0
+
+WebSocket: 3,448,880 echoes on long-lived connections, 80 errors (80 reconnects); short-lived 172,443 ok, 0 failed
+  WebSocket errors outside an upgrade (SIGQUIT until 30 s after the old process left): 0
+
+Access log: 82,252,174 lines over all rotations
+  122 with an error or a 4xx/5xx status (cause, site, status, error):
+       80 upgrade        ws     101  Cancelled
+       38 flap           web    502  WriteError
+        2 upgrade        grpc   200  ReadError
+        2 upgrade        grpctls 200  ReadError
+
+conduit log: {'INFO': 996, 'WARN': 1243, 'ERROR': 40}; panics: 0
+      401 WARN pingora_proxy: Fail to proxy: Upstream ConnectRefused context: Fail to connect to addr: 127.0.0.1:9002, s
+      375 WARN pingora_proxy: Fail to proxy: Upstream ReadError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP cause:
+      143 WARN conduit::upstream: pool web: backend 127.0.0.1:9002 ejected for 10s after 3 consecutive errors
+
+      143 WARN conduit::upstream: pool web: backend 127.0.0.1:9002 failed its health checks
+
+      143 WARN pingora_load_balancing: Backend { addr: Inet(127.0.0.1:9002), weight: 1, ext: {} } becomes unhealthy,  Co
+       38 WARN pingora_proxy::proxy_h1: send error, draining read buf: Upstream WriteError context: while writing body c
+       38 ERROR pingora_proxy: Fail to proxy: Upstream WriteError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP caus
+        2 ERROR pingora_core::server::transfer_fd: No incoming socket transfer, sleep 1s and try again
+
+
+gRPC: {'bytes': 6351089664, 'completed': True, 'connections': 6, 'early_responses': 3820, 'errors': 4, 'large_messages': 2862, 'messages': 343722, 'rpcs': 3820, 'sampled_at': 1794547421.2982228, 'status_7': 546}
+gRPC unexpected errors outside allowed shutdown failures: 0
+Protocol probes: 2847, unexpected failures 0, certificate fingerprints 25
+
+Management changes: 288; api active 72, cli active 72, file recorded 72, rollback active 72
+  seconds until running: median 0.04, worst 0.27
+  database after the run: 680 KiB, WAL 4031 KiB, integrity ok
+  operations by kind and state: [['apply', 'active', 144], ['rollback', 'active', 72]]
+  revisions 289 (250 keep their YAML), by source [['api', 72], ['cli', 72], ['external', 72], ['rollback', 72], ['startup', 1]]
+  audit records: 293; sessions: 2
+  retention 200; samples over the bound: 671 [(1794525754, '214', 213), (1794525785, '214', 213), (1794525815, '214', 213)]; max database 680 KiB, max WAL 4031 KiB; samples without a database reading: 0
+  hour   db_kb  wal_kb  revisions  kept   audit  sessions
+     0      76    1013         13    13      16         1
+     1      76    2003         25    25      28         1
+     2      76    2985         37    37      40         1
+     3      76    3971         49    49      52         1
+     4     196    4023         61    61      64         1
+     5     196    4023         73    73      76         1
+     6     196    4023         85    85      88         1
+     7     196    4023         97    97     100         1
+     8     320    4023        109   109     112         1
+     9     320    4023        121   121     124         1
+    10     320    4023        133   133     136         1
+    11     320    4023        145   145     148         1
+    12     436    4027        157   157     161         2
+    13     436    4027        169   169     173         2
+    14     436    4027        181   181     185         2
+    15     436    4027        193   193     197         2
+    16     564    4027        205   205     209         2
+    17     564    4027        217   214     221         2
+    18     564    4027        229   220     233         2
+    19     564    4027        241   226     245         2
+    20     680    4031        253   232     257         2
+    21     680    4031        265   238     269         2
+    22     680    4031        277   244     281         2
+    23     680    4031        289   250     293         2
+    24     680    4031        289   250     293         2
+  console polling: 39,709 answered, 0 failed (0 outside an upgrade), 2 sign-ins, 1 ended sessions; {'asset 200': 576, 'audit 200': 1439, 'config 200': 8632, 'console 200': 288, 'logins': 2, 'revisions 200': 1439, 'session 200': 1439, 'session_ended': 1, 'status 200': 17264, 'summary 200': 8632}
+  file edits 72, external revisions 72
+
+Strict checks: {'end marker': True, 'no abort': True, 'no panic/dead process': True, 'log dropped/reuse lost counters': True, 'all eight load streams': True, 'readable load results': True, 'load failures attributed to disruptions': True, 'WebSocket behavior': True, 'gRPC completed and framed replies verified': True, 'gRPC failures restricted to upgrade shutdown': True, 'gRPC origin protocol integrity': True, 'HTTP2 protocol probes': True, 'certificate rotation observed': True, 'every change applied': True, 'every operation active': True, 'every file edit recorded': True, 'management storage bounded': False, 'console polling': True}
