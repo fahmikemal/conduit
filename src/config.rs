@@ -1548,6 +1548,10 @@ pub struct SiteConfig {
     /// Overrides `real_ip.header` for this site, e.g. `CF-Connecting-IP`.
     #[serde(default)]
     pub real_ip_header: Option<String>,
+    /// This site's own `real_ip`: `false` believes no proxy, a mapping replaces the
+    /// top-level keys it names.
+    #[serde(default)]
+    pub real_ip: Option<SiteRealIp>,
     #[serde(default)]
     pub compression: Option<bool>,
     /// `Host` sent upstream. By default the client's own `Host` is passed through.
@@ -2061,6 +2065,62 @@ pub struct HeadersConfig {
     pub request: HeaderOps,
     /// Applied to every response of the site, including local ones.
     pub response: HeaderOps,
+    /// Only requests that match get these changes, on the request and on its response.
+    #[serde(rename = "match")]
+    pub matcher: Option<MatchConfig>,
+}
+
+/// A site's `real_ip:`: `false`, or the top-level keys it replaces for this site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteRealIp {
+    /// No forwarding header is believed: the connection's address is the client.
+    Off,
+    Own {
+        header: Option<String>,
+        trusted: Option<Vec<String>>,
+        recursive: Option<bool>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteRealIpKeys {
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    trusted: Option<Vec<String>>,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for SiteRealIp {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SiteRealIp;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("false, or a mapping with header, trusted and recursive")
+            }
+            fn visit_bool<E: de::Error>(self, b: bool) -> Result<SiteRealIp, E> {
+                if b {
+                    return Err(E::custom(
+                        "real_ip: true is what a site does without the key (the top-level \
+                         real_ip); write false, or the keys that differ",
+                    ));
+                }
+                Ok(SiteRealIp::Off)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SiteRealIp, A::Error> {
+                let k = SiteRealIpKeys::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(SiteRealIp::Own {
+                    header: k.header,
+                    trusted: k.trusted,
+                    recursive: k.recursive,
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

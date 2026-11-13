@@ -6113,7 +6113,7 @@ fn proxy_protocol_and_crowdsec_connection_drops() {
     let dir = test_dir("proxyproto");
     let (up, _) = echo_upstream();
     let (pp, plain, pps, admin) = (free_port(), free_port(), free_port(), free_port());
-    let lapi = mock_lapi(&["198.51.100.66", "127.0.0.2"]);
+    let lapi = mock_lapi(&["198.51.100.66", "127.0.0.2", "127.0.0.3"]);
     let (c, k) = self_signed(&dir, "pp", &["pp.test"]);
     let cfg = dir.join("conduit.yaml");
     std::fs::write(
@@ -6150,6 +6150,10 @@ sites:
     upstream: http://127.0.0.1:{up}
     plugins:
       - ip_filter: {{ deny: [203.0.113.0/24] }}
+  - id: relay
+    hosts: [relay.test]
+    upstream: http://127.0.0.1:{up}
+    real_ip: {{ trusted: [127.0.0.3/32], header: X-Forwarded-For }}
 "#,
             d = dir.display(),
             c = c.display(),
@@ -6165,7 +6169,7 @@ sites:
     wait_for_port(admin);
     wait_until("decisions pulled", Duration::from_secs(10), || {
         let m = http(admin, "localhost", "/metrics", &[]).body;
-        metric(&m, "conduit_crowdsec_decisions", &[]).is_some_and(|n| n >= 2.0)
+        metric(&m, "conduit_crowdsec_decisions", &[]).is_some_and(|n| n >= 3.0)
     });
     let get = "GET /ip HTTP/1.1\r\nHost: pp.test\r\nConnection: close\r\n\r\n";
     let forwarded = |raw: &[u8]| -> (u16, String) {
@@ -6307,6 +6311,13 @@ sites:
     assert_eq!(
         forwarded(&exchange_from(plain, Some("127.0.0.4"), get.as_bytes())).0,
         200
+    );
+    // A banned address that a site's own real_ip trusts is a proxy for that site: before TLS
+    // or HTTP the site is unknown, so the connection is let through and judged per request.
+    let relay = "GET /ip HTTP/1.1\r\nHost: relay.test\r\nX-Forwarded-For: 198.51.100.9\r\nConnection: close\r\n\r\n";
+    assert_eq!(
+        forwarded(&exchange_from(plain, Some("127.0.0.3"), relay.as_bytes())),
+        (200, "198.51.100.9, 198.51.100.9".into())
     );
 
     let m = http(admin, "localhost", "/metrics", &[]).body;
@@ -6715,4 +6726,142 @@ fn http1_pipelining_is_opt_in() {
             assert!(out.contains("get /a "), "{out}");
         }
     }
+}
+
+#[test]
+fn real_ip_per_site_and_conditional_headers() {
+    let (up, _) = echo_upstream();
+    let dir = test_dir("realip-site");
+    let port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["0.0.0.0:{port}"] }}
+access_log: {{ path: {d}/access.log }}
+real_ip: {{ trusted: [127.0.0.1/32] }}
+sites:
+  - {{ id: open, hosts: [open.test], upstream: "http://127.0.0.1:{up}" }}
+  - {{ id: direct, hosts: [direct.test], upstream: "http://127.0.0.1:{up}", real_ip: false }}
+  - id: own
+    hosts: [own.test]
+    upstream: "http://127.0.0.1:{up}"
+    real_ip: {{ trusted: [127.0.0.2/32], header: X-Forwarded-For }}
+  - id: hdr
+    hosts: [hdr.test]
+    upstream: "http://127.0.0.1:{up}"
+    plugins:
+      - rules:
+          - {{ match: {{ path: {{ prefix: /m/closed }} }}, action: {{ deny: 403 }} }}
+      - headers:
+          match: {{ path: {{ prefix: /m }} }}
+          request: {{ set: {{ X-Up: "1" }} }}
+          response: {{ set: {{ X-M: "1" }} }}
+      - headers:
+          response: {{ set: {{ X-All: "1" }} }}
+  - id: secure
+    hosts: [secure.test]
+    upstream: "http://127.0.0.1:{up}"
+    force_https: true
+    plugins:
+      - headers: {{ match: {{ path: {{ prefix: /m }} }}, response: {{ set: {{ X-M: "1" }} }} }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    let forged = [
+        ("X-Real-IP", "203.0.113.9"),
+        ("X-Forwarded-For", "203.0.113.9"),
+        ("X-Forwarded-Proto", "https"),
+    ];
+    let from = |source: &str, host: &str, path: &str| {
+        let raw = request(path, host, &forged);
+        parse(&exchange_from(port, Some(source), raw.as_bytes()))
+    };
+
+    // open: the top-level real_ip believes 127.0.0.1, its client address and scheme.
+    let r = from("127.0.0.1", "open.test", "/");
+    assert!(r.body.contains("x-real-ip: 203.0.113.9\r\n"), "{}", r.body);
+    assert!(
+        r.body.contains("x-forwarded-proto: https\r\n"),
+        "{}",
+        r.body
+    );
+    // direct: real_ip: false believes nobody, not even the top-level proxies.
+    let r = from("127.0.0.1", "direct.test", "/");
+    assert!(r.body.contains("x-real-ip: 127.0.0.1\r\n"), "{}", r.body);
+    assert!(r.body.contains("x-forwarded-proto: http\r\n"), "{}", r.body);
+    // own: its list replaces the top-level one, and it reads X-Forwarded-For.
+    let r = from("127.0.0.1", "own.test", "/");
+    assert!(r.body.contains("x-real-ip: 127.0.0.1\r\n"), "{}", r.body);
+    let r = from("127.0.0.2", "own.test", "/");
+    assert!(r.body.contains("x-real-ip: 203.0.113.9\r\n"), "{}", r.body);
+    // The access log records the same addresses.
+    let clients = || -> Vec<(String, String)> {
+        std::fs::read_to_string(dir.join("access.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .map(|v| {
+                (
+                    v["site"].as_str().unwrap_or("").to_string(),
+                    v["client"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    wait_until("the access log", Duration::from_secs(5), || {
+        clients().len() >= 4
+    });
+    let c = clients();
+    for want in [
+        ("open", "203.0.113.9"),
+        ("direct", "127.0.0.1"),
+        ("own", "127.0.0.1"),
+        ("own", "203.0.113.9"),
+    ] {
+        assert!(
+            c.contains(&(want.0.to_string(), want.1.to_string())),
+            "{want:?} in {c:?}"
+        );
+    }
+
+    // headers with match: requests that match get both changes; the others neither.
+    let r = http(port, "hdr.test", "/m/x", &[]);
+    assert_eq!(
+        (r.status, r.header("x-m"), r.header("x-all")),
+        (200, Some("1"), Some("1"))
+    );
+    assert!(r.body.contains("x-up: 1\r\n"), "{}", r.body);
+    let r = http(port, "hdr.test", "/other", &[]);
+    assert_eq!(
+        (r.status, r.header("x-m"), r.header("x-all")),
+        (200, None, Some("1"))
+    );
+    assert!(!r.body.contains("x-up:"), "{}", r.body);
+    // A local answer from an earlier plugin still gets a later matching plugin's headers.
+    let r = http(port, "hdr.test", "/m/closed", &[]);
+    assert_eq!(
+        (r.status, r.header("x-m"), r.header("x-all")),
+        (403, Some("1"), Some("1"))
+    );
+    // A path that cannot be read is answered 400 with the unconditional changes only.
+    let r = http(port, "hdr.test", "/m%zz", &[]);
+    assert_eq!(
+        (r.status, r.header("x-m"), r.header("x-all")),
+        (400, None, Some("1"))
+    );
+    // Judged before force_https, so its redirect gets the headers of a matching request.
+    let r = http(port, "secure.test", "/m/a", &[]);
+    assert_eq!((r.status, r.header("x-m")), (301, Some("1")));
+    let r = http(port, "secure.test", "/b", &[]);
+    assert_eq!((r.status, r.header("x-m")), (301, None));
 }

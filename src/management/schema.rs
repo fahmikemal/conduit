@@ -179,7 +179,7 @@ const SITE: &[Field] = &[
         "real_ip_header",
         "Real IP header",
         "text",
-        "Overrides real_ip.header for this site, e.g. CF-Connecting-IP",
+        "Overrides real_ip.header for this site, e.g. CF-Connecting-IP; a site's own real_ip (trusted proxies, or false) is edited in the YAML",
         "CF-Connecting-IP",
     ),
     f(
@@ -425,7 +425,7 @@ pub fn json() -> Value {
                 "list": "sites",
                 "item": "sites[id={id}]",
                 "fields": fields(SITE),
-                "elsewhere": ["plugins", "files", "mtls", "cache.match"],
+                "elsewhere": ["plugins", "files", "mtls", "cache.match", "real_ip"],
             },
             {
                 "id": "upstream",

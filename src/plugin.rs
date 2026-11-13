@@ -22,7 +22,7 @@ use crate::limits;
 use crate::realip::Cidr;
 use crate::replace::{BodyReplace, BodyReplacePlugin};
 use crate::route::Route;
-use crate::rules::{Action, Headers, RequestView, Rule, compile_headers};
+use crate::rules::{Action, Headers, Matcher, RequestView, Rule, compile_headers};
 use crate::upstream::Pool;
 
 /// A response produced without contacting the upstream.
@@ -88,6 +88,10 @@ pub struct Effects {
     pub route: Option<Arc<Route>>,
     /// Every `body_replace` that takes the request, in chain order.
     pub replace: Vec<Arc<BodyReplace>>,
+    /// Per plugin, whether its request and response changes apply (`Chain::applies`), judged
+    /// once before any plugin answers. `None`: not judged (no conditional plugin, or the
+    /// path could not be read), and conditional plugins then change nothing.
+    pub applies: Option<Vec<bool>>,
 }
 
 /// Where the chain stopped.
@@ -155,6 +159,16 @@ pub trait Plugin: Send + Sync {
         false
     }
 
+    /// Whether `upstream_request` and `response` depend on the request (`applies`).
+    fn conditional(&self) -> bool {
+        false
+    }
+
+    /// For a `conditional` plugin: whether its changes apply to this request.
+    fn applies(&self, _req: &RequestView<'_>) -> bool {
+        true
+    }
+
     /// Whether requests go to CrowdSec AppSec once the synchronous hooks let them pass.
     fn appsec(&self) -> bool {
         false
@@ -164,6 +178,8 @@ pub trait Plugin: Send + Sync {
 #[derive(Default)]
 pub struct Chain {
     plugins: Vec<Box<dyn Plugin>>,
+    /// Per plugin: whether its changes depend on the request (`headers` with `match`).
+    conditional: Vec<bool>,
     needs_path: bool,
     appsec: bool,
     /// Pools `proxy` rules send requests to.
@@ -247,6 +263,7 @@ impl Chain {
             plugins.push(p);
         }
         Ok(Chain {
+            conditional: plugins.iter().map(|p| p.conditional()).collect(),
             needs_path: plugins.iter().any(|p| p.needs_path()),
             appsec: plugins.iter().any(|p| p.appsec()),
             plugins,
@@ -319,12 +336,39 @@ impl Chain {
         }
     }
 
-    pub fn upstream_request(&self, up: &mut RequestHeader) -> Result<()> {
-        self.plugins.iter().try_for_each(|p| p.upstream_request(up))
+    /// Whether some plugin's changes depend on the request, so `applies` has to be judged.
+    pub fn has_conditional(&self) -> bool {
+        self.conditional.contains(&true)
     }
 
-    pub fn response(&self, resp: &mut ResponseHeader) -> Result<()> {
-        self.plugins.iter().try_for_each(|p| p.response(resp))
+    /// Per plugin, whether its request and response changes apply to this request: every
+    /// plugin is asked, wherever the chain later stops, so a local answer from an earlier
+    /// plugin still gets the response changes of a later one that matches.
+    pub fn applies(&self, req: &RequestView<'_>) -> Vec<bool> {
+        self.plugins
+            .iter()
+            .zip(&self.conditional)
+            .map(|(p, &c)| !c || p.applies(req))
+            .collect()
+    }
+
+    /// Plugins whose changes apply: all unconditional ones, and conditional ones that
+    /// `applies` judged true.
+    fn applying<'a>(&'a self, applies: Option<&'a [bool]>) -> impl Iterator<Item = &'a dyn Plugin> {
+        self.plugins
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| !self.conditional[*i] || applies.is_some_and(|a| a[*i]))
+            .map(|(_, p)| p.as_ref())
+    }
+
+    pub fn upstream_request(&self, up: &mut RequestHeader, applies: Option<&[bool]>) -> Result<()> {
+        self.applying(applies)
+            .try_for_each(|p| p.upstream_request(up))
+    }
+
+    pub fn response(&self, resp: &mut ResponseHeader, applies: Option<&[bool]>) -> Result<()> {
+        self.applying(applies).try_for_each(|p| p.response(resp))
     }
 }
 
@@ -387,10 +431,12 @@ impl Ops {
     }
 }
 
-/// `headers`: set or remove request and response headers.
+/// `headers`: set or remove request and response headers, for every request or for those
+/// that match.
 struct HeadersPlugin {
     request: Ops,
     response: Ops,
+    matcher: Option<Matcher>,
 }
 
 impl HeadersPlugin {
@@ -398,6 +444,7 @@ impl HeadersPlugin {
         Ok(HeadersPlugin {
             request: Ops::compile(&c.request)?,
             response: Ops::compile(&c.response)?,
+            matcher: c.matcher.as_ref().map(Matcher::compile).transpose()?,
         })
     }
 }
@@ -405,6 +452,18 @@ impl HeadersPlugin {
 impl Plugin for HeadersPlugin {
     fn name(&self) -> &'static str {
         "headers"
+    }
+
+    fn needs_path(&self) -> bool {
+        self.matcher.is_some()
+    }
+
+    fn conditional(&self) -> bool {
+        self.matcher.is_some()
+    }
+
+    fn applies(&self, req: &RequestView<'_>) -> bool {
+        self.matcher.as_ref().is_none_or(|m| m.is_match(req))
     }
 
     fn upstream_request(&self, up: &mut RequestHeader) -> Result<()> {
@@ -560,14 +619,75 @@ mod tests {
 
         let mut up = RequestHeader::build("GET", b"/", None).unwrap();
         up.insert_header("x-debug", "1").unwrap();
-        c.upstream_request(&mut up).unwrap();
+        c.upstream_request(&mut up, None).unwrap();
         assert!(up.headers.get("x-debug").is_none());
         assert_eq!(up.headers["x-env"], "prod");
 
         let mut resp = ResponseHeader::build(200, None).unwrap();
         resp.insert_header("server", "app").unwrap();
-        c.response(&mut resp).unwrap();
+        c.response(&mut resp, None).unwrap();
         assert!(resp.headers.get("server").is_none());
         assert_eq!(resp.headers["x-frame-options"], "DENY");
+    }
+
+    #[test]
+    fn headers_with_match_apply_only_to_matching_requests() {
+        let c = chain(concat!(
+            "      - rules:\n",
+            "          - match: { path: { prefix: /closed } }\n",
+            "            action: { deny: 403 }\n",
+            "      - headers:\n",
+            "          match: { method: [POST], path: { exact: /zot/auth/logout } }\n",
+            "          request: { set: { X-Logout: \"1\" } }\n",
+            "          response: { set: { Cache-Control: no-store } }\n",
+            "      - headers:\n",
+            "          response: { set: { X-Always: \"1\" } }\n",
+        ));
+        assert!(c.has_conditional());
+        let h = http::HeaderMap::new();
+        let req = |method: &'static Method, path: &'static [u8]| RequestView {
+            method,
+            https: true,
+            host: "t.example",
+            client: "1.2.3.4".parse().ok(),
+            path,
+            uri: path,
+            query: b"",
+            headers: &h,
+        };
+        let applied = |applies: Option<&[bool]>| {
+            let mut up = RequestHeader::build("GET", b"/", None).unwrap();
+            c.upstream_request(&mut up, applies).unwrap();
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            c.response(&mut resp, applies).unwrap();
+            (
+                up.headers.get("x-logout").is_some(),
+                resp.headers.get("cache-control").is_some(),
+                resp.headers.get("x-always").is_some(),
+            )
+        };
+        // Judged per plugin: unconditional ones are always true.
+        let logout = c.applies(&req(&Method::POST, b"/zot/auth/logout"));
+        assert_eq!(logout, [true, true, true]);
+        assert_eq!(applied(Some(&logout)), (true, true, true));
+        let get = c.applies(&req(&Method::GET, b"/zot/auth/logout"));
+        assert_eq!(get, [true, false, true]);
+        assert_eq!(applied(Some(&get)), (false, false, true));
+        let other = c.applies(&req(&Method::POST, b"/zot/auth/logout/x"));
+        assert_eq!(applied(Some(&other)), (false, false, true));
+        // Not judged (the path could not be read): only unconditional changes.
+        assert_eq!(applied(None), (false, false, true));
+        // A local answer from an earlier plugin still gets a later matching one's changes:
+        // the judgement does not depend on where the chain stops.
+        let closed = c.applies(&req(&Method::POST, b"/closed"));
+        assert_eq!(closed, [true, false, true]);
+        assert!(
+            c.request(&req(&Method::POST, b"/closed"), &mut Vec::new())
+                .is_some()
+        );
+        // Without any match, nothing is conditional.
+        assert!(
+            !chain("      - headers:\n          response: { set: { A: b } }\n").has_conditional()
+        );
     }
 }

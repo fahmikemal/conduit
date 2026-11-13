@@ -349,8 +349,8 @@ The address conduit treats as the client: for `ip_filter`, limits, CrowdSec, `X-
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `header` | `X-Real-IP` | Header holding the client address. Sites can override it with `real_ip_header` (for example `CF-Connecting-IP`). |
-| `trusted` | `[]` | Peers whose header is believed: CIDRs, or `cloudflare` for Cloudflare's published ranges (read [behind Cloudflare](#behind-cloudflare) first). |
+| `header` | `X-Real-IP` | Header holding the client address. Sites can override it with `real_ip_header` (for example `CF-Connecting-IP`) or their own [`real_ip`](#per-site). |
+| `trusted` | `[]` | Peers whose header is believed: CIDRs, or `cloudflare` for Cloudflare's published ranges (read [behind Cloudflare](#behind-cloudflare) first). `0.0.0.0/0` or `::/0` believes every client, and turns `crowdsec.drop_connections` off: `conduit check` warns, here and for a site's own list. |
 | `recursive` | `true` | For a comma-separated header such as `X-Forwarded-For`: walk it from the right and take the first address that is not trusted. `false`: take the rightmost entry. |
 
 How the client address is resolved:
@@ -369,6 +369,41 @@ line a client sent itself before the proxy added its own is not taken for the pr
 IPv4-mapped IPv6 addresses (`::ffff:192.0.2.7`, from dual-stack sockets) count as IPv4
 everywhere. A trusted peer may also pass `X-Forwarded-Proto`, `X-Forwarded-Host` and
 `x-request-id` through ([section 12](#12-headers-conduit-adds-and-passes)).
+
+#### Per site
+
+A site can have its own `real_ip`, for sites that are reached through different proxies, or
+directly:
+
+```yaml
+real_ip:
+  header: CF-Connecting-IP
+  trusted: [cloudflare]
+sites:
+  - id: www                      # behind Cloudflare: the top-level real_ip
+    hosts: [www.example.com]
+    upstream: http://127.0.0.1:3000
+  - id: git                      # DNS only, clients connect directly: believe nobody
+    hosts: [git.example.com]
+    upstream: http://127.0.0.1:3001
+    real_ip: false
+  - id: internal                 # behind the office load balancer
+    hosts: [intranet.example.com]
+    upstream: http://127.0.0.1:3002
+    real_ip: { trusted: [10.0.0.0/8], header: X-Forwarded-For }
+```
+
+- `real_ip: false`: no forwarding header is believed on this site; the connection's address
+  is the client, and `X-Forwarded-Proto`, `X-Forwarded-Host` and `x-request-id` from the
+  client are replaced.
+- A mapping replaces the top-level keys it names (`header`, `trusted`, `recursive`) and keeps
+  the others; `trusted: []` is the same as `false`. `real_ip: true` is an error (leave the
+  key out).
+- `real_ip_header: X` is short for `real_ip: { header: X }`; a site cannot set both, nor
+  `real_ip_header` with `real_ip: false`.
+- Hosts that match no site use the top-level `real_ip`.
+- Before TLS or HTTP the site is not known yet: [`drop_connections`](#crowdsec) leaves a peer
+  that the top-level `real_ip` or any site trusts to the per-request check.
 
 #### Behind Cloudflare
 
@@ -416,10 +451,12 @@ zone, and with `trusted: [cloudflare]` alone the address such a request names co
   others get 403 and are logged with the address that connected.
 
 Cloudflare removes the `X-Real-IP` a client sends, so read `CF-Connecting-IP` (or
-`True-Client-IP` with that managed transform on). With `cloudflare` in `trusted`,
-`conduit check` warns about every site without a required `mtls` of your own CA, an
-`mtls.ca` that is Cloudflare's shared certificate, and a site left on the default
-`X-Real-IP`.
+`True-Client-IP` with that managed transform on). Hosts whose DNS records Cloudflare does
+not proxy are reached directly: give their sites `real_ip: false` ([per site](#per-site)),
+so that nothing arriving from Cloudflare's addresses names their clients. For every site
+whose `real_ip` (top-level or its own) trusts `cloudflare`, `conduit check` warns when it has
+no required `mtls` of your own CA, when its `mtls.ca` is Cloudflare's shared certificate,
+and when it is left on the default `X-Real-IP`.
 
 ### `tls`
 
@@ -453,7 +490,7 @@ section the plugin is an error.
 | `ca_file` | unset | CA certificate (PEM) for an `https://` local API or AppSec URL, instead of the system store. |
 | `ban_page` | built-in page | HTML file returned with 403 to refused clients. |
 | `appsec` | unset | The AppSec component (WAF), for sites with `crowdsec: { appsec: true }`. |
-| `drop_connections` | `false` | Also close connections from addresses with a decision before the TLS handshake or the first HTTP byte, for every site on the listeners, not only those with the `crowdsec` plugin. Under attack this costs far less than a TLS handshake and a 403 per request; the client sees the connection closed instead of the ban page. Counted as `conduit_connections_refused_total{reason="crowdsec"}`. Behind [PROXY protocol](#listen) the address the header names is judged; a connection from a [`real_ip`](#real_ip) trusted proxy is judged per request by the plugin instead. Applies at once on reload. |
+| `drop_connections` | `false` | Also close connections from addresses with a decision before the TLS handshake or the first HTTP byte, for every site on the listeners, not only those with the `crowdsec` plugin. Under attack this costs far less than a TLS handshake and a 403 per request; the client sees the connection closed instead of the ban page. Counted as `conduit_connections_refused_total{reason="crowdsec"}`. Behind [PROXY protocol](#listen) the address the header names is judged; a connection from a proxy that the top-level [`real_ip`](#real_ip) or any site's trusts is judged per request by the plugin instead. Applies at once on reload. |
 
 `crowdsec.appsec`:
 
@@ -731,6 +768,7 @@ sites:
 | `upgrade` | `websocket` | Which protocol upgrades reach the upstream: `websocket`, `any`, `off` ([section 13](#13-protocol-upgrades-websocket-and-others)). |
 | `upgrade_idle_timeout` | `read_timeout` | An upgraded connection closes after this long without data in either direction. |
 | `real_ip_header` | `real_ip.header` | Header carrying the client address for this site. |
+| `real_ip` | the top-level `real_ip` | `false` (believe no proxy), or the `header`, `trusted` and `recursive` that differ for this site ([per site](#per-site)). |
 | `compression` | `defaults.compression` | |
 | `upstream_host` | the client's `Host` | `Host` sent upstream. |
 | `mtls` | unset | Client certificates ([section 11](#client-certificates-mtls)). |
@@ -1154,6 +1192,27 @@ A plugin may appear several times, for example two `rate_limit` entries with dif
 - `response.remove: [Server]` removes conduit's own `Server` header for this site;
   `Strict-Transport-Security` (`hsts`), `x-request-id` and `Cache-Status` are added after
   the plugins and cannot be removed this way.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `request` | none | `set` and `remove` on the request sent upstream. |
+| `response` | none | `set` and `remove` on every response of the site. |
+| `match` | all requests | Only matching requests get the changes, on the request and on its response. |
+
+With `match`, for example a header on one endpoint only:
+
+```yaml
+- headers:
+    match: { method: [POST], path: { exact: /auth/logout } }
+    response: { set: { Cache-Control: no-store } }
+```
+
+- The match is judged once per request, against the request as received (the path decoded
+  and normalized, as for `rules`), before any plugin or conduit itself answers. A
+  `force_https` redirect, a `rules` refusal written before the plugin, a 413 or an mTLS
+  refusal of a matching request all get its response changes.
+- A request whose path cannot be normalized is answered 400 without the changes of
+  `headers` plugins that have a `match`; those without one still apply.
 
 ### `ip_filter`
 
@@ -1775,7 +1834,8 @@ On sites with `upgrade: any`, the hop-by-hop headers no handshake uses (`Keep-Al
 
 ### From a trusted proxy
 
-When the TCP peer is in `real_ip.trusted`, conduit also believes:
+When the TCP peer is trusted by the site's `real_ip` (the top-level one unless the site has
+[its own](#per-site)), conduit also believes:
 
 - `X-Forwarded-Proto` (`http` or `https`): passed upstream, and used for the cache key and
   `forward_auth`;
@@ -1976,9 +2036,9 @@ Metrics:
 | `limit_conn` | `concurrency` (counts requests, not connections) |
 | `sub_filter` | `body_replace` |
 | `proxy_set_header` | `headers.request` |
-| `add_header`, `proxy_hide_header` | `headers.response` |
+| `add_header`, `proxy_hide_header` | `headers.response`; inside a `location`, `headers` with `match` |
 | `proxy_set_header Host example.internal;` | `upstream_host: example.internal` |
-| `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | `real_ip` |
+| `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | `real_ip` (top level, or per site) |
 | `root`, `alias`, `index`, `try_files`, `autoindex`, `gzip_static` | `files:` (`root`, `strip_prefix`, `index`, `try_files`, `browse`, `precompressed`) |
 | `client_max_body_size` | `max_body_size` |
 | `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout` | `connect_timeout`, `read_timeout`, `write_timeout` |

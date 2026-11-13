@@ -84,7 +84,7 @@ impl Cidr {
 }
 
 /// IPv4-mapped IPv6 (`::ffff:1.2.3.4`, as seen on dual-stack sockets) compares as IPv4.
-fn canonical(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         v4 => v4,
@@ -120,6 +120,8 @@ pub struct RealIp {
     pub header: HeaderName,
     trusted: Vec<Cidr>,
     recursive: bool,
+    /// The list named `cloudflare`.
+    cloudflare: bool,
 }
 
 impl RealIp {
@@ -130,11 +132,53 @@ impl RealIp {
             header,
             trusted: parse_list(trusted)?,
             recursive,
+            cloudflare: trusts_cloudflare(trusted),
         })
+    }
+
+    /// A site's own settings: each one given replaces this one's, the others are kept.
+    pub fn with(
+        &self,
+        header: Option<&str>,
+        trusted: Option<&[String]>,
+        recursive: Option<bool>,
+    ) -> Result<RealIp, String> {
+        let mut r = self.clone();
+        if let Some(h) = header {
+            r.header =
+                HeaderName::try_from(h).map_err(|_| format!("invalid real_ip header {h:?}"))?;
+        }
+        if let Some(t) = trusted {
+            r.trusted = parse_list(t)?;
+            r.cloudflare = trusts_cloudflare(t);
+        }
+        if let Some(rec) = recursive {
+            r.recursive = rec;
+        }
+        Ok(r)
+    }
+
+    /// Believes no proxy: the connection's address is always the client.
+    pub fn none(&self) -> RealIp {
+        RealIp {
+            trusted: Vec::new(),
+            cloudflare: false,
+            ..self.clone()
+        }
     }
 
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
         self.trusted.iter().any(|c| c.contains(ip))
+    }
+
+    /// The trusted ranges, as parsed.
+    pub fn trusted(&self) -> &[Cidr] {
+        &self.trusted
+    }
+
+    /// Whether the trusted list names `cloudflare` (see [`trusts_cloudflare`]).
+    pub fn trusts_cloudflare(&self) -> bool {
+        self.cloudflare
     }
 
     /// The client address and whether the connecting peer is a trusted proxy. `values` are

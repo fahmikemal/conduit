@@ -119,6 +119,13 @@ Each check broke one rule, confirmed that a test failed, and restored the code:
 | `listen.http1_pipelining` ignored | `http1_pipelining_is_opt_in` |
 | Forwarding headers believed on `mtls` connections without a verified certificate | `mutual_tls` |
 | Cloudflare's shared origin-pull certificate not recognised | `trusting_cloudflare_is_reported` |
+| A site's own `real_ip` ignored (the top-level one used) | `real_ip_per_site_and_conditional_headers` |
+| `real_ip: false` keeping the top-level trusted list | `real_ip_per_site`, `real_ip_per_site_and_conditional_headers` |
+| Connection-level trust (CrowdSec drops) without the sites' lists | `real_ip_per_site`, `proxy_protocol_and_crowdsec_connection_drops` |
+| Cloudflare warnings judged on the top-level list, not each site's | `cloudflare_trust_is_judged_per_site` |
+| `headers` with `match` applied to every request | `headers_with_match_apply_only_to_matching_requests`, `real_ip_per_site_and_conditional_headers` |
+| `match` judged after `force_https` and the other early answers | `real_ip_per_site_and_conditional_headers` |
+| No warning for a trusted list of `0.0.0.0/0` or `::/0` | `trusting_every_address_is_reported` |
 | CA fingerprint left out of `group_key` | `upstream_mutual_tls_with_a_private_ca_and_renewal` (the defect below), `upstream_tls_identity_is_checked_and_swapped_on_renewal` |
 
 ### Intermittent failures
@@ -248,6 +255,43 @@ Tests: `trusting_cloudflare_is_reported` and `management_trusting_cloudflare_is_
 `X-Real-IP` from a trusted peer without a certificate, or with one from another CA, gets 403
 and is logged as `127.0.0.1`; with a verified certificate, and on an `optional` site, the
 header counts).
+
+### Follow-up: `real_ip` per site, and `headers` with `match`
+
+Preparing the replacement of Nginx Proxy Manager on a gateway that serves both
+Cloudflare-proxied and DNS-only hosts showed two gaps in conduit (not in Pingora, which has
+no notion of a client address behind a proxy, nor of plugins):
+
+- `real_ip.trusted` applied to every site, so trusting `cloudflare` for the proxied hosts
+  also made the hosts that clients reach directly believe headers from Cloudflare's
+  addresses, and the warning above listed them. A site now takes `real_ip: false` (believe
+  no proxy) or a mapping that replaces the top-level `header`, `trusted` or `recursive`.
+  Every site holds its effective `RealIp` (shared with the top level when it has none);
+  the mTLS rule above uses the site's. CrowdSec connection drops, which run before the site
+  is known, skip any peer that the top level or some site trusts. The Cloudflare warnings
+  are judged per site, and suggest `real_ip: false` for hosts Cloudflare does not proxy.
+- `headers` had no `match`, so NPM's per-location header changes (a `Cache-Control:
+  no-store` on one logout endpoint) had no translation. With `match`, conditional plugins
+  are judged once per request, on the request as received with its path normalized, before
+  conduit or any plugin answers: a `force_https` redirect, an earlier `rules` refusal, a 413
+  or an mTLS refusal of a matching request carry the changes. A request whose path cannot
+  be normalized gets 400 with only the unconditional changes. The judgement lives in the
+  request's `Effects`, so the hooks that run later (the upstream request, every response)
+  apply exactly the plugins that matched.
+
+Tests: `real_ip_per_site` (resolution per site, inheritance, sharing, errors for
+`real_ip: true`, unknown keys, conflicting header settings), `cloudflare_trust_is_judged_per_site`,
+`headers_with_match_apply_only_to_matching_requests` (unit);
+`real_ip_per_site_and_conditional_headers` (e2e: forged `X-Real-IP` and `X-Forwarded-Proto`
+believed only where the site trusts the sender, the access log agreeing; conditional headers
+on the upstream request and response, on an earlier rule's 403, on `force_https`'s 301, and
+not on a 400 for an unreadable path); `proxy_protocol_and_crowdsec_connection_drops` gained
+a banned address that only a site's `real_ip` trusts, let through and judged per request.
+Hardening found on the way: a trusted `0.0.0.0/0` or `::/0` (top level, or a site's own)
+was accepted without a word; it lets any client name its address and, through the
+connection-level union, turns `drop_connections` off for every site. `conduit check` now
+warns (not refuses: a listener only a balancer can reach may mean it). Seven mutations
+(table above) were each caught.
 
 ### Fixed: TLS identity renewal was not transactional
 

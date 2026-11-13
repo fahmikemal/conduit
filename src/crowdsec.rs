@@ -613,7 +613,7 @@ pub fn drop_banned(shared: &Shared, ip: IpAddr) -> pingora::Result<()> {
     let Some(plan) = &rt.crowdsec else {
         return Ok(());
     };
-    if !plan.drop_connections || rt.realip.is_trusted(ip) || STORE.check(ip).is_none() {
+    if !plan.drop_connections || rt.is_trusted_proxy(ip) || STORE.check(ip).is_none() {
         return Ok(());
     }
     metrics::CONNECTIONS_REFUSED

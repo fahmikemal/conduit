@@ -316,6 +316,10 @@ sites:
     # upgrade_idle_timeout: 1h      # an upgraded connection closes after this long with no data
     #                               # either way; default: read_timeout
     # real_ip_header: X-Real-IP     # overrides real_ip.header for this site
+    # real_ip: false                # believe no proxy: for hosts clients reach directly (a DNS
+    #                               # record Cloudflare does not proxy). Or the keys that differ
+    #                               # from the top-level real_ip:
+    #                               # { trusted: [10.0.0.0/8], header: X-Forwarded-For }
     # compression: false
     # upstream_host: app.internal   # Host sent upstream; default: the client's Host
     # mtls:                         # client certificates (mutual TLS)
@@ -391,6 +395,9 @@ sites:
     plugins:
       - headers:
           response: { set: { Access-Control-Allow-Origin: "*" } }
+      - headers:                    # only for matching requests, local answers included
+          match: { method: [POST], path: { exact: /zot/auth/logout } }
+          response: { set: { Cache-Control: no-store } }
       - rules:
           - match: { method: [OPTIONS] }
             action:

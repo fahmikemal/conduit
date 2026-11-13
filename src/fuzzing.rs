@@ -424,10 +424,8 @@ pub fn request(data: &[u8]) {
         "{host:?}"
     );
     let site = rt.router.lookup(&host);
-    let name = site
-        .and_then(|s| s.real_ip_header.as_ref())
-        .unwrap_or(&rt.realip.header);
-    let (client, trusted) = rt.realip.resolve(peer, req.headers.get_all(name));
+    let realip = site.map_or(&rt.realip, |s| &s.realip);
+    let (client, trusted) = realip.resolve(peer, req.headers.get_all(&realip.header));
     if !trusted {
         assert_eq!(client, peer);
     }

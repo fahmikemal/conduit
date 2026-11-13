@@ -559,6 +559,12 @@ pub(crate) fn decide(
         });
     };
 
+    // Conditional plugins (`headers` with `match`) are judged here, before any answer, so
+    // that redirects, refusals and errors below get the changes of a plugin that matches.
+    if site.plugins.has_conditional() {
+        fx.applies = with_view(site, req, conn, |v| site.plugins.applies(v));
+    }
+
     if site.force_https && !conn.https {
         let mut location = Vec::with_capacity(8 + conn.host.len() + uri.len());
         location.extend_from_slice(b"https://");
@@ -595,6 +601,18 @@ fn run_plugins(
     fx: &mut Effects,
     from: usize,
 ) -> Step {
+    with_view(site, req, conn, |v| site.plugins.run(v, fx, from))
+        .unwrap_or_else(|| Step::Answer(Local::status(400)))
+}
+
+/// The request as the site's plugins see it, handed to `f`; `None` when its path cannot
+/// be normalized (answered with 400).
+fn with_view<R>(
+    site: &Site,
+    req: &RequestHeader,
+    conn: &Conn<'_>,
+    f: impl FnOnce(&RequestView<'_>) -> R,
+) -> Option<R> {
     let uri = request_uri(req);
     let (raw_path, query) = match uri.iter().position(|b| *b == b'?') {
         Some(i) => (&uri[..i], &uri[i + 1..]),
@@ -609,25 +627,21 @@ fn run_plugins(
                 normalized = p;
                 &normalized[..]
             }
-            Err(_) => return Step::Answer(Local::status(400)),
+            Err(_) => return None,
         }
     } else {
         raw_path
     };
-    site.plugins.run(
-        &RequestView {
-            method: &req.method,
-            https: conn.https,
-            host: conn.host,
-            client: conn.client,
-            path,
-            uri,
-            query,
-            headers: &req.headers,
-        },
-        fx,
-        from,
-    )
+    Some(f(&RequestView {
+        method: &req.method,
+        https: conn.https,
+        host: conn.host,
+        client: conn.client,
+        path,
+        uri,
+        query,
+        headers: &req.headers,
+    }))
 }
 
 /// CrowdSec AppSec, for sites that ask for it: the request's headers and, when it can be held
@@ -773,7 +787,7 @@ fn decorate(resp: &mut ResponseHeader, ctx: &Ctx) -> Result<()> {
         resp.insert_header(header::SERVER, server)?;
     }
     if let Some(site) = &ctx.site {
-        site.plugins.response(resp)?;
+        site.plugins.response(resp, ctx.fx.applies.as_deref())?;
         if ctx.https
             && let Some(hsts) = &site.hsts
         {
@@ -908,10 +922,8 @@ impl ProxyHttp for Conduit {
         ctx.host = request_host(req);
         let site = rt.router.lookup(&ctx.host).cloned();
         if let Some(peer) = peer {
-            let name = site
-                .as_ref()
-                .and_then(|s| s.real_ip_header.as_ref())
-                .unwrap_or(&rt.realip.header);
+            // The site's own real_ip when it has one; hosts without a site use the top-level.
+            let realip = site.as_ref().map_or(&rt.realip, |s| &s.realip);
             // A site that requires a client certificate believes forwarding headers only on
             // a connection that presented one. Behind a shared network such as Cloudflare's,
             // the certificate is what shows the request came through the operator's own
@@ -922,9 +934,9 @@ impl ProxyHttp for Conduit {
                 .and_then(|s| s.mtls.as_ref())
                 .is_some_and(|m| !m.optional && !cert_verified(m, client_cert(session)));
             let (client, trusted) = if unproven {
-                (rt.realip.resolve(peer, std::iter::empty()).0, false)
+                (realip.resolve(peer, std::iter::empty()).0, false)
             } else {
-                rt.realip.resolve(peer, req.headers.get_all(name))
+                realip.resolve(peer, req.headers.get_all(&realip.header))
             };
             ctx.client = Some(client);
             ctx.trusted_peer = trusted;
@@ -1254,7 +1266,8 @@ impl ProxyHttp for Conduit {
                     }
                 }
             }
-            site.plugins.upstream_request(up)?;
+            site.plugins
+                .upstream_request(up, ctx.fx.applies.as_deref())?;
         }
         if let Some(target) = routed_target(&ctx.fx, session.req_header()) {
             up.set_raw_path(&target?)?;

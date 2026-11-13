@@ -13,14 +13,14 @@ use http::{HeaderName, HeaderValue};
 
 use crate::cache::SiteCache;
 use crate::config::{
-    AcmeSection, CacheSection, CertConfig, Config, ServerHeader, SiteConfig, UpgradeMode,
-    UpstreamRef,
+    AcmeSection, CacheSection, CertConfig, Config, ServerHeader, SiteConfig, SiteRealIp,
+    UpgradeMode, UpstreamRef,
 };
 use crate::crowdsec;
 use crate::files::Files;
 use crate::metrics::SiteMetrics;
 use crate::plugin::Chain;
-use crate::realip::RealIp;
+use crate::realip::{Cidr, RealIp};
 use crate::tls::{CertKey, CertStore, ClientTrust};
 use crate::upstream::{Pool, TlsSwap};
 
@@ -36,7 +36,8 @@ pub struct Site {
     pub write_timeout: Duration,
     pub upgrade: UpgradeMode,
     pub upgrade_idle_timeout: Duration,
-    pub real_ip_header: Option<HeaderName>,
+    /// This site's `real_ip`: the top-level one unless the site sets its own.
+    pub realip: Arc<RealIp>,
     pub compression: bool,
     pub upstream_host: Option<HeaderValue>,
     pub mtls: Option<Mtls>,
@@ -63,49 +64,59 @@ pub struct Mtls {
 /// came through the operator's zone; Cloudflare Tunnel avoids the question.
 fn cloudflare_warnings(cfg: &Config, sites: &[Arc<Site>], warnings: &mut Vec<String>) {
     use crate::realip::trusts_cloudflare;
-    if trusts_cloudflare(&cfg.real_ip.trusted) {
-        let mut open = Vec::new();
-        for site in sites {
-            let shared = site
-                .mtls
-                .as_ref()
-                .is_some_and(|m| m.trust.cloudflare_shared());
-            if shared {
-                warnings.push(format!(
-                    "site {:?}: mtls.ca is Cloudflare's shared origin-pull certificate, which \
-                     Cloudflare presents for every account; use zone-level or per-hostname \
-                     Authenticated Origin Pulls with a CA of your own",
-                    site.id
-                ));
-            }
-            if shared || site.mtls.as_ref().is_none_or(|m| m.optional) {
-                open.push(format!("{:?}", site.id));
-            }
-            if site.real_ip_header.is_none() && cfg.real_ip.header.eq_ignore_ascii_case("x-real-ip")
-            {
-                warnings.push(format!(
-                    "site {:?}: real_ip.trusted includes cloudflare but the site reads \
-                     X-Real-IP, which Cloudflare removes; set real_ip_header: CF-Connecting-IP",
-                    site.id
-                ));
-            }
+    let mut open = Vec::new();
+    // `sites` holds the enabled ones, compiled in the order written.
+    for (sc, site) in cfg.sites.iter().filter(|s| s.enabled).zip(sites) {
+        if !site.realip.trusts_cloudflare() {
+            continue;
         }
-        if !open.is_empty() {
-            let more = open.len().saturating_sub(5);
-            open.truncate(5);
-            let tail = if more > 0 {
-                format!(" and {more} more")
-            } else {
-                String::new()
-            };
+        let shared = site
+            .mtls
+            .as_ref()
+            .is_some_and(|m| m.trust.cloudflare_shared());
+        if shared {
             warnings.push(format!(
-                "real_ip.trusted includes cloudflare: any Cloudflare account can send requests \
-                 to sites {}{tail} with a client address of its choosing (for ip_filter, limits, \
-                 CrowdSec and the access log); require Authenticated Origin Pulls with your own \
-                 CA through mtls, or use Cloudflare Tunnel",
-                open.join(", ")
+                "site {:?}: mtls.ca is Cloudflare's shared origin-pull certificate, which \
+                 Cloudflare presents for every account; use zone-level or per-hostname \
+                 Authenticated Origin Pulls with a CA of your own",
+                site.id
             ));
         }
+        if shared || site.mtls.as_ref().is_none_or(|m| m.optional) {
+            open.push(format!("{:?}", site.id));
+        }
+        let header_chosen = sc.real_ip_header.is_some()
+            || matches!(
+                sc.real_ip,
+                Some(SiteRealIp::Own {
+                    header: Some(_),
+                    ..
+                })
+            );
+        if !header_chosen && site.realip.header.as_str() == "x-real-ip" {
+            warnings.push(format!(
+                "site {:?}: real_ip.trusted includes cloudflare but the site reads \
+                 X-Real-IP, which Cloudflare removes; set real_ip_header: CF-Connecting-IP",
+                site.id
+            ));
+        }
+    }
+    if !open.is_empty() {
+        let more = open.len().saturating_sub(5);
+        open.truncate(5);
+        let tail = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "real_ip.trusted includes cloudflare: any Cloudflare account can send requests \
+             to sites {}{tail} with a client address of its choosing (for ip_filter, limits, \
+             CrowdSec and the access log); require Authenticated Origin Pulls with your own \
+             CA through mtls, use Cloudflare Tunnel, or give sites Cloudflare does not proxy \
+             real_ip: false",
+            open.join(", ")
+        ));
     }
     if let Some(m) = &cfg.admin.management
         && trusts_cloudflare(&m.real_ip.trusted)
@@ -301,7 +312,10 @@ pub struct Runtime {
     pub sites: Vec<Arc<Site>>,
     /// Every pool, named ones and those written inline in a site (`site:<id>`).
     pub pools: BTreeMap<String, Arc<Pool>>,
-    pub realip: RealIp,
+    /// The top-level `real_ip`, for hosts that match no site.
+    pub realip: Arc<RealIp>,
+    /// Every range the top-level `real_ip` or any site's trusts.
+    pub trusted_proxies: Vec<Cidr>,
     pub default_page: Option<Bytes>,
     /// Requests for hosts that match no site.
     pub default_metrics: SiteMetrics,
@@ -324,6 +338,14 @@ pub struct Runtime {
     /// SHA-256 of the configuration text this runtime was compiled from; all zero until the
     /// loader sets it (management matches it to a revision).
     pub config_sha256: [u8; 32],
+}
+
+impl Runtime {
+    /// Whether the top-level `real_ip` or any site's trusts this peer.
+    pub fn is_trusted_proxy(&self, ip: std::net::IpAddr) -> bool {
+        let ip = crate::realip::canonical(ip);
+        self.trusted_proxies.iter().any(|c| c.contains(ip))
+    }
 }
 
 pub struct Built {
@@ -355,6 +377,47 @@ fn normalize_host(h: &str) -> Result<String, String> {
 
 // The build's accumulators (pools, client trusts, watched files, TLS renewals) travel as
 // separate arguments, as everywhere else in this module.
+/// A site's effective `real_ip`: the top-level one, changed by `real_ip_header` or the
+/// site's own `real_ip:`.
+fn site_real_ip(sc: &SiteConfig, top: &Arc<RealIp>) -> Result<Arc<RealIp>, String> {
+    if let Some(h) = &sc.real_ip_header
+        && HeaderName::try_from(h.as_str()).is_err()
+    {
+        return Err(format!("invalid real_ip_header {h:?}"));
+    }
+    Ok(match (&sc.real_ip, &sc.real_ip_header) {
+        (None, None) => top.clone(),
+        (None, Some(h)) => Arc::new(top.with(Some(h), None, None)?),
+        (Some(SiteRealIp::Off), Some(_)) => {
+            return Err("real_ip_header has no effect with real_ip: false; remove one".into());
+        }
+        (Some(SiteRealIp::Off), None) => Arc::new(top.none()),
+        (
+            Some(SiteRealIp::Own {
+                header: Some(_), ..
+            }),
+            Some(_),
+        ) => {
+            return Err("real_ip_header and real_ip.header both name the header; keep one".into());
+        }
+        (
+            Some(SiteRealIp::Own {
+                header,
+                trusted,
+                recursive,
+            }),
+            short,
+        ) => Arc::new(
+            top.with(
+                header.as_deref().or(short.as_deref()),
+                trusted.as_deref(),
+                *recursive,
+            )
+            .map_err(|e| format!("real_ip: {e}"))?,
+        ),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_site(
     sc: &SiteConfig,
@@ -365,6 +428,7 @@ fn compile_site(
     trusts: &mut HashMap<String, Arc<ClientTrust>>,
     watched: &mut Vec<PathBuf>,
     swaps: &mut Vec<TlsSwap>,
+    realip: &Arc<RealIp>,
 ) -> Result<Site, String> {
     let d = &cfg.defaults;
     if !valid_id(&sc.id) {
@@ -410,11 +474,7 @@ fn compile_site(
             .map(|h| HeaderValue::try_from(h).map_err(|_| format!("invalid {what} {h:?}")))
             .transpose()
     };
-    let real_ip_header = sc
-        .real_ip_header
-        .as_deref()
-        .map(|h| HeaderName::try_from(h).map_err(|_| format!("invalid real_ip_header {h:?}")))
-        .transpose()?;
+    let realip = site_real_ip(sc, realip)?;
     // Sites sharing a CA file share one trust, loaded once per build.
     let mtls = match &sc.mtls {
         None => None,
@@ -450,7 +510,7 @@ fn compile_site(
         write_timeout: sc.write_timeout.unwrap_or(d.write_timeout).0,
         upgrade: sc.upgrade,
         upgrade_idle_timeout: sc.upgrade_idle_timeout.map_or(read_timeout, |t| t.0),
-        real_ip_header,
+        realip,
         compression: sc.compression.unwrap_or(d.compression),
         upstream_host: header("upstream_host", &sc.upstream_host)?,
         mtls,
@@ -507,6 +567,11 @@ pub fn build(
     let mut sites = Vec::new();
     let mut ids = HashSet::new();
     let mut trusts = HashMap::new();
+    let realip = Arc::new(RealIp::new(
+        &cfg.real_ip.header,
+        &cfg.real_ip.trusted,
+        cfg.real_ip.recursive,
+    )?);
     for sc in cfg.sites.iter().filter(|s| s.enabled) {
         if !ids.insert(sc.id.clone()) {
             return Err(format!("duplicate site id {:?}", sc.id));
@@ -521,6 +586,7 @@ pub fn build(
                 &mut trusts,
                 &mut watched,
                 &mut tls_swaps,
+                &realip,
             )
             .map_err(|e| format!("site {:?}: {e}", sc.id))?,
         );
@@ -591,12 +657,36 @@ pub fn build(
         }
     }
 
-    let realip = RealIp::new(
-        &cfg.real_ip.header,
-        &cfg.real_ip.trusted,
-        cfg.real_ip.recursive,
-    )?;
     cloudflare_warnings(cfg, &sites, &mut warnings);
+    // Trusting every address lets any client name its own; and since connection-level
+    // checks skip every peer some site trusts, it also turns CrowdSec's drops off for all.
+    let everyone = |r: &RealIp| r.trusted().iter().any(|c| c.prefix() == 0);
+    let mut open_to_all: Vec<String> = Vec::new();
+    if everyone(&realip) {
+        open_to_all.push("real_ip.trusted".into());
+    }
+    for site in &sites {
+        if !Arc::ptr_eq(&site.realip, &realip) && everyone(&site.realip) {
+            open_to_all.push(format!("site {:?} real_ip.trusted", site.id));
+        }
+    }
+    for what in open_to_all {
+        warnings.push(format!(
+            "{what} trusts every address (/0): any client can name its own address for \
+             ip_filter, limits, CrowdSec and the access log, and crowdsec.drop_connections \
+             drops nobody; list the proxies' addresses, unless only they can reach the listeners"
+        ));
+    }
+    // Peers some site believes: connection-level checks (CrowdSec drops) cannot know the
+    // site yet and leave these to the per-request judgement.
+    let mut trusted_proxies: Vec<Cidr> = realip.trusted().to_vec();
+    for site in &sites {
+        for c in site.realip.trusted() {
+            if !trusted_proxies.contains(c) {
+                trusted_proxies.push(*c);
+            }
+        }
+    }
     let default_page = match &cfg.default_site.page {
         Some(p) => {
             watched.push(PathBuf::from(p));
@@ -638,6 +728,7 @@ pub fn build(
             sites,
             pools,
             realip,
+            trusted_proxies,
             default_page,
             default_metrics: SiteMetrics::new("-", false),
             acme_webroot,
@@ -776,6 +867,189 @@ sites:
         let bad = parse("listen: { http: [\"127.0.0.1:0\"] }\nsites:\n  - { id: a, hosts: [a], upstream: nope }\n").unwrap();
         let err = build(&bad, None, None).err().unwrap();
         assert!(err.contains("unknown upstream"), "{err}");
+    }
+
+    #[test]
+    fn real_ip_per_site() {
+        let yaml = |sites: &str| {
+            format!(
+                "listen: {{ http: [\"127.0.0.1:0\"] }}\nreal_ip: {{ trusted: [10.0.0.0/8] }}\nsites:\n{sites}"
+            )
+        };
+        let cfg = parse(&yaml(concat!(
+            "  - { id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\" }\n",
+            "  - { id: b, hosts: [b.test], upstream: \"http://127.0.0.1:1\", real_ip: false }\n",
+            "  - { id: c, hosts: [c.test], upstream: \"http://127.0.0.1:1\",\n",
+            "      real_ip: { header: X-Forwarded-For, trusted: [192.0.2.0/24] } }\n",
+            "  - { id: d, hosts: [d.test], upstream: \"http://127.0.0.1:1\", real_ip_header: CF-Connecting-IP }\n",
+            "  - { id: e, hosts: [e.test], upstream: \"http://127.0.0.1:1\",\n",
+            "      real_ip: { recursive: false }, real_ip_header: X-Forwarded-For }\n",
+        )))
+        .unwrap();
+        let rt = build(&cfg, None, None).unwrap().runtime;
+        let site = |h: &str| rt.router.lookup(h).unwrap().clone();
+        let resolve = |h: &str, peer: &str, name: &str, value: &str| {
+            let mut m = http::HeaderMap::new();
+            m.insert(
+                http::HeaderName::try_from(name).unwrap(),
+                value.parse().unwrap(),
+            );
+            let r = &site(h).realip;
+            let (ip, trusted) = r.resolve(peer.parse().unwrap(), m.get_all(&r.header));
+            (ip.to_string(), trusted)
+        };
+        // a: the top-level real_ip, shared rather than copied.
+        assert!(Arc::ptr_eq(&site("a.test").realip, &rt.realip));
+        assert_eq!(
+            resolve("a.test", "10.1.1.1", "x-real-ip", "203.0.113.9"),
+            ("203.0.113.9".into(), true)
+        );
+        // b: no proxy is believed, not even the top-level ones.
+        assert_eq!(
+            resolve("b.test", "10.1.1.1", "x-real-ip", "203.0.113.9"),
+            ("10.1.1.1".into(), false)
+        );
+        // c: its own list and header replace the top-level ones.
+        assert_eq!(
+            resolve("c.test", "10.1.1.1", "x-forwarded-for", "203.0.113.9"),
+            ("10.1.1.1".into(), false)
+        );
+        assert_eq!(
+            resolve(
+                "c.test",
+                "192.0.2.5",
+                "x-forwarded-for",
+                "198.51.100.7, 192.0.2.6"
+            ),
+            ("198.51.100.7".into(), true)
+        );
+        // d: real_ip_header keeps the top-level list.
+        assert_eq!(site("d.test").realip.header.as_str(), "cf-connecting-ip");
+        assert_eq!(
+            resolve("d.test", "10.1.1.1", "cf-connecting-ip", "203.0.113.9"),
+            ("203.0.113.9".into(), true)
+        );
+        // e: real_ip_header with real_ip's other keys; not recursive takes the rightmost.
+        assert_eq!(
+            resolve(
+                "e.test",
+                "10.1.1.1",
+                "x-forwarded-for",
+                "203.0.113.9, 10.2.2.2"
+            ),
+            ("10.2.2.2".into(), true)
+        );
+        // Connection-level checks know every proxy some site trusts.
+        for (ip, want) in [
+            ("10.1.1.1", true),
+            ("192.0.2.5", true),
+            ("::ffff:192.0.2.5", true),
+            ("203.0.113.1", false),
+        ] {
+            assert_eq!(rt.is_trusted_proxy(ip.parse().unwrap()), want, "{ip}");
+        }
+
+        for (site, why) in [
+            ("real_ip: true", "real_ip: true is what a site does"),
+            ("real_ip: { nope: 1 }", "unknown field `nope`"),
+            (
+                "real_ip: false, real_ip_header: X-A",
+                "no effect with real_ip: false",
+            ),
+            (
+                "real_ip: { header: X-A }, real_ip_header: X-B",
+                "both name the header",
+            ),
+            ("real_ip: { trusted: [10.0.0.0/40] }", "real_ip: "),
+            ("real_ip_header: \"bad header\"", "invalid real_ip_header"),
+        ] {
+            let doc = yaml(&format!(
+                "  - {{ id: x, hosts: [x.test], upstream: \"http://127.0.0.1:1\", {site} }}\n"
+            ));
+            let err = match parse(&doc) {
+                Err(e) => e,
+                Ok(cfg) => build(&cfg, None, None).err().unwrap_or_default(),
+            };
+            assert!(err.contains(why), "{site}: {err}");
+        }
+    }
+
+    #[test]
+    fn trusting_every_address_is_reported() {
+        let warnings = |yaml: &str| build(&parse(yaml).unwrap(), None, None).unwrap().warnings;
+        let top = warnings(concat!(
+            "listen: { http: [\"127.0.0.1:0\"] }\nreal_ip: { trusted: [0.0.0.0/0] }\nsites:\n",
+            "  - { id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\" }\n",
+        ));
+        assert!(
+            top.iter()
+                .any(|w| w.starts_with("real_ip.trusted trusts every address")),
+            "{top:?}"
+        );
+        // Reported once for the top level, not again for each site that shares it.
+        assert_eq!(
+            top.iter()
+                .filter(|w| w.contains("trusts every address"))
+                .count(),
+            1,
+            "{top:?}"
+        );
+        let site = warnings(concat!(
+            "listen: { http: [\"127.0.0.1:0\"] }\nsites:\n",
+            "  - { id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\", real_ip: { trusted: [\"::/0\"] } }\n",
+            "  - { id: b, hosts: [b.test], upstream: \"http://127.0.0.1:1\" }\n",
+        ));
+        assert!(
+            site.iter()
+                .any(|w| w.starts_with(r#"site "a" real_ip.trusted trusts every address"#)),
+            "{site:?}"
+        );
+        assert!(!site.iter().any(|w| w.contains("\"b\"")), "{site:?}");
+        let fine = warnings(concat!(
+            "listen: { http: [\"127.0.0.1:0\"] }\nreal_ip: { trusted: [10.0.0.0/8] }\nsites:\n",
+            "  - { id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\" }\n",
+        ));
+        assert!(
+            !fine.iter().any(|w| w.contains("every address")),
+            "{fine:?}"
+        );
+    }
+
+    #[test]
+    fn cloudflare_trust_is_judged_per_site() {
+        let cfg = parse(concat!(
+            "listen: { http: [\"127.0.0.1:0\"] }\n",
+            "real_ip: { trusted: [cloudflare], header: CF-Connecting-IP }\n",
+            "sites:\n",
+            "  - { id: proxied, hosts: [p.test], upstream: \"http://127.0.0.1:1\" }\n",
+            "  - { id: direct, hosts: [d.test], upstream: \"http://127.0.0.1:1\", real_ip: false }\n",
+            "  - { id: lan, hosts: [l.test], upstream: \"http://127.0.0.1:1\", real_ip: { trusted: [10.0.0.0/8] } }\n",
+        ))
+        .unwrap();
+        let w = build(&cfg, None, None).unwrap().warnings;
+        let all = w
+            .iter()
+            .find(|w| w.starts_with("real_ip.trusted includes cloudflare"))
+            .unwrap_or_else(|| panic!("{w:?}"));
+        assert!(all.contains(r#"sites "proxied" with"#), "{all}");
+        assert!(all.contains("real_ip: false"), "{all}");
+        // A site that trusts Cloudflare by itself is reported even when the top level does not.
+        let cfg = parse(concat!(
+            "listen: { http: [\"127.0.0.1:0\"] }\n",
+            "sites:\n",
+            "  - { id: own, hosts: [o.test], upstream: \"http://127.0.0.1:1\", real_ip: { trusted: [cloudflare] } }\n",
+            "  - { id: plain, hosts: [n.test], upstream: \"http://127.0.0.1:1\" }\n",
+        ))
+        .unwrap();
+        let w = build(&cfg, None, None).unwrap().warnings;
+        assert!(w.iter().any(|w| w.contains(r#"sites "own" with"#)), "{w:?}");
+        assert!(
+            w.iter().any(|w| w.starts_with(
+                r#"site "own": real_ip.trusted includes cloudflare but the site reads X-Real-IP"#
+            )),
+            "{w:?}"
+        );
+        assert!(!w.iter().any(|w| w.contains("\"plain\"")), "{w:?}");
     }
 
     #[test]
