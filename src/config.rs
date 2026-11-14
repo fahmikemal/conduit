@@ -40,6 +40,10 @@ pub struct Config {
     /// The response cache shared by sites with `cache:`.
     #[serde(default, deserialize_with = "or_default")]
     pub cache: CacheSection,
+    /// DNS servers for backend host names, instead of the system resolver (nginx's
+    /// `resolver`).
+    #[serde(default)]
+    pub resolver: Option<ResolverSection>,
     /// Named backend pools that sites refer to by name.
     #[serde(default, deserialize_with = "or_default")]
     pub upstreams: BTreeMap<String, PoolConfig>,
@@ -1822,6 +1826,29 @@ pub struct PoolConfig {
     pub client_cert: Option<String>,
     #[serde(default)]
     pub client_key: Option<String>,
+    /// Resolve the backends' host names again this often, adding addresses that appear and
+    /// dropping those that are gone (containers whose address changes on restart). Unset:
+    /// names are resolved when the configuration loads.
+    #[serde(default)]
+    pub resolve_interval: Option<Dur>,
+}
+
+/// `resolver:` DNS servers asked for backend host names.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResolverSection {
+    /// `ip` or `ip:port` (port 53 by default), asked in order.
+    pub addresses: Vec<String>,
+    /// How long one server gets to answer one question.
+    #[serde(default = "resolver_timeout")]
+    pub timeout: Dur,
+    /// Ask for IPv6 addresses (AAAA) besides IPv4 (A).
+    #[serde(default = "yes")]
+    pub ipv6: bool,
+}
+
+fn resolver_timeout() -> Dur {
+    Dur(Duration::from_secs(2))
 }
 
 impl PoolConfig {
@@ -1840,6 +1867,7 @@ impl PoolConfig {
             ca: None,
             client_cert: None,
             client_key: None,
+            resolve_interval: None,
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod config;
 #[cfg(feature = "console")]
 pub mod console;
 pub mod crowdsec;
+pub mod dns;
 pub mod exploits;
 pub mod files;
 #[doc(hidden)]

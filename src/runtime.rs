@@ -22,7 +22,7 @@ use crate::metrics::SiteMetrics;
 use crate::plugin::Chain;
 use crate::realip::{Cidr, RealIp};
 use crate::tls::{CertKey, CertStore, ClientTrust};
-use crate::upstream::{Pool, TlsSwap};
+use crate::upstream::{BuildEnv, Pool, TlsSwap};
 
 pub struct Site {
     pub id: Arc<str>,
@@ -430,7 +430,7 @@ fn compile_site(
     crowdsec: Option<&Arc<crowdsec::Plan>>,
     trusts: &mut HashMap<String, Arc<ClientTrust>>,
     watched: &mut Vec<PathBuf>,
-    swaps: &mut Vec<TlsSwap>,
+    env: &mut BuildEnv<'_>,
     realip: &Arc<RealIp>,
 ) -> Result<Site, String> {
     let d = &cfg.defaults;
@@ -449,7 +449,7 @@ fn compile_site(
             .ok_or_else(|| format!("unknown upstream {n:?}")),
         UpstreamRef::Inline(pc) => {
             let old = prev.and_then(|p| p.pools.get(&name));
-            let pool = Pool::build(&name, pc, old, swaps).map_err(|e| format!("upstream: {e}"))?;
+            let pool = Pool::build(&name, pc, old, env).map_err(|e| format!("upstream: {e}"))?;
             pools.insert(name, pool.clone());
             Ok(pool)
         }
@@ -548,6 +548,13 @@ pub fn build(
 
     let mut pools = BTreeMap::new();
     let mut tls_swaps = Vec::new();
+    let resolver = Arc::new(crate::dns::Resolver::from_config(cfg.resolver.as_ref())?);
+    let mut pool_warnings = Vec::new();
+    let mut env = BuildEnv {
+        resolver: &resolver,
+        swaps: &mut tls_swaps,
+        warnings: &mut pool_warnings,
+    };
     for (name, pc) in &cfg.upstreams {
         if !valid_id(name) {
             return Err(format!(
@@ -555,8 +562,8 @@ pub fn build(
             ));
         }
         let old = prev.and_then(|p| p.pools.get(name));
-        let pool = Pool::build(name, pc, old, &mut tls_swaps)
-            .map_err(|e| format!("upstream {name:?}: {e}"))?;
+        let pool =
+            Pool::build(name, pc, old, &mut env).map_err(|e| format!("upstream {name:?}: {e}"))?;
         pools.insert(name.clone(), pool);
     }
 
@@ -589,7 +596,7 @@ pub fn build(
                 crowdsec.as_ref(),
                 &mut trusts,
                 &mut watched,
-                &mut tls_swaps,
+                &mut env,
                 &realip,
             )
             .map_err(|e| format!("site {:?}: {e}", sc.id))?,
@@ -730,6 +737,8 @@ pub fn build(
         ServerHeader::Value(v) => Some(server_header(v)?),
     };
 
+    // Names of resolve_interval pools that do not resolve now.
+    warnings.append(&mut pool_warnings);
     Ok(Built {
         runtime: Runtime {
             router: Router { exact, wildcard },

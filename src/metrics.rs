@@ -81,6 +81,12 @@ lazy!(BACKEND_IN_FLIGHT: IntGaugeVec = register_int_gauge_vec!(
     "Requests currently using a backend",
     &["pool", "backend"]
 ));
+lazy!(UPSTREAM_RESOLVE: IntCounterVec = register_int_counter_vec!(
+    "conduit_upstream_resolutions_total",
+    "resolve_interval refreshes per pool that changed the backends (changed) or met a name \
+     that did not resolve (failed)",
+    &["pool", "outcome"]
+));
 lazy!(RETRIES: IntCounterVec = register_int_counter_vec!(
     "conduit_upstream_retries_total",
     "Requests sent to another backend after a connect failure",
@@ -308,7 +314,7 @@ pub fn render(rt: &Runtime, certs: &CertStore) -> Vec<u8> {
     BACKEND_IN_FLIGHT.reset();
     for pool in rt.pools.values() {
         for b in pool.status() {
-            let labels = [&*pool.name, b.label];
+            let labels = [&*pool.name, &*b.label];
             BACKEND_UP
                 .with_label_values(&labels)
                 .set(i64::from(b.healthy));

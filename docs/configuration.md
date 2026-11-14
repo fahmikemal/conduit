@@ -539,6 +539,30 @@ they say so ([section 10](#10-response-cache)).
 | `max_object_size` | `8m` | Larger responses are passed through without being stored. `0`: unlimited. |
 | `lock_timeout` | `5s` | How long requests for something being fetched wait for that fetch instead of all going upstream at once. Read at start only. |
 
+### `resolver`
+
+DNS servers asked for backend host names, as nginx's `resolver`. Unset, names go to the
+system resolver (getaddrinfo: `/etc/hosts`, then the system's DNS configuration).
+
+```yaml
+resolver:
+  addresses: [10.89.0.1]     # podman's aardvark-dns on the network's gateway; Docker: 127.0.0.11
+  timeout: 2s
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `addresses` | required | `ip` or `ip:port` (port 53 by default), asked in order: a server that times out, fails (SERVFAIL) or refuses is passed over for the next. |
+| `timeout` | `2s` | How long one server gets to answer one question. 10ms to 30s. |
+| `ipv6` | `true` | Ask for AAAA records besides A. `false` for networks without IPv6. |
+
+conduit asks for A (and AAAA) records over UDP, repeats a truncated answer over TCP, and
+follows CNAME records within an answer. Names are asked as written: no search domains and no
+`/etc/hosts`, so write the name the server answers (a container name for aardvark and
+Docker, or a full name). Answers are checked against the question (id, name and type).
+Record TTLs are not used: a pool's [`resolve_interval`](#backends-and-dns) says how often it
+asks. The resolver applies at load and reload too, so every backend name goes to it.
+
 ## 4. Upstream pools
 
 A pool is a set of interchangeable backends. Pools are defined by name under `upstreams:`
@@ -578,6 +602,7 @@ from 1); these names appear in `/status`, metrics and logs.
 | `balance` | `round_robin` | `round_robin`, `random`, `least_conn` or `hash`. |
 | `hash_key` | `client_ip` with `hash` | What `balance: hash` hashes; only allowed with `hash`. |
 | `retries` | `1` | Further backends tried when connecting fails. |
+| `resolve_interval` | unset | Resolve the backends' host names again this often (1s to 24h). See [Backends and DNS](#backends-and-dns). |
 | `passive` | `{ failures: 3, eject: 30s }` | Ejection after errors on live traffic. `failures: 0` turns it off. |
 | `health_check` | unset (off) | Active probes. |
 | `verify_tls` | `true` | Verify the certificates (chain and name) of `https://` backends. |
@@ -607,15 +632,47 @@ upstreams:
 
 ### Backends and DNS
 
-Host names are resolved when the configuration loads (at start and on each reload), not per
-request. Every address a name resolves to becomes a backend of its own, with the weight of
-the entry. Validation:
+Host names are resolved when the configuration loads (at start and on each reload), with the
+system resolver or [`resolver`](#resolver), not per request. Every address a name resolves to
+becomes a backend of its own, with the weight of the entry. Validation:
 
 - the URL must start with `http://`, `https://` or `h2c://` and have no path (a trailing `/` is
   allowed);
 - `weight` must be at least 1;
 - the same address must not appear twice in a pool (also when two names resolve to it);
 - a name that does not resolve is an error, and the reload keeps the running configuration.
+
+With `resolve_interval`, a pool resolves its names again on that interval, as nginx's
+`server app:8080 resolve;` does, for backends whose address changes: a container that gets a
+new address when it restarts (podman, Docker, Kubernetes headless services), a service
+behind DNS-based failover.
+
+```yaml
+resolver: { addresses: [10.89.0.1] }
+upstreams:
+  app:
+    backends: ["http://app:8080"]    # the container's name on its podman network
+    resolve_interval: 5s
+```
+
+- An address that appears becomes a backend; one that is gone leaves (requests already on it
+  finish). A backend whose address stays keeps its state: active health, passive ejection,
+  requests in flight, counters. `balance: hash` rebuilds its ring.
+- A name that does not resolve, or a DNS server that does not answer, keeps the addresses the
+  name had; the error is logged once (and again when it changes), shown in `/status`
+  (`resolve.error`) and counted in `conduit_upstream_resolutions_total{outcome="failed"}`.
+- At load such a name is a warning instead of an error, so conduit starts and reloads while a
+  container is down; the pool has no backend for it until the name resolves (requests get 502
+  meanwhile, and `conduit check` says `no address yet`).
+- Two names resolving to one address make one backend (with the first name's weight).
+- A reload that leaves the pool's definition unchanged keeps it as it is, addresses included;
+  a changed definition resolves afresh.
+- Every backend an IP address: `resolve_interval` is refused, it would do nothing.
+
+After a container moves, requests reach its new address within one interval; until then the
+old address fails to connect, and retries and passive ejection move requests to the pool's
+other backends if it has any. The `conduit_backend_*` series of an address the pool left are
+removed.
 
 Upstream requests use HTTP/1.1 over pooled keep-alive connections by default. HTTP/2 can be
 selected per named or inline pool, independently of the protocol the client uses:
@@ -2014,6 +2071,7 @@ Metrics:
 | `conduit_backend_ejected` | `pool`, `backend` | 1 while passively ejected |
 | `conduit_backend_requests_in_flight` | `pool`, `backend` | |
 | `conduit_upstream_retries_total` | `pool` | |
+| `conduit_upstream_resolutions_total` | `pool`, `outcome` | `resolve_interval` refreshes that changed the backends (`changed`) or met a name that did not resolve (`failed`) |
 | `conduit_upstream_reuse_lost_total` | | idle upstream connections that could not be reused |
 | `conduit_limit_refused_total` | `site`, `limit` | `rate_limit` or `concurrency` |
 | `conduit_auth_requests_total` | `site`, `plugin`, `result` | `allow`, `deny`, `error` |
@@ -2049,6 +2107,8 @@ Metrics:
 | `add_header Strict-Transport-Security ...` | `hsts:` |
 | `proxy_pass http://127.0.0.1:3000;` | `upstream: http://127.0.0.1:3000` |
 | `upstream { server ...; }` | `upstreams:` pools |
+| `resolver 127.0.0.11 valid=5s;` | `resolver: { addresses: [127.0.0.11] }` and `resolve_interval: 5s` on the pool |
+| `server app:8080 resolve;` | `resolve_interval` on the pool |
 | `least_conn;`, `hash $remote_addr consistent;` | `balance: least_conn`, `balance: hash` |
 | `location` blocks | `rules` (first match in written order) |
 | `proxy_pass http://up/;` in `location /api/` | `proxy: { upstream: up, strip_prefix: /api }` |

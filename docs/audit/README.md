@@ -28,6 +28,7 @@ Pingora yang diuji. Putaran pembaruan Markdown tidak mengubah implementasi aplik
 
 | Dokumen | Cakupan |
 |---|---|
+| [RESOLVE_INTERVAL_VALIDATION.md](RESOLVE_INTERVAL_VALIDATION.md) | Resolusi ulang DNS backend per pool (`resolve_interval`) dan `resolver` stub opsional: Pingora belum punya DNS discovery, desain, test unit/e2e, 10 mutation check, uji nyata podman aardvark-dns (container dibuat ulang dengan IP baru, 1 request gagal di jeda, IP baru dilayani 1,7 detik sesudah start). Soak belum. |
 | [NGINX_PARITY_VALIDATION.md](NGINX_PARITY_VALIDATION.md) | Empat celah terhadap nginx yang dibuktikan di gateway: SSE tertahan oleh kompresi (kini flush per chunk dan SSE tidak dikompresi), `forwarded_for: replace`, `server.client_header_timeout`, dan 444 yang menutup koneksi. Dua patch Pingora baru, test dan mutation check. Soak belum. |
 | [SOAK_RELEASE_20261113.md](SOAK_RELEASE_20261113.md) | Soak 24 jam Krynox dari release `6aa3fc8` (`8ce9361f`: P1–P3, fitur jaringan, perbaikan retensi, `real_ip` per site, `headers` dengan `match`): 82.070.084 request, 0 kegagalan di luar gangguan terjadwal, 18 dari 18 check lulus. Harness tidak menguji fitur-fitur baru itu sendiri. |
 | [SOAK_MANAGEMENT_20261112.md](SOAK_MANAGEMENT_20261112.md) | Soak 24 jam Krynox dengan management (build `dff5ea1`): 82.070.124 request, 0 kegagalan di luar gangguan terjadwal, 17 dari 18 check lulus. Check "management storage bounded" gagal karena bug retensi revisi; bug itu sudah diperbaiki sesudahnya. |

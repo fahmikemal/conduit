@@ -5,11 +5,16 @@
 //! request path: requests in flight (for `least_conn`), consecutive errors seen on live
 //! traffic (passive ejection) and its Prometheus handles. A pool whose definition did not
 //! change is carried over by a reload together with all of that state.
+//!
+//! Backend host names are resolved when the configuration loads, and again every
+//! `resolve_interval` for pools that set one: addresses that appear become backends,
+//! addresses that are gone leave, and a backend whose address stays keeps its state.
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -21,9 +26,10 @@ use log::{info, warn};
 use pingora::connectors::TransportConnector;
 use pingora::connectors::http::Connector as HttpConnector;
 use pingora::http::RequestHeader;
+use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::health_check::HealthCheck;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
-use pingora::lb::{Backend, Backends, LoadBalancer, discovery};
+use pingora::lb::{Backend, Backends, LoadBalancer};
 use pingora::protocols::tls::CaType;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -33,6 +39,7 @@ use pingora::{Error, ErrorType, Result};
 use prometheus::IntCounter;
 
 use crate::config::{Balance, HealthCheckConfig, PoolConfig, ProbeType, UpstreamHttpVersion};
+use crate::dns::Resolver;
 use crate::metrics;
 use crate::proxy::Shared;
 
@@ -289,6 +296,9 @@ impl HashKey {
 trait Select: Send + Sync {
     fn pick(&self, key: &[u8], accept: &dyn Fn(&Backend, bool) -> bool) -> Option<Backend>;
     fn backends(&self) -> &Backends;
+    /// Take the membership the pool's discovery now holds: Pingora keeps the health of
+    /// backends that stay and rebuilds the selection (the hash ring for `balance: hash`).
+    fn refresh(&self) -> Result<(), String>;
 }
 
 impl<S> Select for LoadBalancer<S>
@@ -303,16 +313,73 @@ where
     fn backends(&self) -> &Backends {
         LoadBalancer::backends(self)
     }
+
+    fn refresh(&self) -> Result<(), String> {
+        // The pool's discovery hands over a set it already holds, without awaiting.
+        self.update()
+            .now_or_never()
+            .ok_or("backend discovery did not complete")?
+            .map_err(|e| format!("backend discovery: {e}"))
+    }
 }
 
+/// The backend set the pool hands Pingora's load balancer, replaced when names resolve to
+/// other addresses.
+struct SharedDiscovery(Arc<ArcSwap<BTreeSet<Backend>>>);
+
+#[async_trait]
+impl ServiceDiscovery for SharedDiscovery {
+    async fn discover(&self) -> Result<(BTreeSet<Backend>, HashMap<u64, bool>)> {
+        Ok((BTreeSet::clone(&self.0.load()), HashMap::new()))
+    }
+}
+
+#[derive(Clone)]
 struct Member {
     backend: Backend,
     target: Arc<Target>,
 }
 
+/// A pool's current backends: sorted by address, with the resolution they came from.
+struct Members {
+    list: Vec<Member>,
+    resolved: Vec<Resolved>,
+}
+
+impl Members {
+    fn find(&self, addr: &SocketAddr) -> Option<&Member> {
+        self.list
+            .binary_search_by(|m| m.target.addr.cmp(addr))
+            .ok()
+            .map(|i| &self.list[i])
+    }
+}
+
+/// How a pool with `resolve_interval` refreshes its addresses.
+struct Dynamic {
+    interval: Duration,
+    specs: Vec<Spec>,
+    resolver: Arc<Resolver>,
+    next: AtomicU64,
+    running: AtomicBool,
+    /// When names last resolved without an error (ms on [`now_ms`]'s clock; 0: never).
+    last_ok: AtomicU64,
+    last_error: Mutex<Option<String>>,
+    changes: IntCounter,
+    failures: IntCounter,
+}
+
+/// The `resolve_interval` side of `/status`.
+pub struct ResolveStatus {
+    pub interval: Duration,
+    /// Milliseconds since names last resolved without an error; `None`: not yet.
+    pub ok_ms_ago: Option<u64>,
+    pub last_error: Option<String>,
+}
+
 /// State of one backend, for `/status` and metrics.
-pub struct MemberStatus<'a> {
-    pub label: &'a str,
+pub struct MemberStatus {
+    pub label: Arc<str>,
     pub weight: usize,
     pub healthy: bool,
     pub ejected: bool,
@@ -340,8 +407,12 @@ pub struct Pool {
     pub balance: Balance,
     hash_key: HashKey,
     lb: Box<dyn Select>,
-    /// Sorted by address.
-    members: Vec<Member>,
+    /// What the load balancer selects from; replaced as a whole when addresses change.
+    membership: Arc<ArcSwap<BTreeSet<Backend>>>,
+    members: Arc<ArcSwap<Members>>,
+    dynamic: Option<Dynamic>,
+    verify_tls: bool,
+    http2_max_streams: usize,
     pub retries: usize,
     passive_failures: u32,
     passive_eject: Duration,
@@ -367,13 +438,30 @@ struct Resolved {
     host: String,
     sni: String,
     http_version: UpstreamHttpVersion,
+    /// Index of the backend URL in the pool definition.
+    spec: usize,
 }
 
-fn resolve(cfg: &PoolConfig) -> Result<Vec<Resolved>, String> {
+/// One backend URL, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Spec {
+    url: String,
+    weight: usize,
+    tls: bool,
+    http_version: UpstreamHttpVersion,
+    /// Without brackets for IPv6.
+    host: String,
+    port: u16,
+    sni: String,
+    /// The host is an IP address: no lookup.
+    literal: Option<IpAddr>,
+}
+
+fn specs(cfg: &PoolConfig) -> Result<Vec<Spec>, String> {
     if cfg.backends.is_empty() {
         return Err("no backends".into());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(cfg.backends.len());
     for b in &cfg.backends {
         let url = b.url.as_str();
         if b.weight == 0 {
@@ -406,45 +494,100 @@ fn resolve(cfg: &PoolConfig) -> Result<Vec<Resolved>, String> {
         if authority.is_empty() || authority.contains('/') {
             return Err(format!("backend {url:?} must be scheme://host[:port]"));
         }
-        let has_port = authority
+        let explicit = authority
             .rsplit_once(':')
-            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-            && !authority.ends_with(']');
-        let with_port = if has_port {
-            authority.to_string()
-        } else {
-            format!("{authority}:{}", if tls { 443 } else { 80 })
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h, p)))
+            .filter(|_| !authority.ends_with(']'));
+        let (host, port) = match explicit {
+            Some((h, p)) => (h, p),
+            None => (authority, if tls { 443 } else { 80 }),
         };
-        let host = with_port
-            .rsplit_once(':')
-            .map_or(authority, |(h, _)| h)
+        let host = host
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        // Names are resolved when the configuration is (re)loaded, not per request.
-        let addrs: Vec<SocketAddr> = with_port
-            .to_socket_addrs()
-            .map_err(|e| format!("cannot resolve backend {url:?}: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("backend {url:?} resolved to no address"));
+        if host.is_empty() {
+            return Err(format!("backend {url:?} must be scheme://host[:port]"));
         }
         let sni = if tls {
             cfg.sni.clone().unwrap_or_else(|| host.clone())
         } else {
             String::new()
         };
+        out.push(Spec {
+            url: url.to_string(),
+            weight: b.weight,
+            tls,
+            http_version,
+            literal: host.parse::<IpAddr>().ok(),
+            host,
+            port,
+            sni,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolve every backend URL.
+///
+/// Strict (a pool without `resolve_interval`, at load): a name that does not resolve and an
+/// address listed twice are errors. Lenient (`resolve_interval`): a name that does not
+/// resolve keeps the addresses it had in `prev` (none at first), a repeated address is
+/// skipped, and each such event is described in `notes`.
+fn resolve_specs(
+    specs: &[Spec],
+    resolver: &Resolver,
+    lenient: Option<&[Resolved]>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<Resolved>, String> {
+    let mut out: Vec<Resolved> = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        let addrs = match spec.literal {
+            Some(ip) => Ok(vec![SocketAddr::new(ip, spec.port)]),
+            None => resolver.lookup(&spec.host, spec.port),
+        };
+        let addrs = match (addrs, lenient) {
+            (Ok(a), _) => a,
+            (Err(e), None) => {
+                return Err(format!("cannot resolve backend {:?}: {e}", spec.url));
+            }
+            (Err(e), Some(prev)) => {
+                let kept: Vec<SocketAddr> = prev
+                    .iter()
+                    .filter(|r| r.spec == i)
+                    .map(|r| r.addr)
+                    .collect();
+                notes.push(if kept.is_empty() {
+                    format!("backend {:?} does not resolve yet ({e})", spec.url)
+                } else {
+                    format!(
+                        "backend {:?} did not resolve ({e}); keeping {}",
+                        spec.url,
+                        join(&kept)
+                    )
+                });
+                kept
+            }
+        };
         for addr in addrs {
-            if out.iter().any(|r: &Resolved| r.addr == addr) {
-                return Err(format!("backend address {addr} is listed twice"));
+            if out.iter().any(|r| r.addr == addr) {
+                if lenient.is_none() {
+                    return Err(format!("backend address {addr} is listed twice"));
+                }
+                notes.push(format!(
+                    "backend {:?}: address {addr} is already a backend of this pool",
+                    spec.url
+                ));
+                continue;
             }
             out.push(Resolved {
                 addr,
-                weight: b.weight,
-                tls,
-                host: host.clone(),
-                sni: sni.clone(),
-                http_version,
+                weight: spec.weight,
+                tls: spec.tls,
+                host: spec.host.clone(),
+                sni: spec.sni.clone(),
+                http_version: spec.http_version,
+                spec: i,
             });
         }
     }
@@ -452,24 +595,60 @@ fn resolve(cfg: &PoolConfig) -> Result<Vec<Resolved>, String> {
     Ok(out)
 }
 
+/// Strict resolution with the system resolver (tests).
+#[cfg(test)]
+fn resolve(cfg: &PoolConfig) -> Result<Vec<Resolved>, String> {
+    resolve_specs(&specs(cfg)?, &Resolver::System, None, &mut Vec::new())
+}
+
+fn join(addrs: &[SocketAddr]) -> String {
+    let v: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+    if v.is_empty() {
+        "none".into()
+    } else {
+        v.join(", ")
+    }
+}
+
+/// What building a pool needs from the configuration around it.
+pub struct BuildEnv<'a> {
+    pub resolver: &'a Arc<Resolver>,
+    /// TLS identities of carried-over pools, applied on publish ([`TlsSwap::apply`]).
+    pub swaps: &'a mut Vec<TlsSwap>,
+    /// Shown by `conduit check` and logged by a reload.
+    pub warnings: &'a mut Vec<String>,
+}
+
 impl Pool {
-    /// Build a pool, or return `prev` when its definition (after DNS) is unchanged so health
-    /// and ejection state carry over.
+    /// Build a pool, or return `prev` when its definition is unchanged so health and
+    /// ejection state carry over. For a pool without `resolve_interval` the definition
+    /// includes the addresses its names resolve to now; with it, the names themselves (the
+    /// carried pool keeps refreshing them).
     ///
-    /// A renewed client certificate or CA for a carried-over pool goes into `swaps` rather
-    /// than into the pool: it takes effect when the runtime is published
+    /// A renewed client certificate or CA for a carried-over pool goes into `env.swaps`
+    /// rather than into the pool: it takes effect when the runtime is published
     /// ([`TlsSwap::apply`]), so a configuration that is only validated, or a reload that
     /// fails later, changes nothing.
     pub fn build(
         name: &str,
         cfg: &PoolConfig,
         prev: Option<&Arc<Pool>>,
-        swaps: &mut Vec<TlsSwap>,
+        env: &mut BuildEnv<'_>,
     ) -> Result<Arc<Pool>, String> {
         if cfg.http2_max_streams == 0 || cfg.http2_max_streams > u32::MAX as usize {
             return Err("http2_max_streams must be between 1 and 4294967295".into());
         }
-        let resolved = resolve(cfg)?;
+        let specs = specs(cfg)?;
+        if let Some(i) = cfg.resolve_interval {
+            if i.0 < Duration::from_secs(1) || i.0 > Duration::from_secs(86400) {
+                return Err("resolve_interval must be between 1s and 24h".into());
+            }
+            if specs.iter().all(|s| s.literal.is_some()) {
+                return Err(
+                    "resolve_interval has no effect: every backend is an IP address".into(),
+                );
+            }
+        }
         let hash_key = HashKey::parse(cfg.hash_key.as_deref(), cfg.balance)?;
         if let Some(hc) = &cfg.health_check {
             if hc.rise == 0 || hc.fall == 0 {
@@ -482,7 +661,7 @@ impl Pool {
                 ));
             }
         }
-        let tls_backends = resolved.iter().any(|r| r.tls);
+        let tls_backends = specs.iter().any(|r| r.tls);
         if !tls_backends
             && let Some(k) = [
                 ("ca", cfg.ca.is_some()),
@@ -501,10 +680,29 @@ impl Pool {
         }
         let mut tls_files = Vec::new();
         let identity = TlsIdentity::load(cfg, &mut tls_files)?;
+        let dynamic = cfg.resolve_interval.map(|i| i.0);
+        // Resolve first: a carried pool with resolve_interval still reports names that do
+        // not resolve now, and a pool without it changes with its addresses.
+        let mut notes = Vec::new();
+        let resolved = match dynamic {
+            None => resolve_specs(&specs, env.resolver, None, &mut notes)?,
+            Some(_) => {
+                let live = prev.map(|p| p.members.load_full());
+                let prior = live.as_ref().map(|m| m.resolved.as_slice()).unwrap_or(&[]);
+                resolve_specs(&specs, env.resolver, Some(prior), &mut notes)?
+            }
+        };
+        let first_error = (!notes.is_empty()).then(|| notes.join("; "));
+        env.warnings
+            .extend(notes.into_iter().map(|n| format!("upstream {name}: {n}")));
         // The files' names are part of the definition, their contents are not: a renewed
         // certificate is swapped into the pool, which keeps its health state.
+        let what = match dynamic {
+            None => format!("{resolved:?}"),
+            Some(i) => format!("{specs:?}|every {i:?}|{:?}", env.resolver),
+        };
         let signature = format!(
-            "{resolved:?}|{:?}|{hash_key:?}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}",
+            "{what}|{:?}|{hash_key:?}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}",
             cfg.balance,
             cfg.health_check,
             cfg.passive,
@@ -518,7 +716,7 @@ impl Pool {
         if let Some(p) = prev
             && p.signature == signature
         {
-            swaps.push(TlsSwap {
+            env.swaps.push(TlsSwap {
                 pool: p.name.clone(),
                 live: p.tls_identity.clone(),
                 next: Arc::new(identity),
@@ -528,35 +726,28 @@ impl Pool {
         let tls_identity = Arc::new(ArcSwap::from_pointee(identity));
 
         let name: Arc<str> = Arc::from(name);
-        let mut members = Vec::with_capacity(resolved.len());
+        let mut list = Vec::with_capacity(resolved.len());
         for r in &resolved {
-            let label: Arc<str> = Arc::from(r.addr.to_string());
-            let target = Arc::new(Target {
-                addr: r.addr,
-                tls: r.tls,
-                sni: r.sni.clone(),
-                verify: cfg.verify_tls,
-                http_version: r.http_version,
-                http2_max_streams: cfg.http2_max_streams,
-                weight: r.weight,
-                tls_identity: tls_identity.clone(),
-                host: r.host.clone(),
-                in_flight: AtomicUsize::new(0),
-                consecutive_errors: AtomicU32::new(0),
-                ejected_until: AtomicU64::new(0),
-                requests: metrics::BACKEND_REQUESTS.with_label_values(&[&*name, &*label]),
-                failures: metrics::BACKEND_FAILURES.with_label_values(&[&*name, &*label]),
-                label,
-            });
-            let backend = Backend::new_with_weight(&r.addr.to_string(), r.weight)
-                .map_err(|e| format!("backend {}: {e}", r.addr))?;
-            members.push(Member { backend, target });
+            list.push(new_member(
+                &name,
+                r,
+                cfg.verify_tls,
+                cfg.http2_max_streams,
+                &tls_identity,
+            )?);
         }
-
-        let set = members.iter().map(|m| m.backend.clone()).collect();
-        let mut backends = Backends::new(discovery::Static::new(set));
+        let members = Arc::new(ArcSwap::from_pointee(Members { list, resolved }));
+        let membership = Arc::new(ArcSwap::from_pointee(
+            members
+                .load()
+                .list
+                .iter()
+                .map(|m| m.backend.clone())
+                .collect::<BTreeSet<_>>(),
+        ));
+        let mut backends = Backends::new(Box::new(SharedDiscovery(membership.clone())));
         if let Some(hc) = &cfg.health_check {
-            backends.set_health_check(Box::new(Probe::new(&name, hc, &members)));
+            backends.set_health_check(Box::new(Probe::new(&name, hc, members.clone())));
         }
         let lb: Box<dyn Select> = match cfg.balance {
             Balance::RoundRobin | Balance::LeastConn => {
@@ -565,6 +756,17 @@ impl Pool {
             Balance::Random => Box::new(load_balancer::<Random>(backends)?),
             Balance::Hash => Box::new(load_balancer::<Consistent>(backends)?),
         };
+        let dynamic = dynamic.map(|interval| Dynamic {
+            interval,
+            specs,
+            resolver: env.resolver.clone(),
+            next: AtomicU64::new(now_ms() + interval.as_millis() as u64),
+            running: AtomicBool::new(false),
+            last_ok: AtomicU64::new(if first_error.is_none() { now_ms() } else { 0 }),
+            last_error: Mutex::new(first_error),
+            changes: metrics::UPSTREAM_RESOLVE.with_label_values(&[&*name, "changed"]),
+            failures: metrics::UPSTREAM_RESOLVE.with_label_values(&[&*name, "failed"]),
+        });
 
         Ok(Arc::new(Pool {
             retries_total: metrics::RETRIES.with_label_values(&[&*name]),
@@ -572,7 +774,11 @@ impl Pool {
             balance: cfg.balance,
             hash_key,
             lb,
+            membership,
             members,
+            dynamic,
+            verify_tls: cfg.verify_tls,
+            http2_max_streams: cfg.http2_max_streams,
             retries: cfg.retries,
             passive_failures: cfg.passive.failures,
             passive_eject: cfg.passive.eject.0,
@@ -592,16 +798,133 @@ impl Pool {
         }))
     }
 
-    pub fn len(&self) -> usize {
-        self.members.len()
+    /// Start resolving the backends' names again if it is due and not running.
+    fn resolve_if_due(self: &Arc<Self>) {
+        let Some(d) = &self.dynamic else { return };
+        let now = now_ms();
+        if now < d.next.load(Relaxed) || d.running.swap(true, Relaxed) {
+            return;
+        }
+        d.next.store(now + d.interval.as_millis() as u64, Relaxed);
+        let pool = self.clone();
+        tokio::spawn(async move {
+            let job = pool.clone();
+            // Lookups block (getaddrinfo, or the stub resolver's sockets).
+            let result = tokio::task::spawn_blocking(move || job.resolve_now()).await;
+            if let Ok(Some((resolved, notes))) = result {
+                pool.apply_resolution(resolved, notes);
+            }
+            if let Some(d) = &pool.dynamic {
+                d.running.store(false, Relaxed);
+            }
+        });
     }
 
-    fn member(&self, b: &Backend) -> Option<&Member> {
-        let addr = b.addr.as_inet()?;
-        self.members
-            .binary_search_by(|m| m.target.addr.cmp(addr))
-            .ok()
-            .map(|i| &self.members[i])
+    /// Resolve the names again (blocking), leniently: a name that fails keeps its addresses.
+    fn resolve_now(&self) -> Option<(Vec<Resolved>, Vec<String>)> {
+        let d = self.dynamic.as_ref()?;
+        let prior = self.members.load_full();
+        let mut notes = Vec::new();
+        let r = resolve_specs(&d.specs, &d.resolver, Some(&prior.resolved), &mut notes).ok()?;
+        Some((r, notes))
+    }
+
+    /// Resolve and apply now, as the refresh task does (tests).
+    #[cfg(test)]
+    fn refresh_now(&self) {
+        if let Some((r, notes)) = self.resolve_now() {
+            self.apply_resolution(r, notes);
+        }
+    }
+
+    /// Take a new resolution: keep the members whose address and settings stay (with their
+    /// counters, in-flight requests and ejection), add the new ones, drop the rest.
+    fn apply_resolution(&self, resolved: Vec<Resolved>, notes: Vec<String>) {
+        let Some(d) = &self.dynamic else { return };
+        if notes.is_empty() {
+            d.last_ok.store(now_ms(), Relaxed);
+            *d.last_error.lock().unwrap() = None;
+        } else {
+            d.failures.inc();
+            let mut last = d.last_error.lock().unwrap();
+            let text = notes.join("; ");
+            // Logged when it starts or changes, not on every interval.
+            if last.as_deref() != Some(text.as_str()) {
+                warn!("upstream {}: {text}", self.name);
+            }
+            *last = Some(text);
+        }
+        let cur = self.members.load_full();
+        if cur.resolved == resolved {
+            return;
+        }
+        let mut list = Vec::with_capacity(resolved.len());
+        for r in &resolved {
+            let kept = cur
+                .resolved
+                .iter()
+                .position(|o| same_target(o, r))
+                .map(|i| cur.list[i].clone());
+            let m = match kept {
+                Some(m) => m,
+                None => match new_member(
+                    &self.name,
+                    r,
+                    self.verify_tls,
+                    self.http2_max_streams,
+                    &self.tls_identity,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!("upstream {}: {e}", self.name);
+                        return;
+                    }
+                },
+            };
+            list.push(m);
+        }
+        let before: Vec<SocketAddr> = cur.list.iter().map(|m| m.target.addr).collect();
+        let after: Vec<SocketAddr> = list.iter().map(|m| m.target.addr).collect();
+        for m in cur.list.iter() {
+            if !list.iter().any(|n| Arc::ptr_eq(&n.target, &m.target)) {
+                // A container that moves leaves its address behind for good: drop its
+                // series rather than keep one per address it ever had.
+                let labels = [&*self.name, &*m.target.label];
+                let _ = metrics::BACKEND_REQUESTS.remove_label_values(&labels);
+                let _ = metrics::BACKEND_FAILURES.remove_label_values(&labels);
+            }
+        }
+        let set = list
+            .iter()
+            .map(|m| m.backend.clone())
+            .collect::<BTreeSet<_>>();
+        self.members.store(Arc::new(Members { list, resolved }));
+        self.membership.store(Arc::new(set));
+        if let Err(e) = self.lb.refresh() {
+            warn!("upstream {}: {e}", self.name);
+        }
+        d.changes.inc();
+        info!(
+            "upstream {}: backends now {} (were {})",
+            self.name,
+            join(&after),
+            join(&before)
+        );
+    }
+
+    /// For `/status`: how names are refreshed, when they last resolved, and why not.
+    pub fn resolve_status(&self) -> Option<ResolveStatus> {
+        let d = self.dynamic.as_ref()?;
+        let ok = d.last_ok.load(Relaxed);
+        Some(ResolveStatus {
+            interval: d.interval,
+            ok_ms_ago: (ok != 0).then(|| now_ms().saturating_sub(ok)),
+            last_error: d.last_error.lock().unwrap().clone(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.members.load().list.len()
     }
 
     /// The key `balance: hash` hashes for this request; empty for other algorithms.
@@ -652,28 +975,37 @@ impl Pool {
     }
 
     fn choose(&self, key: &[u8], accept: &dyn Fn(&Target, bool) -> bool) -> Option<Arc<Target>> {
+        // One snapshot per choice. While addresses change, the load balancer may still
+        // offer a backend this snapshot lacks (or not yet one it has): such a backend is
+        // passed over, and selection moves on.
+        let members = self.members.load();
         if self.balance == Balance::LeastConn {
-            return self.least_conn(accept);
+            return self.least_conn(&members, accept);
         }
         // One backend, the common case: Pingora's selection would allocate a "seen" set and
         // try the same backend up to its iteration limit before giving the same answer.
-        if let [m] = self.members.as_slice() {
+        if let [m] = members.list.as_slice() {
             let healthy = self.lb.backends().ready(&m.backend);
             return accept(&m.target, healthy).then(|| m.target.clone());
         }
+        let member = |b: &Backend| b.addr.as_inet().and_then(|a| members.find(a));
         let b = self.lb.pick(key, &|b, healthy| {
-            self.member(b).is_some_and(|m| accept(&m.target, healthy))
+            member(b).is_some_and(|m| accept(&m.target, healthy))
         })?;
-        self.member(&b).map(|m| m.target.clone())
+        member(&b).map(|m| m.target.clone())
     }
 
     /// Fewest requests in flight per unit of weight; ties rotate.
-    fn least_conn(&self, accept: &dyn Fn(&Target, bool) -> bool) -> Option<Arc<Target>> {
-        let n = self.members.len();
+    fn least_conn(
+        &self,
+        members: &Members,
+        accept: &dyn Fn(&Target, bool) -> bool,
+    ) -> Option<Arc<Target>> {
+        let n = members.list.len();
         let start = self.rotor.fetch_add(1, Relaxed);
         let mut best: Option<(&Arc<Target>, usize)> = None;
         for i in 0..n {
-            let m = &self.members[(start + i) % n];
+            let m = &members.list[(start + i) % n];
             if !accept(&m.target, self.lb.backends().ready(&m.backend)) {
                 continue;
             }
@@ -715,20 +1047,25 @@ impl Pool {
         }
     }
 
-    pub fn status(&self) -> impl Iterator<Item = MemberStatus<'_>> {
+    pub fn status(&self) -> Vec<MemberStatus> {
         let now = now_ms();
-        self.members.iter().map(move |m| MemberStatus {
-            label: &m.target.label,
-            weight: m.target.weight,
-            healthy: self.lb.backends().ready(&m.backend),
-            ejected: m.target.ejected(now),
-            in_flight: m.target.in_flight.load(Relaxed),
-            http_version: m.target.http_version.as_str(),
-            ejected_ms: m.target.ejected_until.load(Relaxed).saturating_sub(now),
-            tls: m.target.tls,
-            requests: m.target.requests.get(),
-            failures: m.target.failures.get(),
-        })
+        let members = self.members.load();
+        members
+            .list
+            .iter()
+            .map(|m| MemberStatus {
+                label: m.target.label.clone(),
+                weight: m.target.weight,
+                healthy: self.lb.backends().ready(&m.backend),
+                ejected: m.target.ejected(now),
+                in_flight: m.target.in_flight.load(Relaxed),
+                http_version: m.target.http_version.as_str(),
+                ejected_ms: m.target.ejected_until.load(Relaxed).saturating_sub(now),
+                tls: m.target.tls,
+                requests: m.target.requests.get(),
+                failures: m.target.failures.get(),
+            })
+            .collect()
     }
 
     /// Consecutive errors that eject a backend (0: off) and for how long.
@@ -781,6 +1118,42 @@ where
     Ok(lb)
 }
 
+fn new_member(
+    pool: &Arc<str>,
+    r: &Resolved,
+    verify: bool,
+    http2_max_streams: usize,
+    tls_identity: &Arc<ArcSwap<TlsIdentity>>,
+) -> Result<Member, String> {
+    let label: Arc<str> = Arc::from(r.addr.to_string());
+    let target = Arc::new(Target {
+        addr: r.addr,
+        tls: r.tls,
+        sni: r.sni.clone(),
+        verify,
+        http_version: r.http_version,
+        http2_max_streams,
+        weight: r.weight,
+        tls_identity: tls_identity.clone(),
+        host: r.host.clone(),
+        in_flight: AtomicUsize::new(0),
+        consecutive_errors: AtomicU32::new(0),
+        ejected_until: AtomicU64::new(0),
+        requests: metrics::BACKEND_REQUESTS.with_label_values(&[&**pool, &*label]),
+        failures: metrics::BACKEND_FAILURES.with_label_values(&[&**pool, &*label]),
+        label,
+    });
+    let backend = Backend::new_with_weight(&r.addr.to_string(), r.weight)
+        .map_err(|e| format!("backend {}: {e}", r.addr))?;
+    Ok(Member { backend, target })
+}
+
+/// The same backend in two resolutions: what a request to it would do is unchanged.
+fn same_target(a: &Resolved, b: &Resolved) -> bool {
+    (a.addr, a.weight, a.tls, &a.host, &a.sni, a.http_version)
+        == (b.addr, b.weight, b.tls, &b.host, &b.sni, b.http_version)
+}
+
 /// The health checks of all pools share these. Every connector owns OpenSSL contexts that
 /// hold the system CA store (several hundred KB each, eagerly loaded), and probes close
 /// their connections, so a connector per pool would only cost memory.
@@ -798,12 +1171,12 @@ struct Probe {
     timeout: Duration,
     rise: usize,
     fall: usize,
-    /// Sorted by address, as in the pool.
-    targets: Vec<Arc<Target>>,
+    /// The pool's members: probes find a backend's target there, also after it moved.
+    members: Arc<ArcSwap<Members>>,
 }
 
 impl Probe {
-    fn new(pool: &Arc<str>, hc: &HealthCheckConfig, members: &[Member]) -> Probe {
+    fn new(pool: &Arc<str>, hc: &HealthCheckConfig, members: Arc<ArcSwap<Members>>) -> Probe {
         Probe {
             pool: pool.clone(),
             kind: hc.kind,
@@ -813,16 +1186,13 @@ impl Probe {
             timeout: hc.timeout.0,
             rise: hc.rise,
             fall: hc.fall,
-            targets: members.iter().map(|m| m.target.clone()).collect(),
+            members,
         }
     }
 
-    fn target(&self, b: &Backend) -> Option<&Arc<Target>> {
+    fn target(&self, b: &Backend) -> Option<Arc<Target>> {
         let addr = b.addr.as_inet()?;
-        self.targets
-            .binary_search_by(|t| t.addr.cmp(addr))
-            .ok()
-            .map(|i| &self.targets[i])
+        self.members.load().find(addr).map(|m| m.target.clone())
     }
 
     async fn run(&self, t: &Target) -> Result<()> {
@@ -898,7 +1268,7 @@ impl HealthCheck for Probe {
         let Some(t) = self.target(b) else {
             return Error::e_explain(ErrorType::InternalError, "unknown backend");
         };
-        match tokio::time::timeout(self.timeout * 2, self.run(t)).await {
+        match tokio::time::timeout(self.timeout * 2, self.run(&t)).await {
             Ok(r) => r,
             Err(_) => Error::e_explain(ErrorType::ReadTimedout, "health check timed out"),
         }
@@ -923,7 +1293,8 @@ impl HealthCheck for Probe {
     }
 }
 
-/// Runs the active checks of every pool in the current configuration on their intervals.
+/// Runs the active checks of every pool in the current configuration on their intervals,
+/// and resolves the names of pools with `resolve_interval` again.
 pub struct HealthService {
     shared: Arc<Shared>,
 }
@@ -945,6 +1316,7 @@ impl BackgroundService for HealthService {
                 _ = tick.tick() => {
                     for pool in self.shared.runtime.load().pools.values() {
                         pool.probe_if_due();
+                        pool.resolve_if_due();
                     }
                 }
             }
@@ -956,6 +1328,26 @@ impl BackgroundService for HealthService {
 mod tests {
     use super::*;
     use crate::config::{BackendConfig, PassiveConfig};
+
+    fn build_with(
+        name: &str,
+        c: &PoolConfig,
+        prev: Option<&Arc<Pool>>,
+        swaps: &mut Vec<TlsSwap>,
+    ) -> Result<Arc<Pool>, String> {
+        let resolver = Arc::new(Resolver::System);
+        let mut warnings = Vec::new();
+        Pool::build(
+            name,
+            c,
+            prev,
+            &mut BuildEnv {
+                resolver: &resolver,
+                swaps,
+                warnings: &mut warnings,
+            },
+        )
+    }
 
     fn pool_cfg(urls: &[&str], balance: Balance) -> PoolConfig {
         let mut c = PoolConfig::single(String::new());
@@ -1018,7 +1410,7 @@ mod tests {
 
     #[test]
     fn round_robin_spreads_and_skips_excluded() {
-        let p = Pool::build(
+        let p = build_with(
             "rr",
             &pool_cfg(
                 &[
@@ -1059,8 +1451,8 @@ mod tests {
             failures: 2,
             eject: crate::units::Dur(Duration::from_secs(60)),
         };
-        let p = Pool::build("passive", &c, None, &mut Vec::new()).unwrap();
-        let bad = p.members[0].target.clone();
+        let p = build_with("passive", &c, None, &mut Vec::new()).unwrap();
+        let bad = p.members.load().list[0].target.clone();
         p.report_failure(&bad);
         assert!(!bad.ejected(now_ms()));
         p.report_failure(&bad);
@@ -1072,7 +1464,7 @@ mod tests {
         let ex = ["127.0.0.1:2".parse().unwrap()];
         assert_eq!(pick(&p, b"", &ex).as_deref(), Some("127.0.0.1:1"));
         // A success resets the count before ejection.
-        let other = p.members[1].target.clone();
+        let other = p.members.load().list[1].target.clone();
         p.report_failure(&other);
         p.report_success(&other);
         p.report_failure(&other);
@@ -1081,7 +1473,7 @@ mod tests {
 
     #[test]
     fn least_conn_prefers_idle_backends() {
-        let p = Pool::build(
+        let p = build_with(
             "lc",
             &pool_cfg(
                 &["http://127.0.0.1:1", "http://127.0.0.1:2"],
@@ -1109,7 +1501,7 @@ mod tests {
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let mut c = pool_cfg(&urls, Balance::Hash);
         c.hash_key = Some("cookie:sid".into());
-        let p = Pool::build("hash", &c, None, &mut Vec::new()).unwrap();
+        let p = build_with("hash", &c, None, &mut Vec::new()).unwrap();
         let mut req = RequestHeader::build("GET", b"/", None).unwrap();
         req.insert_header("cookie", "a=1; sid=user-42; b=2")
             .unwrap();
@@ -1130,12 +1522,12 @@ mod tests {
     #[test]
     fn unchanged_pool_is_reused() {
         let c = pool_cfg(&["http://127.0.0.1:1"], Balance::RoundRobin);
-        let a = Pool::build("reuse", &c, None, &mut Vec::new()).unwrap();
-        let b = Pool::build("reuse", &c, Some(&a), &mut Vec::new()).unwrap();
+        let a = build_with("reuse", &c, None, &mut Vec::new()).unwrap();
+        let b = build_with("reuse", &c, Some(&a), &mut Vec::new()).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         let mut c2 = c.clone();
         c2.retries = 3;
-        let d = Pool::build("reuse", &c2, Some(&a), &mut Vec::new()).unwrap();
+        let d = build_with("reuse", &c2, Some(&a), &mut Vec::new()).unwrap();
         assert!(!Arc::ptr_eq(&a, &d));
     }
 
@@ -1230,9 +1622,9 @@ mod tests {
         c.ca = Some(ca.clone());
         c.client_cert = Some(cert.clone());
         c.client_key = Some(key.clone());
-        let a = Pool::build("mtls", &c, None, &mut Vec::new()).unwrap();
+        let a = build_with("mtls", &c, None, &mut Vec::new()).unwrap();
         assert_eq!(a.tls_files.len(), 3);
-        let peer = a.members[0].target.peer();
+        let peer = a.members.load().list[0].target.peer();
         assert!(peer.client_cert_key.is_some());
         assert_eq!(peer.options.ca.as_ref().map(|c| c.len()), Some(1));
         let first = a.tls_identity.load().serial.clone();
@@ -1240,14 +1632,14 @@ mod tests {
         // A renewed certificate at the same paths: same pool (health state kept), new identity.
         issue(&dir, "edge", Some("client"));
         let mut swaps = Vec::new();
-        let b = Pool::build("mtls", &c, Some(&a), &mut swaps).unwrap();
+        let b = build_with("mtls", &c, Some(&a), &mut swaps).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         // Nothing changes until the runtime is published.
         assert_eq!(a.tls_identity.load().serial, first);
         assert_eq!(swaps.len(), 1);
         swaps.into_iter().for_each(TlsSwap::apply);
         assert_ne!(a.tls_identity.load().serial, first);
-        let renewed = b.members[0].target.peer();
+        let renewed = b.members.load().list[0].target.peer();
         assert_ne!(
             renewed.client_cert_key.as_ref().map(Arc::as_ptr),
             peer.client_cert_key.as_ref().map(Arc::as_ptr)
@@ -1258,25 +1650,25 @@ mod tests {
         let mut ok = c.clone();
         ok.client_cert = Some(plain.clone());
         ok.client_key = Some(plain_key.clone());
-        Pool::build("plain", &ok, None, &mut Vec::new()).unwrap();
+        build_with("plain", &ok, None, &mut Vec::new()).unwrap();
         let (server, server_key, _) = issue(&dir, "server", Some("server"));
         let mut bad = c.clone();
         bad.client_cert = Some(server);
         bad.client_key = Some(server_key);
-        let e = Pool::build("bad", &bad, None, &mut Vec::new())
+        let e = build_with("bad", &bad, None, &mut Vec::new())
             .err()
             .unwrap();
         assert!(e.contains("client authentication"), "{e}");
         let mut bad = c.clone();
         bad.client_key = Some(plain_key);
-        let e = Pool::build("bad", &bad, None, &mut Vec::new())
+        let e = build_with("bad", &bad, None, &mut Vec::new())
             .err()
             .unwrap();
         assert!(e.contains("does not match"), "{e}");
         let mut bad = c.clone();
         bad.client_key = None;
         assert!(
-            Pool::build("bad", &bad, None, &mut Vec::new())
+            build_with("bad", &bad, None, &mut Vec::new())
                 .err()
                 .unwrap()
                 .contains("go together")
@@ -1285,14 +1677,14 @@ mod tests {
         let mut bad = pool_cfg(&["http://127.0.0.1:8080"], Balance::RoundRobin);
         bad.client_cert = Some(cert.clone());
         bad.client_key = Some(key.clone());
-        let e = Pool::build("bad", &bad, None, &mut Vec::new())
+        let e = build_with("bad", &bad, None, &mut Vec::new())
             .err()
             .unwrap();
         assert!(e.contains("https:// backends"), "{e}");
         let mut bad = c.clone();
         bad.verify_tls = false;
         assert!(
-            Pool::build("bad", &bad, None, &mut Vec::new())
+            build_with("bad", &bad, None, &mut Vec::new())
                 .err()
                 .unwrap()
                 .contains("no effect")
@@ -1300,7 +1692,7 @@ mod tests {
         let mut bad = c.clone();
         bad.ca = Some(dir.join("missing.pem").display().to_string());
         assert!(
-            Pool::build("bad", &bad, None, &mut Vec::new())
+            build_with("bad", &bad, None, &mut Vec::new())
                 .err()
                 .unwrap()
                 .contains("missing.pem")
@@ -1311,19 +1703,25 @@ mod tests {
         let (_, _, other_ca) = issue(&dir, "other", Some("client"));
         let mut d = c.clone();
         d.ca = Some(other_ca);
-        let other = Pool::build("other", &d, None, &mut Vec::new()).unwrap();
+        let other = build_with("other", &d, None, &mut Vec::new()).unwrap();
         let mut sys = c.clone();
         sys.ca = None;
-        let system = Pool::build("system", &sys, None, &mut Vec::new()).unwrap();
+        let system = build_with("system", &sys, None, &mut Vec::new()).unwrap();
         let hash = |p: &Pool| {
-            let mut peer = p.members[0].target.peer();
+            let mut peer = p.members.load().list[0].target.peer();
             peer.client_cert_key = None;
             peer.reuse_hash()
         };
         assert_ne!(hash(&b), hash(&other));
         assert_ne!(hash(&b), hash(&system));
-        assert_eq!(system.members[0].target.peer().group_key & GROUP_TRUST, 0);
-        assert_eq!(b.members[0].target.peer().group_key & GROUP_PROTOCOL, 0);
+        assert_eq!(
+            system.members.load().list[0].target.peer().group_key & GROUP_TRUST,
+            0
+        );
+        assert_eq!(
+            b.members.load().list[0].target.peer().group_key & GROUP_PROTOCOL,
+            0
+        );
         // Plain http:// backends in a mixed pool get none of it.
         let mut mixed = pool_cfg(
             &["http://127.0.0.1:8080", "https://127.0.0.1:8443"],
@@ -1331,10 +1729,180 @@ mod tests {
         );
         mixed.client_cert = Some(cert);
         mixed.client_key = Some(key);
-        let m = Pool::build("mixed", &mixed, None, &mut Vec::new()).unwrap();
-        for t in m.members.iter().map(|m| &m.target) {
+        let m = build_with("mixed", &mixed, None, &mut Vec::new()).unwrap();
+        for t in m.members.load().list.iter().map(|m| &m.target) {
             assert_eq!(t.peer().client_cert_key.is_some(), t.tls, "{}", t.label);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A DNS server whose answer for `app.test` the test changes, and a resolver asking it.
+    fn changing_dns() -> (
+        Arc<std::sync::Mutex<crate::dns::testserver::Reply>>,
+        Arc<Resolver>,
+    ) {
+        use crate::dns::testserver::{Reply, spawn};
+        let answer = Arc::new(std::sync::Mutex::new(Reply::NxDomain));
+        let a = answer.clone();
+        let server = spawn(move |name| {
+            if name != "app.test" {
+                return Reply::NxDomain;
+            }
+            match &*a.lock().unwrap() {
+                Reply::Ips(ips) => Reply::Ips(ips.clone()),
+                Reply::NxDomain => Reply::NxDomain,
+                Reply::ServFail => Reply::ServFail,
+                Reply::Silent => Reply::Silent,
+            }
+        });
+        let resolver = Arc::new(Resolver::Servers {
+            servers: vec![server],
+            timeout: Duration::from_millis(300),
+            ipv6: false,
+        });
+        (answer, resolver)
+    }
+
+    fn ips(list: &[&str]) -> crate::dns::testserver::Reply {
+        crate::dns::testserver::Reply::Ips(list.iter().map(|i| i.parse().unwrap()).collect())
+    }
+
+    fn build_env(
+        name: &str,
+        c: &PoolConfig,
+        prev: Option<&Arc<Pool>>,
+        resolver: &Arc<Resolver>,
+    ) -> (Result<Arc<Pool>, String>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let r = Pool::build(
+            name,
+            c,
+            prev,
+            &mut BuildEnv {
+                resolver,
+                swaps: &mut Vec::new(),
+                warnings: &mut warnings,
+            },
+        );
+        (r, warnings)
+    }
+
+    fn addrs(p: &Pool) -> Vec<String> {
+        p.status().iter().map(|b| b.label.to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_interval_follows_the_name_and_keeps_state() {
+        let (answer, resolver) = changing_dns();
+        let mut c = pool_cfg(&["http://app.test:8080"], Balance::RoundRobin);
+        c.passive.failures = 1;
+
+        // Without resolve_interval a name that does not resolve is an error, as before.
+        let (r, _) = build_env("dyn", &c, None, &resolver);
+        assert!(r.err().unwrap().contains("NXDOMAIN"));
+        // With it the pool starts without that backend, says so, and answers nothing.
+        c.resolve_interval = Some(crate::units::Dur(Duration::from_secs(5)));
+        let (r, warnings) = build_env("dyn", &c, None, &resolver);
+        let p = r.unwrap();
+        assert!(warnings[0].contains("does not resolve yet"), "{warnings:?}");
+        assert!(addrs(&p).is_empty() && pick(&p, b"", &[]).is_none());
+        assert!(p.resolve_status().unwrap().last_error.is_some());
+
+        // The name appears.
+        *answer.lock().unwrap() = ips(&["127.0.0.2"]);
+        p.refresh_now();
+        assert_eq!(addrs(&p), ["127.0.0.2:8080"]);
+        assert_eq!(pick(&p, b"", &[]).as_deref(), Some("127.0.0.2:8080"));
+        let status = p.resolve_status().unwrap();
+        assert!(status.last_error.is_none() && status.ok_ms_ago.is_some());
+
+        // A second address: the first keeps its target, so its ejection carries on.
+        let first = p.members.load().list[0].target.clone();
+        p.report_failure(&first);
+        assert!(first.ejected(now_ms()));
+        *answer.lock().unwrap() = ips(&["127.0.0.3", "127.0.0.2"]);
+        p.refresh_now();
+        assert_eq!(addrs(&p), ["127.0.0.2:8080", "127.0.0.3:8080"]);
+        assert!(Arc::ptr_eq(&p.members.load().list[0].target, &first));
+        for _ in 0..4 {
+            assert_eq!(pick(&p, b"", &[]).as_deref(), Some("127.0.0.3:8080"));
+        }
+
+        // The DNS server fails: the addresses stay, the error is reported.
+        *answer.lock().unwrap() = crate::dns::testserver::Reply::ServFail;
+        p.refresh_now();
+        assert_eq!(addrs(&p), ["127.0.0.2:8080", "127.0.0.3:8080"]);
+        assert!(
+            p.resolve_status()
+                .unwrap()
+                .last_error
+                .unwrap()
+                .contains("keeping")
+        );
+
+        // The container moved: the old address leaves, its metric series with it.
+        *answer.lock().unwrap() = ips(&["127.0.0.4"]);
+        p.refresh_now();
+        assert_eq!(addrs(&p), ["127.0.0.4:8080"]);
+        assert_eq!(pick(&p, b"", &[]).as_deref(), Some("127.0.0.4:8080"));
+        assert!(
+            metrics::BACKEND_REQUESTS
+                .remove_label_values(&["dyn", "127.0.0.2:8080"])
+                .is_err()
+        );
+
+        // A reload with the same definition carries the live pool, whatever DNS says now.
+        let (b, _) = build_env("dyn", &c, Some(&p), &resolver);
+        assert!(Arc::ptr_eq(&b.unwrap(), &p));
+    }
+
+    #[test]
+    fn resolve_interval_with_hashing_and_checks() {
+        let (answer, resolver) = changing_dns();
+        *answer.lock().unwrap() = ips(&["127.0.0.2", "127.0.0.3"]);
+        let mut c = pool_cfg(
+            &["http://app.test:8080", "http://127.0.0.9:8080"],
+            Balance::Hash,
+        );
+        c.hash_key = Some("uri".into());
+        c.resolve_interval = Some(crate::units::Dur(Duration::from_secs(5)));
+        let (r, warnings) = build_env("dynhash", &c, None, &resolver);
+        let p = r.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(addrs(&p).len(), 3);
+        // The ring is rebuilt: keys only ever land on current backends.
+        *answer.lock().unwrap() = ips(&["127.0.0.3"]);
+        p.refresh_now();
+        assert_eq!(addrs(&p), ["127.0.0.3:8080", "127.0.0.9:8080"]);
+        for k in 0..64u8 {
+            let got = pick(&p, &[k], &[]).unwrap();
+            assert!(got == "127.0.0.3:8080" || got == "127.0.0.9:8080", "{got}");
+        }
+        // Two names on one address are one backend (lenient), not an error.
+        *answer.lock().unwrap() = ips(&["127.0.0.9"]);
+        p.refresh_now();
+        assert_eq!(addrs(&p), ["127.0.0.9:8080"]);
+        assert!(
+            p.resolve_status()
+                .unwrap()
+                .last_error
+                .unwrap()
+                .contains("already a backend")
+        );
+    }
+
+    #[test]
+    fn resolve_interval_needs_a_name_and_a_sane_interval() {
+        let resolver = Arc::new(Resolver::System);
+        let mut c = pool_cfg(&["http://127.0.0.1:1"], Balance::RoundRobin);
+        c.resolve_interval = Some(crate::units::Dur(Duration::from_secs(5)));
+        let (r, _) = build_env("lit", &c, None, &resolver);
+        assert!(r.err().unwrap().contains("every backend is an IP address"));
+        c.backends[0].url = "http://localhost:1".into();
+        for bad in [Duration::from_millis(500), Duration::from_secs(90_000)] {
+            c.resolve_interval = Some(crate::units::Dur(bad));
+            let (r, _) = build_env("lit", &c, None, &resolver);
+            assert!(r.err().unwrap().contains("between 1s and 24h"));
+        }
     }
 }

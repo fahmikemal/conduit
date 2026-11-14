@@ -246,6 +246,13 @@ const POOL: &[Field] = &[
         ),
         "1",
     ),
+    f(
+        "resolve_interval",
+        "Resolve interval",
+        "duration",
+        "Resolve the backends' host names again this often (containers whose address changes); unset: when the configuration loads",
+        "5s",
+    ),
     d(
         f(
             "verify_tls",

@@ -181,7 +181,11 @@ cache:
 
 # Named backend pools. A site may also write a URL, or a pool definition, as its upstream.
 # Host names resolve when the config loads; each address becomes a backend. A pool whose
-# definition is unchanged keeps its health state across reloads.
+# definition is unchanged keeps its health state across reloads. With resolve_interval a
+# pool resolves its names again (containers whose address changes on restart).
+# resolver:                         # DNS servers for backend names instead of the system's
+#   addresses: [10.89.0.1]          # podman's aardvark-dns (Docker: 127.0.0.11)
+#   timeout: 2s
 upstreams:
   web:
     backends:                       # required; scheme://host[:port], no path
@@ -190,6 +194,7 @@ upstreams:
     balance: round_robin            # round_robin | random | least_conn | hash
     # hash_key: client_ip           # with hash: client_ip, uri, path, header:<name>, cookie:<name>
     retries: 1                      # other backends tried when connecting fails
+    # resolve_interval: 5s          # resolve host names again this often (needs a name)
     passive:                        # skip a backend after errors on live traffic
       failures: 3                   # consecutive connect/upstream errors; 0 turns it off
       eject: 30s

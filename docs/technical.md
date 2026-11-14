@@ -160,6 +160,13 @@ bouncer
 
 **Upstream pools** (named `upstreams:`, or inline in a site)
 - Many weighted backends. A DNS name that resolves to several IPs becomes several backends.
+- `resolve_interval` resolves a pool's names again on an interval: addresses that appear join,
+  those that are gone leave, backends that stay keep their state, and a name that fails keeps
+  its addresses. `resolver:` asks given DNS servers (aardvark, Docker's 127.0.0.11) through a
+  small stub client (`src/dns.rs`: A/AAAA over UDP, TCP for truncated answers, CNAME chains,
+  answers checked against the question) instead of getaddrinfo. Pingora has the mechanism
+  (`ServiceDiscovery`, `LoadBalancer::update`, which keeps the health of backends that stay)
+  but no DNS discovery of its own.
 - Algorithms: `round_robin`, `random`, `least_conn` (in-flight divided by weight), and `hash`
   (consistent/Ketama) keyed by `client_ip`, `uri`, `path`, `header:<name>` or `cookie:<name>`.
 - Active HTTP or TCP health checks (interval, timeout, `rise`/`fall`, expected status, TLS/SNI

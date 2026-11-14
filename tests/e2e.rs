@@ -7225,3 +7225,192 @@ sites:
             .is_ok_and(|l| l.matches("\"status\":444").count() >= 3)
     });
 }
+
+/// A DNS server on 127.0.0.1 for one name: A records from `answer` (none: NXDOMAIN;
+/// `None` in the outer option: no reply at all).
+fn dns_server(name: &'static str, answer: Arc<Mutex<Option<Vec<std::net::Ipv4Addr>>>>) -> u16 {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let q = &buf[..n];
+            // The question: labels from byte 12, then type and class.
+            let mut at = 12;
+            let mut labels = Vec::new();
+            while at < n && q[at] != 0 {
+                let l = q[at] as usize;
+                labels.push(String::from_utf8_lossy(&q[at + 1..at + 1 + l]).to_lowercase());
+                at += 1 + l;
+            }
+            let end = at + 5;
+            let qtype = u16::from_be_bytes([q[at + 1], q[at + 2]]);
+            let Some(ips) = answer.lock().unwrap().clone() else {
+                continue;
+            };
+            let ours = labels.join(".") == name;
+            let records: Vec<_> = if ours && qtype == 1 {
+                ips.clone()
+            } else {
+                Vec::new()
+            };
+            let rcode = if !ours || ips.is_empty() { 3 } else { 0 };
+            let mut r = Vec::new();
+            r.extend_from_slice(&q[0..2]);
+            r.extend_from_slice(&[0x81, 0x80 | rcode, 0, 1]);
+            r.extend_from_slice(&(records.len() as u16).to_be_bytes());
+            r.extend_from_slice(&[0, 0, 0, 0]);
+            r.extend_from_slice(&q[12..end]);
+            for ip in records {
+                r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4]);
+                r.extend_from_slice(&ip.octets());
+            }
+            let _ = sock.send_to(&r, from);
+        }
+    });
+    port
+}
+
+/// HTTP servers on 127.0.0.2 and 127.0.0.3, one port for both, answering their address.
+fn two_backends() -> u16 {
+    for _ in 0..50 {
+        let a = TcpListener::bind("127.0.0.2:0").unwrap();
+        let port = a.local_addr().unwrap().port();
+        let Ok(b) = TcpListener::bind(("127.0.0.3", port)) else {
+            continue;
+        };
+        for (l, who) in [(a, "two"), (b, "three")] {
+            thread::spawn(move || {
+                for s in l.incoming() {
+                    let Ok(mut s) = s else { continue };
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(s.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                let body = who;
+                                let _ = s.write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        return port;
+    }
+    panic!("no common port on 127.0.0.2 and 127.0.0.3");
+}
+
+#[test]
+fn resolve_interval_follows_a_moving_backend() {
+    let answer: Arc<Mutex<Option<Vec<std::net::Ipv4Addr>>>> = Arc::new(Mutex::new(Some(vec![])));
+    let dns = dns_server("app.test", answer.clone());
+    let up = two_backends();
+    let dir = test_dir("resolve-interval");
+    let (port, admin) = (free_port(), free_port());
+    let cfg = dir.join("conduit.yaml");
+    let config = |interval: &str| {
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["127.0.0.1:{port}"] }}
+admin: {{ listen: "127.0.0.1:{admin}" }}
+access_log: {{ path: {d}/access.log }}
+resolver: {{ addresses: ["127.0.0.1:{dns}"], timeout: 300ms, ipv6: false }}
+upstreams:
+  app: {{ backends: ["http://app.test:{up}"], retries: 0{interval} }}
+sites:
+  - {{ id: s, hosts: [s.test], upstream: app }}
+"#,
+            d = dir.display()
+        )
+    };
+    let check = |text: &str| {
+        std::fs::write(&cfg, text).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .args(["check", "-c"])
+            .arg(&cfg)
+            .output()
+            .unwrap()
+    };
+    // The name does not exist yet. Without resolve_interval that is an error ...
+    let out = check(&config(""));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("NXDOMAIN"));
+    // ... with it a warning, and conduit starts (a container that is not up yet).
+    let out = check(&config(", resolve_interval: 1s"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("does not resolve yet") && text.contains("no address yet"),
+        "{text}"
+    );
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    assert_eq!(http(port, "s.test", "/", &[]).status, 502);
+
+    let body = || http(port, "s.test", "/", &[]).body;
+    let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().unwrap();
+    // It appears, then moves: each within an interval or two.
+    *answer.lock().unwrap() = Some(vec![ip("127.0.0.2")]);
+    wait_until("the backend appears", Duration::from_secs(5), || {
+        body() == "two"
+    });
+    *answer.lock().unwrap() = Some(vec![ip("127.0.0.3")]);
+    wait_until("the backend moves", Duration::from_secs(5), || {
+        body() == "three"
+    });
+    for _ in 0..10 {
+        assert_eq!(body(), "three");
+    }
+    // The DNS server stops answering: the last addresses stay in use.
+    *answer.lock().unwrap() = None;
+    wait_until("the failure is reported", Duration::from_secs(5), || {
+        let s = status_json(admin);
+        let pool = s["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "app")
+            .unwrap()
+            .clone();
+        pool["resolve"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("keeping 127.0.0.3"))
+            && pool["backends"][0]["address"] == format!("127.0.0.3:{up}")
+    });
+    for _ in 0..10 {
+        assert_eq!(body(), "three");
+    }
+    let metrics = http(admin, "localhost", "/metrics", &[]).body;
+    let changed = metric(
+        &metrics,
+        "conduit_upstream_resolutions_total",
+        &["pool=\"app\"", "outcome=\"changed\""],
+    );
+    assert!(changed.is_some_and(|n| n >= 2.0), "{changed:?}");
+    // The address it left has no series any more.
+    assert!(
+        !metrics.contains(&format!("backend=\"127.0.0.2:{up}\"")),
+        "{metrics}"
+    );
+    let log = std::fs::read_to_string(dir.join("stderr.log")).unwrap();
+    assert!(log.contains("upstream app: backends now"), "{log}");
+}

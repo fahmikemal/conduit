@@ -161,12 +161,20 @@ fn check(path: &Path) -> Result<(), String> {
         built.runtime.pools.len()
     );
     for p in built.runtime.pools.values() {
-        let backends: Vec<String> = p.status().map(|b| b.label.to_string()).collect();
+        let backends: Vec<String> = p.status().iter().map(|b| b.label.to_string()).collect();
+        let refresh = p
+            .resolve_status()
+            .map(|r| format!(", resolved every {:?}", r.interval))
+            .unwrap_or_default();
         println!(
-            "  upstream {} ({:?}): {}",
+            "  upstream {} ({:?}{refresh}): {}",
             p.name,
             p.balance,
-            backends.join(", ")
+            if backends.is_empty() {
+                "no address yet".to_string()
+            } else {
+                backends.join(", ")
+            }
         );
     }
     for c in built.certs.summary() {

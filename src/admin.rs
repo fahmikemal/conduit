@@ -116,9 +116,10 @@ pub fn status_json(s: &Shared) -> serde_json::Value {
         .map(|p| {
             let backends: Vec<_> = p
                 .status()
+                .into_iter()
                 .map(|b| {
                     json!({
-                        "address": b.label,
+                        "address": &*b.label,
                         "weight": b.weight,
                         "healthy": b.healthy,
                         "ejected": b.ejected,
@@ -146,6 +147,11 @@ pub fn status_json(s: &Shared) -> serde_json::Value {
                 "passive": (failures > 0).then(|| json!({
                     "failures": failures,
                     "eject_seconds": eject.as_secs_f64(),
+                })),
+                "resolve": p.resolve_status().map(|r| json!({
+                    "interval_seconds": r.interval.as_secs_f64(),
+                    "last_success_seconds_ago": r.ok_ms_ago.map(|ms| ms as f64 / 1000.0),
+                    "error": r.last_error,
                 })),
                 "backends": backends,
             })
