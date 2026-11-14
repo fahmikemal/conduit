@@ -357,12 +357,15 @@ rule, `crowdsec`, `ip_filter`) or a limit holds it back with 429 or 503 (`rate_l
 
 - a title and one sentence for the kind of refusal: the request looked like a threat, the
   client's address is refused, or too many requests (wait, then try again);
+- for a limit, a "Try again" button that loads the same URL again and, when the limit sent a
+  `Retry-After`, how long to wait ("You can try again in 60 seconds.", whole minutes from two
+  minutes up);
 - the URL (scheme, host and path, without the query; cut at 300 characters), the time (UTC,
   as the logs write it) and the request id, which the response also carries as
   `X-Request-Id`, so a visitor can quote it and the operator can find the log lines;
 - who to contact, when `contact` is set;
-- a small diagram: the visitor, the security gateway that stopped the request, and the site
-  the request never reached.
+- one line showing where the request stopped: the visitor, "Blocked here" (or "Paused here"
+  for a limit), and the site, not contacted.
 
 The page names no product and no rule, so a scanner learns nothing about what caught it;
 the access log's `blocked_by` and the plugin's log line carry that. Everything taken from
@@ -378,7 +381,8 @@ A client whose `Accept` names a JSON type and not HTML gets JSON instead:
 {"status":403,"error":"request_blocked","message":"This request was blocked because it looked like a threat to the security of this site.","request_id":"2785a9d30000000000000006","time":"2026-11-14T15:39:21Z","contact":"security@example.com"}
 ```
 
-`error` is `request_blocked`, `access_blocked` or `too_many_requests`.
+`error` is `request_blocked`, `access_blocked` or `too_many_requests`; the last one also
+carries `retry_after` (seconds) when the limit sent `Retry-After`.
 
 | Key | Default | Description |
 |-----|---------|-------------|

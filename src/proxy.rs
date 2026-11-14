@@ -844,6 +844,11 @@ async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Resu
                     .map(|v| v.as_bytes()),
                 request_id: &ctx.request_id,
                 time: SystemTime::now(),
+                retry_after: local
+                    .headers
+                    .iter()
+                    .find(|(n, _)| n == header::RETRY_AFTER)
+                    .and_then(|(_, v)| v.to_str().ok()?.trim().parse().ok()),
             },
         );
         local.body = rendered.body;

@@ -288,7 +288,8 @@ bouncer
   `conduit_block_exploits_total{site, category, action}`.
 - **Block page** (`src/blockpage.rs`, `defaults.block_page` and per site): a refusal by a
   security plugin (403 from `block_exploits`, AppSec, `deny: 403`, `crowdsec`, `ip_filter`) or
-  a limit (429/503) gets a page with the reason in one sentence, the URL without the query,
+  a limit (429/503) gets a page with the reason in one sentence (a limit adds a "Try again"
+  button and the wait from its `Retry-After`), the URL without the query,
   the UTC time, the request id and an optional contact, in English or Indonesian from
   `Accept-Language`, or JSON when the client asks for JSON. It names no product and no rule,
   escapes everything from the request and carries a script-free CSP. Other statuses (a

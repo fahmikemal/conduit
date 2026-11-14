@@ -7347,8 +7347,14 @@ sites:
     assert_eq!(http(port, "s.test", "/limited", &[]).status, 200);
     let r = http(port, "s.test", "/limited", &[]);
     assert_eq!(r.status, 429);
-    assert!(r.header("retry-after").is_some());
+    assert_eq!(r.header("retry-after"), Some("60"));
     assert!(r.body.contains("Too many requests"), "{}", r.body);
+    assert!(r.body.contains(">Try again</a>"), "{}", r.body);
+    assert!(
+        r.body.contains("You can try again in 60 seconds."),
+        "{}",
+        r.body
+    );
 
     // An address refused, on a site set to Indonesian whatever the client asks.
     let r = http(port, "walled.test", "/", &[("Accept-Language", "en")]);

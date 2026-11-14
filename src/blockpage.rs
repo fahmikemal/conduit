@@ -1,7 +1,8 @@
 //! The page a refused client sees: when a security plugin refuses a request (403) or a limit
 //! holds it back (429, 503), the client gets a page that says so, with the URL, the time and
-//! the request id to quote to the site's operator, instead of a bare status page. Clients
-//! that ask for JSON get the same facts as JSON.
+//! the request id to quote to the site's operator, instead of a bare status page. A limit's
+//! page offers to try again and says when, from its `Retry-After`. Clients that ask for JSON
+//! get the same facts as JSON.
 //!
 //! The page names no product and no rule: a scanner learns nothing about what caught it; the
 //! log line and the access log's `blocked_by` carry the details, found by the request id.
@@ -83,11 +84,19 @@ struct Words {
     time: &'static str,
     request_id: &'static str,
     you: &'static str,
-    gateway: &'static str,
     site: &'static str,
+    /// Where the request stopped, for a refusal and for a limit.
     refused: &'static str,
     held: &'static str,
+    /// Under the site: the request never got there.
     passed: &'static str,
+    /// The button of a limit's page.
+    retry: &'static str,
+    /// `{wait}` is replaced with `seconds` or `minutes`.
+    retry_in: &'static str,
+    /// `{n}` is replaced; `[one, many]`.
+    seconds: [&'static str; 2],
+    minutes: [&'static str; 2],
 }
 
 const EN: Words = Words {
@@ -104,11 +113,14 @@ const EN: Words = Words {
     time: "Time",
     request_id: "Request ID",
     you: "You",
-    gateway: "Security gateway",
     site: "Website",
-    refused: "Refused",
-    held: "Held back",
-    passed: "Not reached",
+    refused: "Blocked here",
+    held: "Paused here",
+    passed: "Not contacted",
+    retry: "Try again",
+    retry_in: "You can try again in {wait}.",
+    seconds: ["1 second", "{n} seconds"],
+    minutes: ["1 minute", "{n} minutes"],
 };
 
 const ID: Words = Words {
@@ -129,11 +141,14 @@ const ID: Words = Words {
     time: "Waktu",
     request_id: "ID permintaan",
     you: "Anda",
-    gateway: "Gerbang keamanan",
     site: "Situs",
-    refused: "Ditolak",
-    held: "Ditahan",
-    passed: "Tidak diteruskan",
+    refused: "Diblokir di sini",
+    held: "Ditahan di sini",
+    passed: "Tidak dihubungi",
+    retry: "Coba lagi",
+    retry_in: "Anda bisa mencoba lagi dalam {wait}.",
+    seconds: ["1 detik", "{n} detik"],
+    minutes: ["1 menit", "{n} menit"],
 };
 
 impl Lang {
@@ -142,6 +157,23 @@ impl Lang {
             Lang::En => &EN,
             Lang::Id => &ID,
         }
+    }
+}
+
+impl Words {
+    /// `Retry-After` in words: seconds under two minutes, whole minutes (rounded up) above.
+    fn wait(&self, secs: u64) -> String {
+        let (forms, n) = if secs < 120 {
+            (self.seconds, secs.max(1))
+        } else {
+            (self.minutes, secs.div_ceil(60))
+        };
+        let amount = if n == 1 {
+            forms[0].to_owned()
+        } else {
+            forms[1].replace("{n}", &n.to_string())
+        };
+        self.retry_in.replace("{wait}", &amount)
     }
 }
 
@@ -352,6 +384,8 @@ pub struct Request<'a> {
     pub accept_language: Option<&'a [u8]>,
     pub request_id: &'a str,
     pub time: SystemTime,
+    /// The limit's `Retry-After`, in seconds, when it sent one.
+    pub retry_after: Option<u64>,
 }
 
 /// The body and the headers that go with it.
@@ -432,6 +466,9 @@ impl BlockPage {
             if let Some(c) = &self.contact {
                 v["contact"] = c.text().into();
             }
+            if let (Reason::Rate, Some(secs)) = (reason, req.retry_after) {
+                v["retry_after"] = secs.into();
+            }
             headers.push((
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
@@ -488,7 +525,7 @@ impl BlockPage {
                     header::CONTENT_SECURITY_POLICY,
                     HeaderValue::from_static(CSP),
                 ));
-                builtin(w, reason, req.status, &url, &time, req.request_id, &help)
+                builtin(w, reason, req, &url, &time, &help)
             }
         };
         Rendered {
@@ -530,94 +567,100 @@ pub fn escape(s: &str) -> String {
 }
 
 const STYLE: &str = r#"
-:root{--bg:#f6f5f2;--card:#fffdfa;--line:#e4e0d8;--ink:#1d1b18;--muted:#6b665e;--soft:#efece6;
---bad:#c2410c;--bad-soft:#fdeee5;--warn:#a16207;--warn-soft:#fbf3dc;--ok:#15803d;--ok-soft:#e7f4ea;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#161513;--card:#1e1d1a;--line:#34322d;--ink:#f1eee8;
---muted:#a39d93;--soft:#28261f;--bad:#fb923c;--bad-soft:#3a2216;--warn:#facc15;--warn-soft:#352c10;
---ok:#4ade80;--ok-soft:#173222;color-scheme:dark}}
+:root{--bg:#fafaf9;--ink:#1c1b19;--muted:#6b6862;--faint:#d9d6d0;--line:#e7e5e0;
+--bad:#b42318;--warn:#9a5b00;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#111110;--ink:#f4f1ec;--muted:#a19a92;--faint:#3d3b37;--line:#262523;
+--bad:#ff7a6b;--warn:#f0c04f;color-scheme:dark}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);
-font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",Ubuntu,sans-serif;
-display:flex;align-items:center;justify-content:center;padding:24px 16px}
-main{width:100%;max-width:680px;background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden}
-.top{padding:32px 32px 24px;display:flex;gap:20px;align-items:flex-start}
-.badge{flex:none;width:56px;height:56px;border-radius:14px;display:grid;place-items:center;background:var(--tone-soft);color:var(--tone)}
-.badge svg{width:30px;height:30px}
-.code{font-size:13px;font-weight:600;letter-spacing:.08em;color:var(--tone);margin:2px 0 4px}
-h1{font-size:24px;line-height:1.25;margin:0 0 8px;font-weight:650}
-p{margin:0;color:var(--muted)}
-dl{margin:0;padding:0 32px 24px;display:grid;grid-template-columns:max-content 1fr;gap:10px 20px}
-dt{color:var(--muted);font-size:14px}
-dd{margin:0;font-size:14px;min-width:0;overflow-wrap:anywhere}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
-.rid{user-select:all;background:var(--soft);border-radius:6px;padding:1px 6px}
-.help{padding:0 32px 28px;font-size:14px}
-.help a{color:inherit}
-.path{border-top:1px solid var(--line);background:var(--soft);padding:28px 24px 24px;display:flex;align-items:flex-start;justify-content:center}
-.node{display:flex;flex-direction:column;align-items:center;gap:8px;width:120px;text-align:center;font-size:13px;color:var(--muted)}
-.icon{position:relative;width:56px;height:56px;border-radius:50%;background:var(--card);border:1px solid var(--line);display:grid;place-items:center;color:var(--ink)}
-.icon svg{width:28px;height:28px}
-.mark{position:absolute;right:-4px;bottom:-4px;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;border:2px solid var(--soft)}
-.mark svg{width:12px;height:12px}
-.mark.ok{background:var(--ok);color:var(--card)}
-.mark.idle{background:var(--line);color:var(--muted)}
-.link{flex:1;max-width:120px;margin-top:27px;height:2px;background:var(--line);position:relative}
-.link.cut{background:repeating-linear-gradient(90deg,var(--tone) 0 6px,transparent 6px 10px)}
-.link .x{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:24px;height:24px;border-radius:50%;background:var(--tone);color:var(--card);display:grid;place-items:center;border:2px solid var(--soft)}
-.link .x svg{width:12px;height:12px}
-.link .label{position:absolute;left:50%;top:18px;transform:translateX(-50%);white-space:nowrap;font-size:12px;color:var(--tone)}
-.security,.address{--tone:var(--bad);--tone-soft:var(--bad-soft)}
-.rate{--tone:var(--warn);--tone-soft:var(--warn-soft)}
-@media (max-width:520px){.top{padding:24px 20px 20px;gap:14px}.badge{width:44px;height:44px}.badge svg{width:24px;height:24px}
-h1{font-size:20px}dl{padding:0 20px 20px;grid-template-columns:1fr;gap:2px}dd{margin-bottom:8px}
-.help{padding:0 20px 24px}.path{padding:22px 8px 18px}.node{width:72px;font-size:12px}.link{min-width:44px}
-.icon{width:46px;height:46px}.icon svg{width:22px;height:22px}.link{margin-top:22px}.link .label{font-size:11px}}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:48px 24px;background:var(--bg);color:var(--ink);
+font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",Ubuntu,sans-serif;-webkit-font-smoothing:antialiased}
+main{width:100%;max-width:540px}
+.security,.address{--tone:var(--bad)}
+.rate{--tone:var(--warn)}
+.code{margin:0 0 0 -.06em;font-size:96px;line-height:1;font-weight:200;letter-spacing:-.05em;color:var(--tone);font-variant-numeric:tabular-nums}
+h1{margin:28px 0 0;font-size:26px;line-height:1.25;font-weight:600;letter-spacing:-.015em;text-wrap:balance}
+.lead{margin:10px 0 0;color:var(--muted);font-size:17px;text-wrap:pretty}
+.retry{display:flex;flex-wrap:wrap;align-items:center;gap:12px 18px;margin-top:28px}
+.btn{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 20px;border-radius:999px;background:var(--ink);color:var(--bg);
+font-weight:600;font-size:15px;text-decoration:none}
+.btn svg{width:16px;height:16px}
+a:focus-visible{outline:2px solid var(--tone);outline-offset:3px}
+.wait{margin:0;font-size:14px;color:var(--muted)}
+.trace{display:flex;align-items:center;gap:10px;margin:40px 0 0;padding:0;list-style:none;font-size:13px;color:var(--muted);white-space:nowrap}
+.trace li{display:flex;align-items:center;gap:8px}
+.trace .wire{flex:1;min-width:16px;height:1px;background:var(--muted)}
+.trace .wire.cut{background:repeating-linear-gradient(90deg,var(--faint) 0 4px,transparent 4px 8px)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ink)}
+.dot.off{background:none;box-shadow:inset 0 0 0 1.5px var(--faint)}
+.stop{display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--tone);color:var(--bg)}
+.stop svg{width:10px;height:10px}
+.trace .you{color:var(--ink)}
+.trace .hit{color:var(--tone);font-weight:600}
+dl{margin:20px 0 0;padding:20px 0 0;border-top:1px solid var(--line);display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 16px;font-size:14px}
+dl div{display:contents}
+dt{color:var(--muted)}
+dd{margin:0;overflow-wrap:anywhere}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:13.5px}
+.rid{user-select:all}
+.help{margin:24px 0 0;font-size:14px;color:var(--muted)}
+.help a{color:var(--ink);text-underline-offset:3px}
+@media (max-width:520px){body{padding:56px 24px 32px;place-items:start center}.code{font-size:72px}h1{margin-top:20px;font-size:23px}
+.lead{font-size:16px}.retry .btn{width:100%;justify-content:center}dl{grid-template-columns:minmax(0,1fr);gap:0}dd{margin-bottom:10px}
+.trace .sub{display:none}}
+@media (prefers-reduced-motion:no-preference){.btn{transition:opacity .15s}.btn:hover{opacity:.85}}
 "#;
 
-const SVG_SHIELD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/></svg>"#;
-const SVG_ALERT: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/><path d="M12 8v4.5"/><path d="M12 16h.01"/></svg>"#;
-const SVG_CLOCK: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>"#;
-const SVG_PERSON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>"#;
-const SVG_SERVER: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/></svg>"#;
-const SVG_CHECK: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"#;
 const SVG_CROSS: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>"#;
 const SVG_PAUSE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" aria-hidden="true"><path d="M9 6v12M15 6v12"/></svg>"#;
-const SVG_DASH: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" aria-hidden="true"><path d="M7 12h10"/></svg>"#;
+const SVG_RELOAD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>"#;
 
 fn builtin(
     w: &Words,
     reason: Reason,
-    status: u16,
+    req: &Request<'_>,
     url: &str,
     time: &str,
-    request_id: &str,
     help: &str,
 ) -> String {
     let i = reason.index();
-    let (badge, mark, cut) = match reason {
-        Reason::Rate => (SVG_CLOCK, SVG_PAUSE, w.held),
-        _ => (SVG_ALERT, SVG_CROSS, w.refused),
+    let (mark, stop) = match reason {
+        Reason::Security | Reason::Address => (SVG_CROSS, w.refused),
+        Reason::Rate => (SVG_PAUSE, w.held),
+    };
+    // A limit offers to load the same URL again (an empty href is this document's URL,
+    // query included); the wait comes from its Retry-After.
+    let retry = match reason {
+        Reason::Rate => format!(
+            "<div class=\"retry\"><a class=\"btn\" href=\"\">{SVG_RELOAD}{}</a>{}</div>\n",
+            escape(w.retry),
+            req.retry_after.map_or(String::new(), |s| format!(
+                "<p class=\"wait\">{}</p>",
+                escape(&w.wait(s))
+            )),
+        ),
+        _ => String::new(),
     };
     format!(
         "<!DOCTYPE html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"robots\" content=\"noindex\">\n<title>{status} · {title}</title>\n\
          <style>{STYLE}</style>\n</head>\n<body>\n<main class=\"{word}\">\n\
-         <div class=\"top\"><div class=\"badge\">{badge}</div><div>\
-         <div class=\"code\">{status}</div><h1>{title}</h1><p>{message}</p></div></div>\n\
-         <dl>\n<dt>{l_url}</dt><dd class=\"mono\">{url}</dd>\n\
-         <dt>{l_time}</dt><dd>{time}</dd>\n\
-         <dt>{l_rid}</dt><dd><span class=\"mono rid\">{rid}</span></dd>\n</dl>\n\
-         <p class=\"help\">{help}</p>\n\
-         <div class=\"path\" role=\"img\" aria-label=\"{you} → {gateway}: {cut}\">\n\
-         <div class=\"node\"><div class=\"icon\">{SVG_PERSON}</div>{you}</div>\n\
-         <div class=\"link cut\"><span class=\"x\">{mark}</span><span class=\"label\">{cut}</span></div>\n\
-         <div class=\"node\"><div class=\"icon\">{SVG_SHIELD}<span class=\"mark ok\">{SVG_CHECK}</span></div>{gateway}</div>\n\
-         <div class=\"link\"></div>\n\
-         <div class=\"node\"><div class=\"icon\">{SVG_SERVER}<span class=\"mark idle\">{SVG_DASH}</span></div>{site}<br>\
-         <small>{passed}</small></div>\n\
-         </div>\n</main>\n</body>\n</html>\n",
+         <p class=\"code\">{status}</p>\n<h1>{title}</h1>\n<p class=\"lead\">{message}</p>\n\
+         {retry}\
+         <ol class=\"trace\" aria-label=\"{you} → {stop} → {site}: {passed}\">\n\
+         <li class=\"you\"><span class=\"dot\"></span>{you}</li>\n\
+         <li class=\"wire\" aria-hidden=\"true\"></li>\n\
+         <li class=\"hit\"><span class=\"stop\">{mark}</span>{stop}</li>\n\
+         <li class=\"wire cut\" aria-hidden=\"true\"></li>\n\
+         <li><span class=\"dot off\"></span><span>{site}<span class=\"sub\"> · {passed_lower}</span></span></li>\n\
+         </ol>\n<dl>\n\
+         <div><dt>{l_url}</dt><dd class=\"mono\">{url}</dd></div>\n\
+         <div><dt>{l_time}</dt><dd>{time}</dd></div>\n\
+         <div><dt>{l_rid}</dt><dd class=\"mono rid\">{rid}</dd></div>\n\
+         </dl>\n<p class=\"help\">{help}</p>\n</main>\n</body>\n</html>\n",
         lang = w.code,
+        status = req.status,
         title = escape(w.title[i]),
         message = escape(w.message[i]),
         word = reason.word(),
@@ -626,13 +669,20 @@ fn builtin(
         l_time = escape(w.time),
         time = escape(time),
         l_rid = escape(w.request_id),
-        rid = escape(request_id),
+        rid = escape(req.request_id),
         you = escape(w.you),
-        gateway = escape(w.gateway),
+        stop = escape(stop),
         site = escape(w.site),
-        cut = escape(cut),
         passed = escape(w.passed),
+        passed_lower = escape(&lower_first(w.passed)),
     )
+}
+
+/// "Not contacted" as it reads after "Website · ".
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_lowercase().chain(c).collect())
 }
 
 #[cfg(test)]
@@ -654,6 +704,7 @@ mod tests {
             accept_language: lang.map(str::as_bytes),
             request_id: "0a1b2c3d0000000000000007",
             time: UNIX_EPOCH + std::time::Duration::from_secs(1_794_667_562),
+            retry_after: None,
         }
     }
 
@@ -754,11 +805,60 @@ mod tests {
                 .unwrap()
                 .starts_with("default-src 'none'")
         );
+        // A refusal offers no retry.
+        assert!(!html.contains("class=\"btn\""), "{html}");
         let en = p.render(Reason::Rate, &request("/", None, Some("en-GB")));
         assert!(text(&en).contains("Too many requests"));
         assert!(text(&en).contains("class=\"rate\""));
+        // A limit offers to try again, and says when only if it knows.
+        assert!(text(&en).contains("<a class=\"btn\" href=\"\">"));
+        assert!(!text(&en).contains("You can try again in"));
         let addr = p.render(Reason::Address, &request("/", None, None));
         assert!(text(&addr).contains("network address"));
+    }
+
+    #[test]
+    fn a_limit_says_when_to_try_again() {
+        let p = page("{}");
+        let mut req = request("/cart", None, None);
+        req.status = 429;
+        for (secs, en, id) in [
+            (0, "in 1 second.", "dalam 1 detik."),
+            (1, "in 1 second.", "dalam 1 detik."),
+            (60, "in 60 seconds.", "dalam 60 detik."),
+            (119, "in 119 seconds.", "dalam 119 detik."),
+            (120, "in 2 minutes.", "dalam 2 menit."),
+            (121, "in 3 minutes.", "dalam 3 menit."),
+            (3600, "in 60 minutes.", "dalam 60 menit."),
+        ] {
+            req.retry_after = Some(secs);
+            req.accept_language = None;
+            let html = text(&p.render(Reason::Rate, &req)).to_owned();
+            assert!(
+                html.contains(&format!("You can try again {en}")),
+                "{secs}: {html}"
+            );
+            req.accept_language = Some(b"id");
+            let html = text(&p.render(Reason::Rate, &req)).to_owned();
+            assert!(
+                html.contains(&format!("Anda bisa mencoba lagi {id}")),
+                "{secs}"
+            );
+            assert!(html.contains(">Coba lagi</a>"));
+        }
+        // A refusal with a Retry-After (none today) still offers no retry.
+        let html = text(&p.render(Reason::Address, &req)).to_owned();
+        assert!(!html.contains("class=\"btn\""));
+        // JSON carries it for a limit only.
+        req.accept = Some(b"application/json");
+        req.retry_after = Some(60);
+        let v: serde_json::Value =
+            serde_json::from_slice(&p.render(Reason::Rate, &req).body).unwrap();
+        assert_eq!(v["retry_after"], 60);
+        assert_eq!(v["error"], "too_many_requests");
+        let v: serde_json::Value =
+            serde_json::from_slice(&p.render(Reason::Security, &req).body).unwrap();
+        assert!(v.get("retry_after").is_none());
     }
 
     #[test]

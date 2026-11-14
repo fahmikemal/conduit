@@ -29,10 +29,12 @@ CrowdSec added one sentence ("Requests from your address are blocked.").
   "Too many requests", wait and retry. In Indonesian or English from `Accept-Language`, or
   fixed with `language`.
 - URL (no query, at most 300 characters), UTC time as the logs write it, the request id
-  (selectable in one click), an optional `contact` (email, URL or text), and a diagram:
-  visitor, security gateway, site not reached.
-- JSON (`status`, `error`, `message`, `request_id`, `time`, `contact`) when `Accept` names a
-  JSON type and not HTML.
+  (selectable in one click), an optional `contact` (email, URL or text), and one line showing
+  where the request stopped: visitor, "Blocked here" or "Paused here", site not contacted.
+- A limit's page has a "Try again" button (a link to the same URL, no script) and, when the
+  limit sent `Retry-After`, the wait in seconds, or in whole minutes from two minutes up.
+- JSON (`status`, `error`, `message`, `request_id`, `time`, `contact`, and `retry_after` for a
+  limit that sent one) when `Accept` names a JSON type and not HTML.
 - No product name, no rule or category on the page; everything from the request
   HTML-escaped; built-in page sent with `Content-Security-Policy: default-src 'none'; ...`,
   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Language`,
@@ -50,19 +52,48 @@ CrowdSec added one sentence ("Requests from your address are blocked.").
 | ![Security refusal, Indonesian](block-page/security-id-desktop-light.png) | ![Security refusal on a phone, dark](block-page/security-id-phone-dark.png) |
 | ![Rate limit, Indonesian](block-page/rate-id-desktop-light.png) | ![Address refused on a phone](block-page/address-id-phone-light.png) |
 
+## Redesign (14–15 November 2026)
+
+The first page carried a three-node diagram (visitor, "Security gateway" with a green check,
+site) on a card under the details. The built-in page now follows the minimal design in
+[`docs/design/block-page/`](../design/block-page/) (HTML mock-ups, light and dark, desktop and phone, both
+languages), and keeps the facts and the safety rules:
+
+- No card and no icon: the status number large and thin in the status colour (red for a
+  refusal, amber for a limit), the title, one sentence, then the details on the page itself.
+- A limit offers "Try again" (a link to the same URL, no script) and the wait from
+  `Retry-After`; refusals offer no action.
+- One line shows where the request stopped: a filled dot for the visitor, the stop marker
+  with "Blocked here" or "Paused here", a dashed line to a hollow dot, "Website · not
+  contacted" ("not contacted" hidden on a phone). The green check on the gateway is gone; it
+  read as "this passed".
+- URL, time and request id below a hairline; the request id still selects in one click. On a
+  phone the labels go above the values and the button takes the full width.
+- System fonts only (the CSP loads nothing), 44px button, visible focus, a hover fade only
+  without reduced motion.
+
+The six mock-up files were compared with what conduit sends for the same cases (URL, time,
+request id and the wait normalized): all six have the same markup and CSS. The status number
+is drawn at weight 200; where the system font has no thin weight (this Linux host), it shows
+at the nearest weight.
+
 ## Tests
 
 - Unit (`blockpage`): `reasons` (15 plugin/status pairs, including the ones left alone),
   `languages` (11 `Accept-Language` values: q-values, `in`, `*`, q=0, malformed),
   `json_is_for_clients_that_ask`, `the_page_shows_the_request_and_escapes_it` (a path with
-  `<script>`, quotes and `&`; no `conduit` on the page; headers), `long_urls_are_cut`
+  `<script>`, quotes and `&`; no `conduit` on the page; headers; no retry on a refusal, a
+  retry without a wait when the limit gave none), `a_limit_says_when_to_try_again` (0, 1, 60,
+  119, 120, 121 and 3600 seconds in both languages; none on a refusal; `retry_after` in JSON
+  for a limit only), `long_urls_are_cut`
   (multibyte), `json_answer`, `contacts` (email, `mailto:`, link, text, `javascript:` stays
   text, attribute escaping), `templates`, `template_files_are_read_once_and_watched` (size
   limit, unknown placeholder, missing file), `configuration` (`off`, `false`, `true`, unknown
   keys, merge over defaults).
 - e2e `block_page_tells_the_client_why`: exploit page in English with escaping, request id
   matching `X-Request-Id`, defaults' contact; Indonesian by header; JSON; `deny: 403` page vs
-  `deny: 404` plain; 429 with `Retry-After`; `ip_filter` on a site fixed to Indonesian
+  `deny: 404` plain; 429 with `Retry-After: 60`, its "Try again" button and "You can try
+  again in 60 seconds."; `ip_filter` on a site fixed to Indonesian
   keeping the defaults' contact; `block_page: off`; an operator template; HEAD (length, no
   body); `blocked_by` for `ip_filter`, `rules` and `block_exploits:dotfiles` in the access log.
 
@@ -82,17 +113,28 @@ CrowdSec added one sentence ("Requests from your address are blocked.").
 | B10 | template `{{url}}` not escaped | `templates` |
 | B11 | long URLs not cut | `long_urls_are_cut` |
 | B12 | `deny` rule without `blocked_by` | the e2e |
+| B13 | the limit's `Retry-After` not passed to the page | the e2e |
 
-All twelve fail the named tests; the code was restored after each.
+All thirteen fail the named tests with the minimal design (B1 to B12 also failed them with
+the first page); the code was restored after each.
 
 ## Final runs
 
 | Build | Unit | e2e | management |
 |---|---|---|---|
-| `--features console` | 216 | 44 (4 ignored) | 33 |
-| `--no-default-features` | 141 | 44 (4 ignored) | – |
+| `--features console` | 217 | 44 (4 ignored) | 33 |
+| `--no-default-features` | 142 | 44 (4 ignored) | – |
 
 Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fmt` clean.
+
+The e2e suite has intermittent failures under full parallel runs that predate this change:
+20 runs of the no-default build at `d8ed1da` (before the block page) failed once
+(`upstream_flapping`); 20 runs with the block page failed twice (`file_descriptors_run_out`),
+and two earlier runs failed in `block_exploits` (an ordinary request) and
+`compression_does_not_hold_a_stream` (connection refused). Each test passes alone (25 of 25
+for `block_exploits`), none of them refuses a request, and `block_page_tells_the_client_why`
+never failed. The cause (port or descriptor contention between parallel tests) is not
+established here.
 
 ## Not covered
 

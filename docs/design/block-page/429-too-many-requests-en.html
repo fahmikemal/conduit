@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>429 · Too many requests</title>
+<style>
+:root{--bg:#fafaf9;--ink:#1c1b19;--muted:#6b6862;--faint:#d9d6d0;--line:#e7e5e0;
+--bad:#b42318;--warn:#9a5b00;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#111110;--ink:#f4f1ec;--muted:#a19a92;--faint:#3d3b37;--line:#262523;
+--bad:#ff7a6b;--warn:#f0c04f;color-scheme:dark}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:48px 24px;background:var(--bg);color:var(--ink);
+font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",Ubuntu,sans-serif;-webkit-font-smoothing:antialiased}
+main{width:100%;max-width:540px}
+.security,.address{--tone:var(--bad)}
+.rate{--tone:var(--warn)}
+.code{margin:0 0 0 -.06em;font-size:96px;line-height:1;font-weight:200;letter-spacing:-.05em;color:var(--tone);font-variant-numeric:tabular-nums}
+h1{margin:28px 0 0;font-size:26px;line-height:1.25;font-weight:600;letter-spacing:-.015em;text-wrap:balance}
+.lead{margin:10px 0 0;color:var(--muted);font-size:17px;text-wrap:pretty}
+.retry{display:flex;flex-wrap:wrap;align-items:center;gap:12px 18px;margin-top:28px}
+.btn{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 20px;border-radius:999px;background:var(--ink);color:var(--bg);
+font-weight:600;font-size:15px;text-decoration:none}
+.btn svg{width:16px;height:16px}
+a:focus-visible{outline:2px solid var(--tone);outline-offset:3px}
+.wait{margin:0;font-size:14px;color:var(--muted)}
+.trace{display:flex;align-items:center;gap:10px;margin:40px 0 0;padding:0;list-style:none;font-size:13px;color:var(--muted);white-space:nowrap}
+.trace li{display:flex;align-items:center;gap:8px}
+.trace .wire{flex:1;min-width:16px;height:1px;background:var(--muted)}
+.trace .wire.cut{background:repeating-linear-gradient(90deg,var(--faint) 0 4px,transparent 4px 8px)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ink)}
+.dot.off{background:none;box-shadow:inset 0 0 0 1.5px var(--faint)}
+.stop{display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--tone);color:var(--bg)}
+.stop svg{width:10px;height:10px}
+.trace .you{color:var(--ink)}
+.trace .hit{color:var(--tone);font-weight:600}
+dl{margin:20px 0 0;padding:20px 0 0;border-top:1px solid var(--line);display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 16px;font-size:14px}
+dl div{display:contents}
+dt{color:var(--muted)}
+dd{margin:0;overflow-wrap:anywhere}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:13.5px}
+.rid{user-select:all}
+.help{margin:24px 0 0;font-size:14px;color:var(--muted)}
+.help a{color:var(--ink);text-underline-offset:3px}
+@media (max-width:520px){body{padding:56px 24px 32px;place-items:start center}.code{font-size:72px}h1{margin-top:20px;font-size:23px}
+.lead{font-size:16px}.retry .btn{width:100%;justify-content:center}dl{grid-template-columns:minmax(0,1fr);gap:0}dd{margin-bottom:10px}
+.trace .sub{display:none}}
+@media (prefers-reduced-motion:no-preference){.btn{transition:opacity .15s}.btn:hover{opacity:.85}}
+</style>
+</head>
+<body>
+<main class="rate">
+<p class="code">429</p>
+<h1>Too many requests</h1>
+<p class="lead">You sent too many requests in a short time. Wait a moment, then try again.</p>
+<div class="retry"><a class="btn" href=""><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>Try again</a><p class="wait">You can try again in 60 seconds.</p></div>
+<ol class="trace" aria-label="You → Paused here → Website: Not contacted">
+<li class="you"><span class="dot"></span>You</li>
+<li class="wire" aria-hidden="true"></li>
+<li class="hit"><span class="stop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" aria-hidden="true"><path d="M9 6v12M15 6v12"/></svg></span>Paused here</li>
+<li class="wire cut" aria-hidden="true"></li>
+<li><span class="dot off"></span><span>Website<span class="sub"> · not contacted</span></span></li>
+</ol>
+<dl>
+<div><dt>URL</dt><dd class="mono">http://localhost/cart</dd></div>
+<div><dt>Time</dt><dd>2026-11-14 16:41:22 UTC</dd></div>
+<div><dt>Request ID</dt><dd class="mono rid">59f9a6fa0000000000000009</dd></div>
+</dl>
+<p class="help">If you believe this is a mistake, contact <a href="mailto:security@fulltimestore.id">security@fulltimestore.id</a> and include the request ID.</p>
+</main>
+</body>
+</html>
