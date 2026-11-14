@@ -87,3 +87,7 @@ default + console, its provenance matching all 66 source files, passed the seven
 with 18 of 18 checks and started its 24-hour run on Krynox on 13 November 2026 at 14:03 WIB.
 "management storage bounded" has to pass there; this harness does not exercise P1–P3 or the
 network features.
+
+That run was stopped after 1 h 47 min in favour of the release of `6aa3fc8` (which adds
+per-site `real_ip` and `headers` with `match`); its 24-hour run passed all 18 checks:
+[SOAK_RELEASE_20261113.md](SOAK_RELEASE_20261113.md).

@@ -28,6 +28,7 @@ Pingora yang diuji. Putaran pembaruan Markdown tidak mengubah implementasi aplik
 
 | Dokumen | Cakupan |
 |---|---|
+| [SOAK_RELEASE_20261113.md](SOAK_RELEASE_20261113.md) | Soak 24 jam Krynox dari release `6aa3fc8` (`8ce9361f`: P1–P3, fitur jaringan, perbaikan retensi, `real_ip` per site, `headers` dengan `match`): 82.070.084 request, 0 kegagalan di luar gangguan terjadwal, 18 dari 18 check lulus. Harness tidak menguji fitur-fitur baru itu sendiri. |
 | [SOAK_MANAGEMENT_20261112.md](SOAK_MANAGEMENT_20261112.md) | Soak 24 jam Krynox dengan management (build `dff5ea1`): 82.070.124 request, 0 kegagalan di luar gangguan terjadwal, 17 dari 18 check lulus. Check "management storage bounded" gagal karena bug retensi revisi; bug itu sudah diperbaiki sesudahnya. |
 | [ENTERPRISE_NETWORK_VALIDATION.md](ENTERPRISE_NETWORK_VALIDATION.md) | PROXY protocol, mTLS ke upstream dengan CA privat, h2c, TCP keepalive dan drop koneksi CrowdSec: test, mutation check, interop nginx/Caddy/curl, satu celah Pingora (CA tidak masuk reuse key) yang ditangani. Soak dan benchmark belum. |
 | [ENTERPRISE_P1_P3_VALIDATION.md](ENTERPRISE_P1_P3_VALIDATION.md) | Management di belakang reverse proxy, mTLS dan HSTS listener admin, ekspor audit ke SIEM: test, mutation check, interop rsyslog/OpenSSL/nginx, security review dan satu temuan yang sudah diperbaiki. Soak dan benchmark belum. |
