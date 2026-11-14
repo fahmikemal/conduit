@@ -24,6 +24,7 @@ use pingora::upstreams::peer::{H1UpgradePolicy, HttpPeer};
 use pingora::{Error, ErrorSource, ErrorType, Result};
 
 use crate::accesslog::{AccessLog, Entry};
+use crate::blockpage;
 use crate::cache;
 use crate::config::{AccessLogSection, AdminSection, ListenSection, ServerSection, UpgradeMode};
 use crate::files::{self, Accepted, Found, Lookup};
@@ -815,11 +816,39 @@ async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Resu
         session.downstream_session.shutdown().await;
         return Ok(());
     }
-    if local.body.is_empty()
-        && local.status >= 300
-        && local.status != 304
-        && !local.headers.iter().any(|(n, _)| n == header::CONTENT_TYPE)
+    let bare =
+        local.body.is_empty() && !local.headers.iter().any(|(n, _)| n == header::CONTENT_TYPE);
+    if bare
+        && let Some(reason) = local
+            .blocked_by
+            .and_then(|by| blockpage::Reason::of(by, local.status))
+        && let Some(page) = ctx
+            .site
+            .as_ref()
+            .map(|s| s.block_page.clone())
+            .or_else(|| ctx.rt.as_ref().map(|rt| rt.block_page.clone()))
+        && page.enabled()
     {
+        let req = session.req_header();
+        let rendered = page.render(
+            reason,
+            &blockpage::Request {
+                status: local.status,
+                https: ctx.https,
+                host: &ctx.host,
+                path: req.uri.path(),
+                accept: req.headers.get(header::ACCEPT).map(|v| v.as_bytes()),
+                accept_language: req
+                    .headers
+                    .get(header::ACCEPT_LANGUAGE)
+                    .map(|v| v.as_bytes()),
+                request_id: &ctx.request_id,
+                time: SystemTime::now(),
+            },
+        );
+        local.body = rendered.body;
+        local.headers.extend(rendered.headers);
+    } else if bare && local.status >= 300 && local.status != 304 {
         local.body = status_page(local.status);
         local
             .headers

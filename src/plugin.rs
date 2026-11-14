@@ -397,7 +397,11 @@ impl Plugin for RulesPlugin {
         log::debug!("{}: {} matched", req.host, rule.name);
         Gate::Answer(match &rule.action {
             Action::Proxy(route) => return Gate::Route(route.clone()),
-            Action::Deny(status) => Local::status(*status),
+            Action::Deny(status) => {
+                let mut l = Local::status(*status);
+                l.blocked_by = Some("rules");
+                l
+            }
             Action::Redirect { status, to } => {
                 Local::redirect(*status, &to.render(req.https, req.host, req.path, req.uri))
             }
@@ -525,7 +529,11 @@ impl Plugin for IpFilter {
             }
             None => self.allow.is_empty(),
         };
-        (!allowed).then(|| Local::status(self.status))
+        (!allowed).then(|| {
+            let mut l = Local::status(self.status);
+            l.blocked_by = Some("ip_filter");
+            l
+        })
     }
 }
 

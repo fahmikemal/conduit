@@ -7226,6 +7226,186 @@ sites:
     });
 }
 
+#[test]
+fn block_page_tells_the_client_why() {
+    let (up, _) = echo_upstream();
+    let dir = test_dir("block-page");
+    let port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    let template = dir.join("blocked.html");
+    std::fs::write(
+        &template,
+        "<p>{{status}} {{reason}} {{lang}} {{url}} {{request_id}} {{contact}}</p>",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["127.0.0.1:{port}"] }}
+access_log: {{ path: {d}/access.log }}
+defaults:
+  block_page: {{ contact: security@example.com }}
+sites:
+  - id: s
+    hosts: [s.test]
+    upstream: "http://127.0.0.1:{up}"
+    plugins:
+      - block_exploits: {{}}
+      - rules:
+          - {{ match: {{ path: {{ prefix: /admin }} }}, action: {{ deny: 403 }} }}
+          - {{ match: {{ path: {{ prefix: /hidden }} }}, action: {{ deny: 404 }} }}
+      - rate_limit: {{ requests: 1, per: 1m, match: {{ path: {{ prefix: /limited }} }} }}
+  - id: walled
+    hosts: [walled.test]
+    upstream: "http://127.0.0.1:{up}"
+    block_page: {{ language: id }}
+    plugins:
+      - ip_filter: {{ deny: [127.0.0.0/8] }}
+  - id: plain
+    hosts: [plain.test]
+    upstream: "http://127.0.0.1:{up}"
+    block_page: off
+    plugins:
+      - block_exploits: {{}}
+  - id: custom
+    hosts: [custom.test]
+    upstream: "http://127.0.0.1:{up}"
+    block_page: {{ template: {t} }}
+    plugins:
+      - block_exploits: {{}}
+"#,
+            d = dir.display(),
+            t = template.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+
+    // An exploit: the page explains, shows the URL escaped, the request id the response
+    // carries, the contact; it names no rule and no product, and allows no script.
+    let r = http(
+        port,
+        "s.test",
+        "/.env?q=%3Cscript%3E",
+        &[
+            ("Accept", "text/html"),
+            ("Accept-Language", "en-US,en;q=0.9"),
+        ],
+    );
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(
+        r.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    let id = r.header("x-request-id").unwrap().to_owned();
+    assert!(r.body.contains("Request blocked"), "{}", r.body);
+    assert!(r.body.contains("http://s.test/.env<"), "{}", r.body);
+    assert!(r.body.contains(&id));
+    assert!(r.body.contains("href=\"mailto:security@example.com\""));
+    for word in ["dotfiles", "block_exploits", "conduit", "<script", "q="] {
+        assert!(
+            !r.body.to_ascii_lowercase().contains(word),
+            "{word}: {}",
+            r.body
+        );
+    }
+    // In Indonesian for a browser that asks, as JSON for an API client.
+    let r = http(
+        port,
+        "s.test",
+        "/.git/config",
+        &[("Accept-Language", "id-ID,id;q=0.9")],
+    );
+    assert!(r.body.contains("Permintaan diblokir"), "{}", r.body);
+    assert_eq!(r.header("content-language"), Some("id"));
+    let r = http(port, "s.test", "/.env", &[("Accept", "application/json")]);
+    let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"], "request_blocked");
+    assert_eq!(v["status"], 403);
+    assert_eq!(v["request_id"], r.header("x-request-id").unwrap());
+    assert_eq!(v["contact"], "security@example.com");
+
+    // A deny rule with 403 gets the page; one with 404 hides the path behind a plain 404.
+    let r = http(port, "s.test", "/admin", &[]);
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("Request blocked"), "{}", r.body);
+    let r = http(port, "s.test", "/hidden", &[]);
+    assert_eq!(r.status, 404);
+    assert!(r.body.contains("<h1>404 Not Found</h1>"), "{}", r.body);
+    assert!(!r.body.contains("blocked"));
+
+    // A limit: 429 with its Retry-After, and the page says to wait.
+    assert_eq!(http(port, "s.test", "/limited", &[]).status, 200);
+    let r = http(port, "s.test", "/limited", &[]);
+    assert_eq!(r.status, 429);
+    assert!(r.header("retry-after").is_some());
+    assert!(r.body.contains("Too many requests"), "{}", r.body);
+
+    // An address refused, on a site set to Indonesian whatever the client asks.
+    let r = http(port, "walled.test", "/", &[("Accept-Language", "en")]);
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("Akses diblokir"), "{}", r.body);
+    assert!(
+        r.body.contains("mailto:security@example.com"),
+        "defaults' contact"
+    );
+
+    // block_page: off keeps the plain status page.
+    let r = http(port, "plain.test", "/.env", &[]);
+    assert_eq!(r.status, 403);
+    assert!(r.body.contains("<h1>403 Forbidden</h1>"), "{}", r.body);
+
+    // An operator's template, filled (escaping is covered by the unit tests: the request
+    // line cannot carry a raw `<`, so the URL shows the path as sent).
+    let r = http(port, "custom.test", "/.env/%3Cb%3E", &[]);
+    assert_eq!(r.status, 403);
+    let id = r.header("x-request-id").unwrap();
+    assert_eq!(
+        r.body,
+        format!(
+            "<p>403 security en http://custom.test/.env/%3Cb%3E {id} \
+             <a href=\"mailto:security@example.com\">security@example.com</a></p>"
+        )
+    );
+    assert_eq!(r.header("content-security-policy"), None);
+
+    // HEAD: the length of the page, no body.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"HEAD /.env HTTP/1.1\r\nHost: s.test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let head = String::from_utf8(read_all(&mut s)).unwrap();
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(head.ends_with("\r\n\r\n"), "a body after HEAD: {head}");
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length: ")
+                .map(|v| v.trim().parse().unwrap())
+        })
+        .unwrap();
+    assert!(len > 1000, "{len}");
+
+    // The access log names what refused, including ip_filter and rules.
+    wait_until("access log lines", Duration::from_secs(5), || {
+        std::fs::read_to_string(dir.join("access.log")).is_ok_and(|l| {
+            l.contains("\"blocked_by\":\"ip_filter\"")
+                && l.contains("\"blocked_by\":\"rules\"")
+                && l.contains("\"blocked_by\":\"block_exploits:dotfiles\"")
+        })
+    });
+}
+
 /// A DNS server on 127.0.0.1 for one name: A records from `answer` (none: NXDOMAIN;
 /// `None` in the outer option: no reply at all).
 fn dns_server(name: &'static str, answer: Arc<Mutex<Option<Vec<std::net::Ipv4Addr>>>>) -> u16 {

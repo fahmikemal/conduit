@@ -631,11 +631,6 @@ pub fn drop_banned(shared: &Shared, ip: IpAddr) -> pingora::Result<()> {
 
 static X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
-const BAN_PAGE: &str = "<!DOCTYPE html>\r\n<html>\r\n<head><meta charset=\"utf-8\">\
-    <title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1>\
-    <p>Requests from your address are blocked.</p></center>\r\n<hr><center>conduit</center>\r\n\
-    </body>\r\n</html>\r\n";
-
 /// The `crowdsec:` section, checked and ready; rebuilt with every reload.
 pub struct Plan {
     pub lapi_url: String,
@@ -646,7 +641,8 @@ pub struct Plan {
     source: String,
     pub update_interval: Duration,
     lapi: httpc::Client,
-    ban_page: Bytes,
+    /// `ban_page`; without it the site's block page (or the plain status page) answers.
+    ban_page: Option<Bytes>,
     pub appsec: Option<AppSec>,
     /// `drop_connections`: close a banned client's connections before TLS or HTTP.
     pub drop_connections: bool,
@@ -728,9 +724,11 @@ impl Plan {
         let ban_page = match &c.ban_page {
             Some(p) => {
                 watched.push(p.into());
-                Bytes::from(std::fs::read(p).map_err(|e| format!("crowdsec.ban_page {p}: {e}"))?)
+                Some(Bytes::from(
+                    std::fs::read(p).map_err(|e| format!("crowdsec.ban_page {p}: {e}"))?,
+                ))
             }
-            None => Bytes::from_static(BAN_PAGE.as_bytes()),
+            None => None,
         };
         let appsec = match &c.appsec {
             Some(a) => {
@@ -775,18 +773,22 @@ impl Plan {
     /// The response to a refused client.
     pub fn refuse(&self, status: u16, by: &'static str) -> Local {
         metrics::CROWDSEC_BLOCKED.with_label_values(&[by]).inc();
-        Local {
-            status,
-            headers: vec![
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/html; charset=utf-8"),
-                ),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            ],
-            body: self.ban_page.clone(),
-            blocked_by: Some(by),
-        }
+        let mut local = match &self.ban_page {
+            Some(page) => Local::with_body(
+                status,
+                vec![
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+                page.clone(),
+            ),
+            None => Local::status(status),
+        };
+        local.blocked_by = Some(by);
+        local
     }
 }
 
@@ -1498,7 +1500,8 @@ mod tests {
             .unwrap();
         assert_eq!(refused.status, 403);
         assert_eq!(refused.blocked_by, Some("crowdsec"));
-        assert!(refused.body.starts_with(b"<!DOCTYPE html>"));
+        // No ban_page: the body is left to the block page (or the plain status page).
+        assert!(refused.body.is_empty());
         assert!(
             site.plugins
                 .request(&view("192.0.2.100"), &mut Vec::new())

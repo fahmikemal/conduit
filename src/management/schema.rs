@@ -179,6 +179,30 @@ const SITE: &[Field] = &[
         &["append", "replace"],
     ),
     f(
+        "block_page.enabled",
+        "Block page",
+        "bool",
+        "Explain a refusal (403 from a security plugin, 429 or 503 from a limit) with the URL, time and request id; off: the plain status page. Defaults to defaults.block_page",
+        "false",
+    ),
+    f(
+        "block_page.contact",
+        "Block page contact",
+        "text",
+        "Shown on the block page with the request id: an email address, an https:// URL or text",
+        "security@example.com",
+    ),
+    c(
+        f(
+            "block_page.language",
+            "Block page language",
+            "enum",
+            "auto: from the browser's Accept-Language, English when it names neither",
+            "id",
+        ),
+        &["auto", "en", "id"],
+    ),
+    f(
         "upstream_host",
         "Upstream Host",
         "text",

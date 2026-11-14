@@ -151,9 +151,10 @@ bouncer
   replay buffer. Larger or chunked bodies are checked by their headers only. If AppSec does not
   answer within `timeout` (default 200 ms), the request is let through or refused according to
   `failure_action`.
-- Refused clients get a 403 with an HTML page (replaceable with `ban_page`). The access log
-  records `"blocked_by": "crowdsec"` or `"appsec"` (others: `"rate_limit"`, `"concurrency"`,
-  `"mtls"`, `"basic_auth"`, `"forward_auth"`, `"block_exploits:<category>"`).
+- Refused clients get a 403 with the block page (below; replaceable with `ban_page`). The
+  access log records `"blocked_by": "crowdsec"` or `"appsec"` (others: `"rate_limit"`,
+  `"concurrency"`, `"ip_filter"`, `"rules"`, `"mtls"`, `"basic_auth"`, `"forward_auth"`,
+  `"block_exploits:<category>"`).
 - A CrowdSec parser for conduit's JSON access log is in [`deploy/crowdsec/`](../deploy/crowdsec/).
   It fills the same fields as the nginx parser, so the hub's stock `http-*` scenarios work as
   they are.
@@ -285,6 +286,14 @@ bouncer
   exempts categories for matching requests. The access log records
   `"blocked_by": "block_exploits:<category>"`, the metric is
   `conduit_block_exploits_total{site, category, action}`.
+- **Block page** (`src/blockpage.rs`, `defaults.block_page` and per site): a refusal by a
+  security plugin (403 from `block_exploits`, AppSec, `deny: 403`, `crowdsec`, `ip_filter`) or
+  a limit (429/503) gets a page with the reason in one sentence, the URL without the query,
+  the UTC time, the request id and an optional contact, in English or Indonesian from
+  `Accept-Language`, or JSON when the client asks for JSON. It names no product and no rule,
+  escapes everything from the request and carries a script-free CSP. Other statuses (a
+  `deny: 404` that hides a path) and answers with their own body are left alone. An operator's
+  HTML `template` with `{{placeholders}}` can replace the page.
 - `headers`: set/remove request headers to the upstream and response headers.
 - `ip_filter`: allow/deny CIDRs by real client IP.
 - `crowdsec`: refuse clients with a CrowdSec decision, and optionally check requests with

@@ -1277,6 +1277,98 @@ pub struct Defaults {
     /// client address (`append`, nginx's `$proxy_add_x_forwarded_for`), or the real client
     /// address alone (`replace`, nginx's `$remote_addr`).
     pub forwarded_for: ForwardedFor,
+    /// The page a client gets when a security plugin refuses it (403) or a limit holds it
+    /// back (429, 503). A site's `block_page` overrides the keys it sets.
+    pub block_page: BlockPageConfig,
+}
+
+/// `defaults.block_page` and a site's `block_page`: `off`, `false`, or settings. Keys left
+/// out come from `defaults.block_page`, then from the built-in defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockPageConfig {
+    /// `false` (or `block_page: off`): the plain status page instead.
+    pub enabled: Option<bool>,
+    /// Who to contact, shown with the request id: an email address, an `https://` URL or text.
+    pub contact: Option<String>,
+    /// An HTML file used instead of the built-in page, with `{{placeholders}}`.
+    pub template: Option<String>,
+    /// `auto` (from `Accept-Language`), `en` or `id`.
+    pub language: Option<BlockPageLanguage>,
+}
+
+/// The language of the block page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockPageLanguage {
+    /// The client's `Accept-Language`, English when it names neither.
+    #[default]
+    Auto,
+    En,
+    Id,
+}
+
+impl<'de> Deserialize<'de> for BlockPageConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Settings {
+            #[serde(default)]
+            enabled: Option<bool>,
+            #[serde(default)]
+            contact: Option<String>,
+            #[serde(default)]
+            template: Option<String>,
+            #[serde(default)]
+            language: Option<BlockPageLanguage>,
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = BlockPageConfig;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("off, true or a map of block page settings")
+            }
+            fn visit_bool<E: de::Error>(self, on: bool) -> Result<BlockPageConfig, E> {
+                Ok(BlockPageConfig {
+                    enabled: Some(on),
+                    ..BlockPageConfig::default()
+                })
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<BlockPageConfig, E> {
+                match v {
+                    "off" | "false" => self.visit_bool(false),
+                    "on" | "true" => self.visit_bool(true),
+                    _ => Err(E::custom(format!(
+                        "block_page: expected off, true or a map, got {v:?}"
+                    ))),
+                }
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<BlockPageConfig, E> {
+                Ok(BlockPageConfig::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<BlockPageConfig, A::Error> {
+                let s: Settings = from_map(map)?;
+                Ok(BlockPageConfig {
+                    enabled: s.enabled,
+                    contact: s.contact,
+                    template: s.template,
+                    language: s.language,
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl BlockPageConfig {
+    /// This site's settings over `defaults`: each key the site sets wins.
+    pub fn over(&self, defaults: &BlockPageConfig) -> BlockPageConfig {
+        BlockPageConfig {
+            enabled: self.enabled.or(defaults.enabled),
+            contact: self.contact.clone().or_else(|| defaults.contact.clone()),
+            template: self.template.clone().or_else(|| defaults.template.clone()),
+            language: self.language.or(defaults.language),
+        }
+    }
 }
 
 /// `defaults.forwarded_for` and a site's `forwarded_for`.
@@ -1329,6 +1421,7 @@ impl Default for Defaults {
             compression: true,
             server_header: ServerHeader::default(),
             forwarded_for: ForwardedFor::Append,
+            block_page: BlockPageConfig::default(),
         }
     }
 }
@@ -1595,6 +1688,9 @@ pub struct SiteConfig {
     /// Overrides `defaults.forwarded_for` for this site.
     #[serde(default)]
     pub forwarded_for: Option<ForwardedFor>,
+    /// Overrides the keys of `defaults.block_page` it sets.
+    #[serde(default)]
+    pub block_page: BlockPageConfig,
     /// `Host` sent upstream. By default the client's own `Host` is passed through.
     #[serde(default)]
     pub upstream_host: Option<String>,

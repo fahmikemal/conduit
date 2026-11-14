@@ -8,6 +8,7 @@ pub mod accesslog;
 pub mod acme;
 pub mod admin;
 pub mod auth;
+pub mod blockpage;
 pub mod cache;
 pub mod config;
 #[cfg(feature = "console")]

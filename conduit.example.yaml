@@ -87,6 +87,10 @@ defaults:
                                     # (never text/event-stream; streams flushed per piece)
   # forwarded_for: append           # X-Forwarded-For: append (client's entries + its address,
                                     # $proxy_add_x_forwarded_for) or replace ($remote_addr)
+  # block_page:                     # what a refused client sees (403 from a security plugin,
+  #   contact: security@example.com # 429/503 from a limit): reason, URL, time, request id;
+  #   language: auto                # JSON for API clients. auto | en | id. off: plain page.
+  #   template: /etc/conduit/blocked.html   # own HTML with {{request_id}}, {{url}}, ...
   # server_header: conduit          # Server header on every response, exactly as written
                                     # (no version), replacing the upstream's. Default conduit,
                                     # which lets tools such as Wappalyzer identify it. off:

@@ -94,7 +94,7 @@ files are:
 - `mtls.ca` files;
 - `ca`, `client_cert` and `client_key` of [upstream pools](#4-upstream-pools);
 - files served by the `file` action of rules;
-- `default_site.page` and `crowdsec.ban_page`.
+- `default_site.page`, `crowdsec.ban_page` and `block_page.template` files.
 
 A new runtime is built completely before publication. Each request holds the runtime
 snapshot it started with, so a reload does not replace its routing or plugin state mid-request.
@@ -334,6 +334,67 @@ Defaults for every site; most can be overridden per site.
 | `compression` | `true` | yes | Compress text-like responses the upstream left uncompressed. See [section 14](#14-compression). |
 | `server_header` | `conduit` | no | The `Server` header of every response, sent exactly as written; it replaces the upstream's. `off` (or `false`): conduit sends none, and the upstream's passes through. 1 to 64 printable ASCII characters without surrounding spaces. |
 | `forwarded_for` | `append` | yes | The `X-Forwarded-For` sent upstream. `append`: the client's own entries, then the real client address (nginx's `$proxy_add_x_forwarded_for`). `replace`: the real client address alone (nginx's `$remote_addr`). See [section 12](#12-headers-conduit-adds-and-passes). |
+| `block_page` | on | yes | What a refused client sees: a page with the reason, the URL, the time and the request id, or JSON for API clients. `off` (or `false`): the plain status page. See [Block page](#block-page); a site's `block_page` overrides the keys it sets. |
+
+### Block page
+
+```yaml
+defaults:
+  block_page:
+    contact: security@example.com     # an email address, an https:// URL, or text
+    language: auto                    # auto (Accept-Language), en, id
+    # template: /etc/conduit/blocked.html
+sites:
+  - id: shop
+    block_page: { language: id }      # keeps the defaults' contact
+  - id: internal
+    block_page: off                   # the plain status page
+```
+
+When a security plugin refuses a request with 403 (`block_exploits`, AppSec, a `deny: 403`
+rule, `crowdsec`, `ip_filter`) or a limit holds it back with 429 or 503 (`rate_limit`,
+`concurrency`), the client gets a page that explains it instead of a bare status page:
+
+- a title and one sentence for the kind of refusal: the request looked like a threat, the
+  client's address is refused, or too many requests (wait, then try again);
+- the URL (scheme, host and path, without the query; cut at 300 characters), the time (UTC,
+  as the logs write it) and the request id, which the response also carries as
+  `X-Request-Id`, so a visitor can quote it and the operator can find the log lines;
+- who to contact, when `contact` is set;
+- a small diagram: the visitor, the security gateway that stopped the request, and the site
+  the request never reached.
+
+The page names no product and no rule, so a scanner learns nothing about what caught it;
+the access log's `blocked_by` and the plugin's log line carry that. Everything taken from
+the request is HTML-escaped. The built-in page has no script, loads nothing, and is sent with
+`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; ...`, along with
+`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Language` and
+`Vary: Accept, Accept-Language`. It follows the visitor's light or dark setting and fits a
+phone screen.
+
+A client whose `Accept` names a JSON type and not HTML gets JSON instead:
+
+```json
+{"status":403,"error":"request_blocked","message":"This request was blocked because it looked like a threat to the security of this site.","request_id":"2785a9d30000000000000006","time":"2026-11-14T15:39:21Z","contact":"security@example.com"}
+```
+
+`error` is `request_blocked`, `access_blocked` or `too_many_requests`.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | `false` (or `block_page: off`): the plain status page ([section 15](#15-responses-conduit-generates)). |
+| `contact` | unset | Shown with the request id: an email address (a `mailto:` link), an `http://` or `https://` URL (a link), or text. At most 200 characters. |
+| `language` | `auto` | `auto`: the supported language the client's `Accept-Language` prefers (Indonesian or English), English when it names neither. `en` or `id`: always that one. |
+| `template` | unset | An HTML file (UTF-8, at most 256 KiB) used instead of the built-in page. Read at load and watched. Placeholders, each HTML-escaped: `{{status}}`, `{{title}}`, `{{message}}`, `{{help}}` (the contact sentence), `{{url}}`, `{{time}}`, `{{request_id}}`, `{{contact}}` (a link when it is one), `{{lang}}` (`en`, `id`), `{{reason}}` (`security`, `address`, `rate`). An unknown placeholder is an error. No Content-Security-Policy is added, so the page may load its own assets. JSON clients still get JSON. |
+
+Left as they are:
+
+- refusals with another status: a `deny: 404` or `ip_filter: { status: 404 }` that hides a
+  path keeps the plain 404 page, a 444 closes the connection;
+- answers that carry their own body: `respond`, `basic_auth` and `forward_auth` (their
+  challenge or the auth service's answer), `mtls` (the reason in text), and
+  `crowdsec.ban_page` when it is set;
+- `HEAD` requests get the headers and the length, no body.
 
 ### `access_log`
 
@@ -491,7 +552,7 @@ section the plugin is an error.
 | `scenarios_containing` | `[]` | Only decisions whose scenario contains one of these strings. |
 | `scenarios_not_containing` | `[]` | Leave out decisions whose scenario contains one of these strings. |
 | `ca_file` | unset | CA certificate (PEM) for an `https://` local API or AppSec URL, instead of the system store. |
-| `ban_page` | built-in page | HTML file returned with 403 to refused clients. |
+| `ban_page` | unset | HTML file returned with 403 to refused clients. Unset: the site's [block page](#block-page) (the plain status page when it is off). |
 | `appsec` | unset | The AppSec component (WAF), for sites with `crowdsec: { appsec: true }`. |
 | `drop_connections` | `false` | Also close connections from addresses with a decision before the TLS handshake or the first HTTP byte, for every site on the listeners, not only those with the `crowdsec` plugin. Under attack this costs far less than a TLS handshake and a 403 per request; the client sees the connection closed instead of the ban page. Counted as `conduit_connections_refused_total{reason="crowdsec"}`. Behind [PROXY protocol](#listen) the address the header names is judged; a connection from a proxy that the top-level [`real_ip`](#real_ip) or any site's trusts is judged per request by the plugin instead. Applies at once on reload. |
 
@@ -515,8 +576,8 @@ How decisions work:
   like banned ones, which is CrowdSec's fallback for remediations a bouncer does not support.
 - When the local API cannot be reached, the decisions already held keep applying until they
   expire, and the next successful pull fetches the full list again.
-- A refused client gets 403 with the ban page and `Cache-Control: no-store`. The access log
-  line says `"blocked_by": "crowdsec"` (or `"appsec"`).
+- A refused client gets 403 with the [block page](#block-page) (or `ban_page`) and
+  `Cache-Control: no-store`. The access log line says `"blocked_by": "crowdsec"` (or `"appsec"`).
 - Clients are checked by their real address ([`real_ip`](#real_ip)), so behind Cloudflare a
   visitor is blocked, not Cloudflare.
 
@@ -525,7 +586,7 @@ request's method, target, headers and client address to AppSec (as CrowdSec's
 `X-Crowdsec-Appsec-*` headers), with the body when its length is declared, within
 `body_limit`, and the client is not waiting for `100 Continue`. Chunked or larger bodies are
 not sent; AppSec then judges the headers alone. A 200 verdict lets the request through; a
-403 verdict refuses it with the status AppSec names (403 by default) and the ban page. The
+403 verdict refuses it with the status AppSec names (403 by default) and the block page. The
 body read for AppSec is forwarded upstream unchanged.
 
 ### `cache`
@@ -831,6 +892,7 @@ sites:
 | `real_ip` | the top-level `real_ip` | `false` (believe no proxy), or the `header`, `trusted` and `recursive` that differ for this site ([per site](#per-site)). |
 | `compression` | `defaults.compression` | |
 | `forwarded_for` | `defaults.forwarded_for` | `append` or `replace` ([section 12](#12-headers-conduit-adds-and-passes)). |
+| `block_page` | `defaults.block_page` | `off`, or the [block page](#block-page) keys to change for this site. |
 | `upstream_host` | the client's `Host` | `Host` sent upstream. |
 | `mtls` | unset | Client certificates ([section 11](#client-certificates-mtls)). |
 | `plugins` | `[]` | Plugins, run in order ([sections 7](#7-the-rules-plugin) and [8](#8-the-other-plugins)). |
@@ -996,8 +1058,10 @@ Each rule has exactly one action.
 action: { deny: 403 }
 ```
 
-Answers with this status (200 to 599) and no body of its own. Statuses of 300 and above get
-conduit's small HTML status page ([section 15](#15-responses-conduit-generates)).
+Answers with this status (200 to 599) and no body of its own. With 403 the client gets the
+[block page](#block-page); other statuses of 300 and above get conduit's small HTML status
+page ([section 15](#15-responses-conduit-generates)), so a `deny: 404` still looks like a
+missing page. Logged with `"blocked_by": "rules"`.
 
 `deny: 444` is nginx's 444: no answer at all. On HTTP/1 the connection closes without a byte
 (requests the client pipelined behind it are dropped too); on HTTP/2 the stream is reset and
@@ -1293,7 +1357,8 @@ With `match`, for example a header on one endpoint only:
 | `deny` | `[]` | Clients in these CIDRs are always refused, even when also allowed. |
 | `status` | `403` | Status for refused clients; 4xx or 5xx. |
 
-The client is the real client address ([`real_ip`](#real_ip)).
+The client is the real client address ([`real_ip`](#real_ip)). Refused clients get the
+[block page](#block-page) with 403 and are logged with `"blocked_by": "ip_filter"`.
 
 ### `crowdsec`
 
@@ -1998,7 +2063,8 @@ too.
 | 503 | `basic_auth` could not get a turn at hashing within 5 s |
 | 504 | upstream connect, TLS handshake, read or write timeout |
 
-Local responses with an empty body, a status of 300 or above (except 304) and no
+Refusals by a security plugin (403) or a limit (429, 503) get the [block page](#block-page).
+Other local responses with an empty body, a status of 300 or above (except 304) and no
 `Content-Type` get a small HTML page naming the status, signed `conduit`. When proxying
 fails (502, 504, a 413 for a body that grew past the limit), the error response closes the
 client connection; so does a local answer to a request whose body was not read. A client
@@ -2032,7 +2098,7 @@ With `access_log.path` set, each request writes one JSON object per line:
 | `tls` | on TLS connections | `TLSv1.2`, `TLSv1.3` |
 | `user_agent`, `referer` | when sent | |
 | `error` | when the request failed | the error type |
-| `blocked_by` | when refused | `crowdsec`, `appsec`, `mtls`, `rate_limit`, `concurrency`, `basic_auth`, `forward_auth`, `block_exploits:<category>` |
+| `blocked_by` | when refused | `crowdsec`, `appsec`, `mtls`, `ip_filter`, `rules` (a `deny` action), `rate_limit`, `concurrency`, `basic_auth`, `forward_auth`, `block_exploits:<category>` |
 | `cache` | sites with `cache:` | `hit`, `stale`, `revalidated`, `miss`, `uncacheable`, `bypass` |
 
 Lines are written by one background thread: request threads format into per-thread buffers,
@@ -2101,6 +2167,7 @@ Metrics:
 | `default_server` | `default_site.page` (or 404) |
 | `server_name _; return 444;` | `default_site: { close: true }` |
 | `return 444;` | `deny: 444` |
+| `error_page 403 /blocked.html;` (for refusals) | `block_page: { template: blocked.html }` |
 | `ssl_certificate`, `ssl_certificate_key` | `tls.certs`, selected by SNI ([section 11](#certificate-selection)) |
 | certbot | `acme: true`, or `tls.acme_webroot` for an external client |
 | `return 301 https://$host$request_uri;` | `force_https: true` |
@@ -2165,7 +2232,8 @@ Metrics:
 - **Header names.** conduit's `headers` plugin and match conditions compare header names
   case-insensitively; values are compared exactly.
 - **No equivalent** for: variables and `map`, `if`, `error_page` and
-  `proxy_intercept_errors` (conduit's error pages are fixed), `satisfy any`
+  `proxy_intercept_errors` (conduit's error pages are fixed, except the
+  [block page](#block-page), which takes a `template`), `satisfy any`
   (plugins all have to pass), per-location certificates, streams (TCP and UDP proxying), and
   Lua or njs scripting. Cleartext HTTP/2 to clients (`listen 80 http2`) is
   [`listen.h2c`](#listen), with prior knowledge only.

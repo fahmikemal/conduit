@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 
+use crate::blockpage::{BlockPage, Templates};
 use crate::cache::SiteCache;
 use crate::config::{
     AcmeSection, CacheSection, CertConfig, Config, ForwardedFor, ServerHeader, SiteConfig,
@@ -40,6 +41,8 @@ pub struct Site {
     pub realip: Arc<RealIp>,
     pub compression: bool,
     pub forwarded_for: ForwardedFor,
+    /// What a refused client sees (`block_page`, over `defaults.block_page`).
+    pub block_page: Arc<BlockPage>,
     pub upstream_host: Option<HeaderValue>,
     pub mtls: Option<Mtls>,
     pub plugins: Chain,
@@ -320,6 +323,8 @@ pub struct Runtime {
     pub default_page: Option<Bytes>,
     /// `default_site.close`: unknown hosts get no answer (444).
     pub default_close: bool,
+    /// `defaults.block_page`, for hosts that match no site.
+    pub block_page: Arc<BlockPage>,
     /// Requests for hosts that match no site.
     pub default_metrics: SiteMetrics,
     pub acme_webroot: Option<PathBuf>,
@@ -432,6 +437,7 @@ fn compile_site(
     watched: &mut Vec<PathBuf>,
     env: &mut BuildEnv<'_>,
     realip: &Arc<RealIp>,
+    pages: &mut Templates,
 ) -> Result<Site, String> {
     let d = &cfg.defaults;
     if !valid_id(&sc.id) {
@@ -502,6 +508,10 @@ fn compile_site(
         return Err("a proxy rule without its own upstream needs the site's upstream".into());
     }
     let read_timeout = sc.read_timeout.unwrap_or(d.read_timeout).0;
+    let block_page = Arc::new(
+        BlockPage::build(&sc.block_page.over(&d.block_page), pages, watched)
+            .map_err(|e| e.to_string())?,
+    );
     Ok(Site {
         id: Arc::from(sc.id.as_str()),
         pool,
@@ -516,6 +526,7 @@ fn compile_site(
         realip,
         compression: sc.compression.unwrap_or(d.compression),
         forwarded_for: sc.forwarded_for.unwrap_or(d.forwarded_for),
+        block_page,
         upstream_host: header("upstream_host", &sc.upstream_host)?,
         mtls,
         plugins,
@@ -578,6 +589,11 @@ pub fn build(
     let mut sites = Vec::new();
     let mut ids = HashSet::new();
     let mut trusts = HashMap::new();
+    let mut pages = Templates::new();
+    let default_block_page = Arc::new(
+        BlockPage::build(&cfg.defaults.block_page, &mut pages, &mut watched)
+            .map_err(|e| format!("defaults: {e}"))?,
+    );
     let realip = Arc::new(RealIp::new(
         &cfg.real_ip.header,
         &cfg.real_ip.trusted,
@@ -598,6 +614,7 @@ pub fn build(
                 &mut watched,
                 &mut env,
                 &realip,
+                &mut pages,
             )
             .map_err(|e| format!("site {:?}: {e}", sc.id))?,
         );
@@ -748,6 +765,7 @@ pub fn build(
             trusted_proxies,
             default_page,
             default_close: cfg.default_site.close,
+            block_page: default_block_page,
             default_metrics: SiteMetrics::new("-", false),
             acme_webroot,
             acme: acme.map(Arc::new),
