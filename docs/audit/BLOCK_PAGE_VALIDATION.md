@@ -100,4 +100,7 @@ Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fm
 - Time is UTC, to match the logs; the page has no script to show the visitor's local time.
 - The console's Security screen still counts only the plugins it counted before; `ip_filter`
   and `deny` refusals are in the access log, not in its "Blocked by" list.
-- No soak has run this change yet; the release with it must pass smoke and soak first.
+- Release `535c0b51` (PGO, default and console, built from `fdc4b78` with a clean tree) passed
+  the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 14 November
+  23:01 WIB. The harness does not refuse requests, so it shows the release holds up under
+  load, not the page itself.
