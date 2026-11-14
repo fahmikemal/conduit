@@ -91,7 +91,11 @@ Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fm
 
 ## Not covered
 
-- No soak has run this change yet; the release with it must pass smoke and soak first.
+- Release `69c7514e` (PGO, default and console, built from `d8ed1da` with a clean tree) passed
+  the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 14 November
+  18:19 WIB. It replaced the soak of `f68da75b`, stopped after 35 minutes without a verdict.
+  The harness does not exercise `resolve_interval`; the soak shows the release holds up under
+  the usual load, the tests and the aardvark run above cover the feature.
 - The stub resolver has no search domains, no `/etc/hosts` and no DNSSEC; names must be fully
   qualified for the servers given (aardvark and Docker's embedded DNS answer bare container
   names). SRV records are not used.
