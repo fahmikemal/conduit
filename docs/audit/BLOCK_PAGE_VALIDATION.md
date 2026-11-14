@@ -144,5 +144,6 @@ established here.
   and `deny` refusals are in the access log, not in its "Blocked by" list.
 - Release `535c0b51` (PGO, default and console, built from `fdc4b78` with a clean tree) passed
   the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 14 November
-  23:01 WIB. The harness does not refuse requests, so it shows the release holds up under
-  load, not the page itself.
+  23:01 WIB. It was replaced after 2 h by release `201c84a8` (`df9ed56`, the minimal design):
+  smoke 18 of 18, 24-hour soak from 15 November 01:10 WIB. The harness does not refuse
+  requests, so it shows the release holds up under load, not the page itself.
