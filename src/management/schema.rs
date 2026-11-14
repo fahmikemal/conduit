@@ -168,6 +168,16 @@ const SITE: &[Field] = &[
         "Compress responses; defaults to the compression section",
         "true",
     ),
+    c(
+        f(
+            "forwarded_for",
+            "X-Forwarded-For",
+            "enum",
+            "append: the client's entries, then its address; replace: its address only. Defaults to defaults.forwarded_for",
+            "replace",
+        ),
+        &["append", "replace"],
+    ),
     f(
         "upstream_host",
         "Upstream Host",

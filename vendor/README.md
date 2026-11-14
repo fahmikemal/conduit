@@ -28,9 +28,10 @@ the earlier fork patches; the new H2 change and its validation are documented se
 - The `Dockerfile` copies `vendor/` into the release build. `.dockerignore` drops `.git` and
   `target` inside it.
 - `.graphifyignore` excludes `vendor/pingora/` from the graph. This file stays in.
-- Besides the fork commits, `scripts/prepare-vendor.sh` applies two checked-in patches over
-  the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below) and
-  `pingora-pre-handshake-plaintext.patch` (below).
+- Besides the fork commits, `scripts/prepare-vendor.sh` applies four checked-in patches over
+  the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below),
+  `pingora-pre-handshake-plaintext.patch`, `pingora-compression-flush.patch` and
+  `pingora-h1-header-timeout.patch` (below).
 
 ## Patches
 
@@ -110,6 +111,39 @@ nothing changes. conduit uses it for `listen.proxy_protocol` and
 `test_pre_tls_callback_runs_on_plaintext_endpoints` in `pingora-core` (it fails without the
 patch: the request reads the PROXY bytes); conduit's e2e
 `proxy_protocol_and_crowdsec_connection_drops`. A candidate for upstream.
+
+### `pingora-compression-flush.patch`
+
+Pingora's response compressors (gzip, brotli, zstd and dictionary zstd) wrote each body chunk
+into the encoder and emitted only what the encoder had already produced, which for gzip is
+nothing until its block buffer fills. A stream therefore stalled: a Server-Sent Events event
+of 100 bytes left as the 10-byte gzip header, and the event itself only once tens of
+kilobytes more had arrived. On the gateway a PocketBase realtime stream through conduit
+delivered 10 bytes in 6 seconds, the same stream through nginx its 123-byte first event at
+once. Every chunk that is not the last is now followed by a sync flush (`Z_SYNC_FLUSH`, the
+brotli and zstd flush operations), as nginx's gzip filter does for an unbuffered upstream
+(`proxy_buffering off`), so what the upstream sends reaches the client when it is sent. The
+cost is a few bytes per chunk: measured on 600 KB of text at level 1, +0.1% with 64 KiB
+chunks, +0.4% with 16 KiB, +2.4% with 4 KiB (conduit's file server sends 128 KiB chunks).
+conduit additionally never compresses `text/event-stream` (`src/proxy.rs`, `compressible`),
+because a compressor held by a long-lived stream keeps its state (about 256 KiB for gzip)
+for the life of the connection. Tests: `gzip_flushes_every_chunk_that_is_not_the_last`,
+`brotli_…` and `zstd_…` in `pingora-core` (each fails without the patch), and Pingora's own
+`compress_zstd_data`, which asserted the buffering and now asserts the flush; conduit's e2e
+`compression_does_not_hold_a_stream`. A candidate for upstream.
+
+### `pingora-h1-header-timeout.patch`
+
+Pingora gives a new HTTP/1 connection 60 seconds (a fixed `set_keepalive(Some(60))`) to start
+its first request, and a request header as long as the session's read timeout (60 seconds,
+fork commit `7ffe1c4`), which also bounds every read of the body. nginx keeps these apart:
+`client_header_timeout` (default 60s) for the wait and the header, `client_body_timeout` for
+the body, and slowloris hardening usually sets the first to 10s or less. The new
+`HttpServerOptions::h1_header_timeout` sets both header waits (rounded up to whole seconds for
+the first, which `set_keepalive` counts in seconds) and leaves the body's read timeout as it
+is; unset, nothing changes. conduit sets it from `server.client_header_timeout`. Tests:
+`header_timeout_bounds_the_header_and_leaves_the_body_alone` in `pingora-core`, conduit's e2e
+`client_header_timeout_closes_slow_headers`.
 
 ### Known gap: the CA is not in `HttpPeer`'s reuse key
 

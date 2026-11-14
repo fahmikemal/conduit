@@ -6865,3 +6865,363 @@ sites:
     let r = http(port, "secure.test", "/b", &[]);
     assert_eq!((r.status, r.header("x-m")), (301, None));
 }
+
+/// Decodes the complete chunks of a chunked body received so far.
+fn dechunk_partial(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") {
+        let size = std::str::from_utf8(&raw[..eol])
+            .ok()
+            .and_then(|s| usize::from_str_radix(s.split(';').next().unwrap().trim(), 16).ok());
+        let Some(size) = size else { break };
+        if size == 0 || raw.len() < eol + 2 + size + 2 {
+            break;
+        }
+        out.extend_from_slice(&raw[eol + 2..eol + 2 + size]);
+        raw = &raw[eol + 2 + size + 2..];
+    }
+    out
+}
+
+#[test]
+fn compression_does_not_hold_a_stream() {
+    // The upstream sends the first piece of a chunked response, then waits until the test has
+    // checked what reached the client before it sends the rest.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = listener.local_addr().unwrap().port();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let released = released.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ct, first, rest) = if path == "/events" {
+                    (
+                        "text/event-stream",
+                        "event: message\ndata: one\n\n",
+                        "data: two\n\n",
+                    )
+                } else {
+                    (
+                        "text/html",
+                        "<p>first part of the page</p>\n",
+                        "<p>the rest</p>\n",
+                    )
+                };
+                let chunk = |s: &str| format!("{:x}\r\n{s}\r\n", s.len());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nTransfer-Encoding: chunked\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(chunk(first).as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+                let _ = stream.write_all(format!("{}0\r\n\r\n", chunk(rest)).as_bytes());
+            });
+        }
+    });
+
+    let dir = test_dir("compression-stream");
+    let port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["127.0.0.1:{port}"] }}
+access_log: {{ path: {d}/access.log }}
+sites:
+  - {{ id: s, hosts: [s.test], upstream: "http://127.0.0.1:{up}", read_timeout: 30s }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+
+    // Reads until `done` holds for the body received so far, or 5 s pass.
+    let first_part = |path: &str, enc: &str, done: &dyn Fn(&str, &[u8]) -> bool| {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: s.test\r\nAccept-Encoding: {enc}\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let (mut raw, mut buf, start) = (Vec::new(), [0u8; 4096], Instant::now());
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                if done(&head, &dechunk_partial(&raw[end + 4..])) {
+                    return (head, true);
+                }
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                return (head, false);
+            }
+        }
+        (String::from_utf8_lossy(&raw).to_ascii_lowercase(), false)
+    };
+    let gunzip = |body: &[u8]| {
+        let mut d = flate2::write::GzDecoder::new(Vec::new());
+        d.write_all(body).unwrap();
+        d.flush().unwrap();
+        String::from_utf8_lossy(d.get_ref()).into_owned()
+    };
+
+    // A compressed page: its first part arrives, decodable, while the upstream holds the rest.
+    for enc in ["gzip", "br", "zstd"] {
+        let (head, ok) = first_part("/page", enc, &|head, body| {
+            let plain = match enc {
+                "gzip" => gunzip(body),
+                "br" => {
+                    let mut out = Vec::new();
+                    let mut r = brotli::Decompressor::new(body, 4096);
+                    let _ = r.read_to_end(&mut out);
+                    String::from_utf8_lossy(&out).into_owned()
+                }
+                _ => {
+                    let mut d = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
+                    let _ = d.write_all(body);
+                    let _ = d.flush();
+                    String::from_utf8_lossy(d.get_ref()).into_owned()
+                }
+            };
+            head.contains(&format!("content-encoding: {enc}"))
+                && plain.contains("first part of the page")
+        });
+        assert!(
+            ok,
+            "{enc}: the first part did not arrive while the stream was open: {head}"
+        );
+        release.send(()).unwrap();
+    }
+
+    // Server-Sent Events are never compressed, and each event arrives as it is sent.
+    let (head, ok) = first_part("/events", "gzip, br, zstd", &|head, body| {
+        !head.contains("content-encoding") && body == b"event: message\ndata: one\n\n"
+    });
+    assert!(ok, "the first event did not arrive uncompressed: {head}");
+    release.send(()).unwrap();
+}
+
+#[test]
+fn forwarded_for_append_or_replace() {
+    let (up, _) = echo_upstream();
+    let dir = test_dir("forwarded-for");
+    let port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["0.0.0.0:{port}"] }}
+access_log: {{ path: {d}/access.log }}
+real_ip: {{ trusted: [127.0.0.2/32], header: X-Forwarded-For }}
+defaults: {{ forwarded_for: replace }}
+sites:
+  - {{ id: rep, hosts: [rep.test], upstream: "http://127.0.0.1:{up}" }}
+  - {{ id: app, hosts: [app.test], upstream: "http://127.0.0.1:{up}", forwarded_for: append }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    let xff = |source: &str, host: &str| {
+        let raw = request("/", host, &[("X-Forwarded-For", "203.0.113.9")]);
+        let r = parse(&exchange_from(port, Some(source), raw.as_bytes()));
+        r.body
+            .lines()
+            .filter_map(|l| l.strip_prefix("x-forwarded-for: "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // A client writing its own entry: replace sends only its real address, append keeps the
+    // forged entry in front, as nginx's $proxy_add_x_forwarded_for does.
+    assert_eq!(xff("127.0.0.1", "rep.test"), ["127.0.0.1"]);
+    assert_eq!(xff("127.0.0.1", "app.test"), ["203.0.113.9, 127.0.0.1"]);
+    // Through a trusted proxy the real client is the address that proxy named.
+    assert_eq!(xff("127.0.0.2", "rep.test"), ["203.0.113.9"]);
+    assert_eq!(xff("127.0.0.2", "app.test"), ["203.0.113.9, 203.0.113.9"]);
+}
+
+#[test]
+fn client_header_timeout_closes_slow_headers() {
+    let (up, _) = echo_upstream();
+    let dir = test_dir("header-timeout");
+    let port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock, client_header_timeout: 1s }}
+listen: {{ http: ["127.0.0.1:{port}"] }}
+access_log: {{ path: {d}/access.log }}
+sites:
+  - {{ id: s, hosts: [s.test], upstream: "http://127.0.0.1:{up}" }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    // Seconds until conduit closes a connection that sends `sent` (and then nothing).
+    let closed_after = |sent: &[u8]| {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(sent).unwrap();
+        let start = Instant::now();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap_or(0);
+        (start.elapsed(), n)
+    };
+    // No request at all, and a header that never ends: both closed after about 1 s, unanswered.
+    for sent in [&b""[..], b"GET / HTTP/1.1\r\nHost: s.test\r\nX-Slow: a"] {
+        let (t, n) = closed_after(sent);
+        assert!(
+            t >= Duration::from_millis(900) && t < Duration::from_secs(3),
+            "{t:?}"
+        );
+        assert_eq!(n, 0);
+    }
+    // A header trickling in faster than the timeout per piece, slower in all: closed too.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let start = Instant::now();
+    for piece in [
+        &b"GET / HTTP/1.1\r\n"[..],
+        b"Host: s.test\r\n",
+        b"X-A: b\r\n",
+        b"X-B: c\r\n",
+    ] {
+        if s.write_all(piece).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+    let mut buf = [0u8; 256];
+    assert_eq!(s.read(&mut buf).unwrap_or(0), 0);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    // A quick header and a slow body: the body is not bound by the header timeout.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"POST /slow-body HTTP/1.1\r\nHost: s.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab")
+        .unwrap();
+    thread::sleep(Duration::from_millis(1600));
+    s.write_all(b"cd").unwrap();
+    let r = parse(&read_all(&mut s));
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[test]
+fn status_444_closes_without_an_answer() {
+    let (up, _) = echo_upstream();
+    let dir = test_dir("close-444");
+    let port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["127.0.0.1:{port}"], h2c: true }}
+access_log: {{ path: {d}/access.log }}
+default_site: {{ close: true }}
+sites:
+  - id: s
+    hosts: [s.test]
+    upstream: "http://127.0.0.1:{up}"
+    plugins:
+      - rules:
+          - {{ match: {{ path: {{ prefix: /wp-login.php }} }}, action: {{ deny: 444 }} }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    // HTTP/1: the connection closes and not one byte comes back, for a refused path and for
+    // a host no site serves; a pipelined second request is not answered either.
+    for (host, path) in [("s.test", "/wp-login.php"), ("nobody.test", "/")] {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = request(path, host, &[]);
+        s.write_all(format!("{req}{req}").as_bytes()).unwrap();
+        assert_eq!(read_all(&mut s), b"", "{host}{path}");
+    }
+    assert_eq!(http(port, "s.test", "/ok", &[]).status, 200);
+
+    // HTTP/2: the stream is reset, and the connection serves the next request.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (refused, next) = rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (h2, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut h2 = h2.ready().await.unwrap();
+        let get = |path: &str| {
+            http::Request::builder()
+                .uri(format!("http://s.test:{port}{path}"))
+                .body(())
+                .unwrap()
+        };
+        let (resp, _) = h2.send_request(get("/wp-login.php"), true).unwrap();
+        let refused = resp.await.map(|r| r.status().as_u16());
+        let mut h2 = h2.ready().await.unwrap();
+        let (resp, _) = h2.send_request(get("/ok"), true).unwrap();
+        (refused, resp.await.map(|r| r.status().as_u16()).ok())
+    });
+    let err = refused.expect_err("an answer to a 444 stream");
+    assert!(err.is_reset(), "{err}");
+    assert_eq!(next, Some(200));
+
+    // The access log says 444, as nginx's does.
+    wait_until("access log lines", Duration::from_secs(5), || {
+        std::fs::read_to_string(dir.join("access.log"))
+            .is_ok_and(|l| l.matches("\"status\":444").count() >= 3)
+    });
+}

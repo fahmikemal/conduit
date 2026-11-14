@@ -15,6 +15,7 @@ server:
   # error_log: /var/log/conduit/error.log   # unset: stderr (the journal under systemd)
   upstream_keepalive_pool_size: 128 # idle upstream connections kept per thread
   shutdown_grace: 60s               # in-flight requests get this long on stop/upgrade
+  # client_header_timeout: 60s      # HTTP/1 first request and header deadline (nginx's)
   shutdown_timeout: 5s
   transparent_huge_pages: false     # true: ~1% more throughput, about twice the idle memory
   write_buffer: 16k                 # per connection; header and body up to this size leave
@@ -83,6 +84,9 @@ defaults:
   keepalive_timeout: 75s            # idle client connection between requests (as nginx)
   max_body_size: 2000m              # 413 above this
   compression: true                 # gzip text responses the upstream left uncompressed
+                                    # (never text/event-stream; streams flushed per piece)
+  # forwarded_for: append           # X-Forwarded-For: append (client's entries + its address,
+                                    # $proxy_add_x_forwarded_for) or replace ($remote_addr)
   # server_header: conduit          # Server header on every response, exactly as written
                                     # (no version), replacing the upstream's. Default conduit,
                                     # which lets tools such as Wappalyzer identify it. off:
@@ -141,6 +145,7 @@ tls:
 
 default_site:
   # page: /etc/conduit/default.html # 200 for unknown hosts; otherwise 404
+  # close: true                     # or no answer at all (nginx: return 444)
 
 # CrowdSec bouncer for sites with the `crowdsec` plugin. Decisions are pulled from the local
 # API into memory (full list at start, then changes), so a check costs no network call, and

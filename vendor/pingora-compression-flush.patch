@@ -1,0 +1,145 @@
+diff --git a/pingora-core/src/protocols/http/compression/brotli.rs b/pingora-core/src/protocols/http/compression/brotli.rs
+index bab90be..c5821d1 100644
+--- a/pingora-core/src/protocols/http/compression/brotli.rs
++++ b/pingora-core/src/protocols/http/compression/brotli.rs
+@@ -114,6 +114,14 @@ impl Encode for Compressor {
+             .or_err(COMPRESSION_ERROR, "while compress Brotli")?;
+         // write to vec will never fail.
+         if !end {
++            if !input.is_empty() {
++                // Flush after every chunk that is not the last: a stream (Server-Sent Events, chunked
++                // HTML, long polling) must reach the client as the upstream sends it, not when the
++                // encoder's internal buffer fills. A sync flush costs a few bytes per chunk.
++                compress
++                    .flush()
++                    .or_err(COMPRESSION_ERROR, "while compress Brotli")?;
++            }
+             self.total_out += compress.get_ref().len();
+             self.duration += start.elapsed();
+             return Ok(std::mem::take(compress.get_mut()).into()); // into() Bytes will drop excess capacity
+@@ -210,4 +218,16 @@ mod tests_stream {
+         let compressed = compressor.encode(b"", true).unwrap();
+         assert_strict_roundtrip(&compressed, b"");
+     }
++
++    #[test]
++    fn brotli_flushes_every_chunk_that_is_not_the_last() {
++        let mut compressor = Compressor::new(5);
++        let mut decompressor = Decompressor::new();
++        for event in [&b"event: message\ndata: one\n\n"[..], b"data: two\n\n"] {
++            let out = compressor.encode(event, false).unwrap();
++            assert_eq!(&decompressor.encode(&out, false).unwrap()[..], event);
++        }
++        let out = compressor.encode(b"data: three\n\n", true).unwrap();
++        assert_eq!(&decompressor.encode(&out, true).unwrap()[..], b"data: three\n\n");
++    }
+ }
+diff --git a/pingora-core/src/protocols/http/compression/gzip.rs b/pingora-core/src/protocols/http/compression/gzip.rs
+index 97f7b63..7196570 100644
+--- a/pingora-core/src/protocols/http/compression/gzip.rs
++++ b/pingora-core/src/protocols/http/compression/gzip.rs
+@@ -104,6 +104,11 @@ impl Encode for Compressor {
+         self.write_all(input).unwrap(); // write to vec, should never fail
+         if end {
+             self.try_finish().unwrap(); // write to vec, should never fail
++        } else if !input.is_empty() {
++            // Flush after every chunk that is not the last: a stream (Server-Sent Events, chunked
++            // HTML, long polling) must reach the client as the upstream sends it, not when the
++            // encoder's internal buffer fills. A sync flush costs a few bytes per chunk.
++            self.flush().unwrap(); // write to vec, should never fail
+         }
+         self.total_out += self.compress.get_ref().len();
+         self.duration += start.elapsed();
+@@ -181,4 +186,24 @@ mod tests_stream {
+ 
+         assert!(decompressor.get_ref().is_empty());
+     }
++
++    #[test]
++    fn gzip_flushes_every_chunk_that_is_not_the_last() {
++        // An event of a Server-Sent Events stream: what was written must be decodable before
++        // the stream ends, or the client sees nothing until the encoder's buffer fills.
++        let mut compressor = Compressor::new(1);
++        let mut decoder = GzDecoder::new(Vec::new());
++        for event in [&b"event: message\ndata: one\n\n"[..], b"data: two\n\n"] {
++            let out = compressor.encode(event, false).unwrap();
++            decoder.write_all(&out).unwrap();
++            decoder.flush().unwrap();
++            assert_eq!(&std::mem::take(decoder.get_mut())[..], event);
++        }
++        // An empty chunk adds nothing, and the end still finishes the stream.
++        assert!(compressor.encode(b"", false).unwrap().is_empty());
++        let out = compressor.encode(b"data: three\n\n", true).unwrap();
++        decoder.write_all(&out).unwrap();
++        decoder.try_finish().unwrap();
++        assert_eq!(&decoder.get_ref()[..], b"data: three\n\n");
++    }
+ }
+diff --git a/pingora-core/src/protocols/http/compression/zstd.rs b/pingora-core/src/protocols/http/compression/zstd.rs
+index 3976765..411983a 100644
+--- a/pingora-core/src/protocols/http/compression/zstd.rs
++++ b/pingora-core/src/protocols/http/compression/zstd.rs
+@@ -65,6 +65,13 @@ impl Encode for Compressor {
+             compress
+                 .do_finish()
+                 .or_err(COMPRESSION_ERROR, "while compress zstd")?;
++        } else if !input.is_empty() {
++            // Flush after every chunk that is not the last: a stream (Server-Sent Events, chunked
++            // HTML, long polling) must reach the client as the upstream sends it, not when the
++            // encoder's internal buffer fills. A sync flush costs a few bytes per chunk.
++            compress
++                .flush()
++                .or_err(COMPRESSION_ERROR, "while compress zstd")?;
+         }
+         self.total_out += compress.get_ref().len();
+         self.duration += start.elapsed();
+@@ -138,6 +145,13 @@ impl Encode for DictionaryCompressor {
+             compress
+                 .do_finish()
+                 .or_err(COMPRESSION_ERROR, "while compress dcz")?;
++        } else if !input.is_empty() {
++            // Flush after every chunk that is not the last: a stream (Server-Sent Events, chunked
++            // HTML, long polling) must reach the client as the upstream sends it, not when the
++            // encoder's internal buffer fills. A sync flush costs a few bytes per chunk.
++            compress
++                .flush()
++                .or_err(COMPRESSION_ERROR, "while compress dcz")?;
+         }
+         self.total_out += compress.get_ref().len();
+         self.duration += start.elapsed();
+@@ -157,15 +171,27 @@ mod tests_stream {
+     fn compress_zstd_data() {
+         let mut compressor = Compressor::new(11);
+         let input = b"adcdefgabcdefghadcdefgabcdefghadcdefgabcdefghadcdefgabcdefgh\n";
+-        let compressed = compressor.encode(&input[..], false).unwrap();
+-        // waiting for more data
+-        assert!(compressed.is_empty());
+-
+-        let compressed = compressor.encode(&input[..], true).unwrap();
++        let first = compressor.encode(&input[..], false).unwrap();
++        // flushed: a chunk that is not the last reaches the client at once, and it starts
++        // with the zstd Magic_Number
++        assert_eq!(&first[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
++
++        let last = compressor.encode(&input[..], true).unwrap();
++        let stream = [&first[..], &last[..]].concat();
++        assert!(stream.len() < 2 * input.len());
++        assert_eq!(zstd::decode_all(&stream[..]).unwrap(), [&input[..], &input[..]].concat());
++    }
+ 
+-        // the zstd Magic_Number
+-        assert_eq!(&compressed[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+-        assert!(compressed.len() < input.len());
++    #[test]
++    fn zstd_flushes_every_chunk_that_is_not_the_last() {
++        let mut compressor = Compressor::new(3);
++        let mut decoder = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
++        for event in [&b"event: message\ndata: one\n\n"[..], b"data: two\n\n"] {
++            let out = compressor.encode(event, false).unwrap();
++            decoder.write_all(&out).unwrap();
++            decoder.flush().unwrap();
++            assert_eq!(&std::mem::take(decoder.get_mut())[..], event);
++        }
+     }
+ }
+ 

@@ -13,8 +13,8 @@ use http::{HeaderName, HeaderValue};
 
 use crate::cache::SiteCache;
 use crate::config::{
-    AcmeSection, CacheSection, CertConfig, Config, ServerHeader, SiteConfig, SiteRealIp,
-    UpgradeMode, UpstreamRef,
+    AcmeSection, CacheSection, CertConfig, Config, ForwardedFor, ServerHeader, SiteConfig,
+    SiteRealIp, UpgradeMode, UpstreamRef,
 };
 use crate::crowdsec;
 use crate::files::Files;
@@ -39,6 +39,7 @@ pub struct Site {
     /// This site's `real_ip`: the top-level one unless the site sets its own.
     pub realip: Arc<RealIp>,
     pub compression: bool,
+    pub forwarded_for: ForwardedFor,
     pub upstream_host: Option<HeaderValue>,
     pub mtls: Option<Mtls>,
     pub plugins: Chain,
@@ -317,6 +318,8 @@ pub struct Runtime {
     /// Every range the top-level `real_ip` or any site's trusts.
     pub trusted_proxies: Vec<Cidr>,
     pub default_page: Option<Bytes>,
+    /// `default_site.close`: unknown hosts get no answer (444).
+    pub default_close: bool,
     /// Requests for hosts that match no site.
     pub default_metrics: SiteMetrics,
     pub acme_webroot: Option<PathBuf>,
@@ -512,6 +515,7 @@ fn compile_site(
         upgrade_idle_timeout: sc.upgrade_idle_timeout.map_or(read_timeout, |t| t.0),
         realip,
         compression: sc.compression.unwrap_or(d.compression),
+        forwarded_for: sc.forwarded_for.unwrap_or(d.forwarded_for),
         upstream_host: header("upstream_host", &sc.upstream_host)?,
         mtls,
         plugins,
@@ -687,6 +691,9 @@ pub fn build(
             }
         }
     }
+    if cfg.default_site.close && cfg.default_site.page.is_some() {
+        return Err("default_site: page and close exclude each other; keep one".into());
+    }
     let default_page = match &cfg.default_site.page {
         Some(p) => {
             watched.push(PathBuf::from(p));
@@ -717,6 +724,7 @@ pub fn build(
         }
     }
     crate::config::check_listen(&cfg.listen)?;
+    crate::config::check_server(&cfg.server)?;
     let server_header = match &cfg.defaults.server_header {
         ServerHeader::Off => None,
         ServerHeader::Value(v) => Some(server_header(v)?),
@@ -730,6 +738,7 @@ pub fn build(
             realip,
             trusted_proxies,
             default_page,
+            default_close: cfg.default_site.close,
             default_metrics: SiteMetrics::new("-", false),
             acme_webroot,
             acme: acme.map(Arc::new),

@@ -186,6 +186,7 @@ Process settings, read at start only.
 | `shutdown_timeout` | `5s` | Extra time for worker runtimes to wind down after the grace period. |
 | `transparent_huge_pages` | `false` | `true` lets the kernel back the heap with transparent huge pages: about 1% more throughput, roughly twice the idle memory. |
 | `write_buffer` | `16k` | Per-connection write buffer on the listeners. A response whose header and body fit leaves in one write and one packet. A `Content-Length` body is flushed when complete or when the buffer fills; chunked bodies are flushed chunk by chunk. `0`: unbuffered. |
+| `client_header_timeout` | `60s` | HTTP/1.x, as nginx's `client_header_timeout`: how long a new connection may wait before its first request, and how long a request header may take once its first byte is in, however slowly it trickles. Then the connection is closed without an answer. A slow body is bound by the site's timeouts instead. 1s to 1h; slowloris hardening often uses `10s`. HTTP/2 streams are not covered. |
 
 ### `listen`
 
@@ -332,6 +333,7 @@ Defaults for every site; most can be overridden per site.
 | `max_body_size` | `2000m` | yes | Largest request body. `0`: unlimited. See [step 8 and 12](#2-how-a-request-is-handled). |
 | `compression` | `true` | yes | Compress text-like responses the upstream left uncompressed. See [section 14](#14-compression). |
 | `server_header` | `conduit` | no | The `Server` header of every response, sent exactly as written; it replaces the upstream's. `off` (or `false`): conduit sends none, and the upstream's passes through. 1 to 64 printable ASCII characters without surrounding spaces. |
+| `forwarded_for` | `append` | yes | The `X-Forwarded-For` sent upstream. `append`: the client's own entries, then the real client address (nginx's `$proxy_add_x_forwarded_for`). `replace`: the real client address alone (nginx's `$remote_addr`). See [section 12](#12-headers-conduit-adds-and-passes). |
 
 ### `access_log`
 
@@ -473,6 +475,7 @@ and when it is left on the default `X-Real-IP`.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `page` | unset | HTML file returned with 200 for GET and HEAD on hosts that match no site. Other methods, and every request without a page, get 404. Read at load and watched. |
+| `close` | `false` | `true`: requests for hosts that match no site get no answer at all, as nginx's `server_name _; return 444;` ([444](#deny)). ACME challenges on port 80 are still answered. Excludes `page`. HTTPS connections whose SNI matches no certificate are refused during the handshake either way. |
 
 ### `crowdsec`
 
@@ -770,6 +773,7 @@ sites:
 | `real_ip_header` | `real_ip.header` | Header carrying the client address for this site. |
 | `real_ip` | the top-level `real_ip` | `false` (believe no proxy), or the `header`, `trusted` and `recursive` that differ for this site ([per site](#per-site)). |
 | `compression` | `defaults.compression` | |
+| `forwarded_for` | `defaults.forwarded_for` | `append` or `replace` ([section 12](#12-headers-conduit-adds-and-passes)). |
 | `upstream_host` | the client's `Host` | `Host` sent upstream. |
 | `mtls` | unset | Client certificates ([section 11](#client-certificates-mtls)). |
 | `plugins` | `[]` | Plugins, run in order ([sections 7](#7-the-rules-plugin) and [8](#8-the-other-plugins)). |
@@ -811,6 +815,7 @@ covers, while HTTPS listeners exist.
 | `upgrade_idle_timeout` | site | `read_timeout` | silence on an upgraded connection, both directions |
 | `upstream_idle_timeout` | global | 60s | an idle pooled upstream connection |
 | `keepalive_timeout` | global | 75s | an idle client connection between requests |
+| `server.client_header_timeout` | global | 60s | the wait for a new connection's first request, and a request header from its first byte (HTTP/1.x) |
 | `forward_auth.timeout` | plugin | 5s | the auth service's answer |
 | `crowdsec.appsec.timeout` | global | 200ms | the AppSec verdict |
 | `health_check.timeout` | pool | 2s | one probe |
@@ -935,9 +940,14 @@ action: { deny: 403 }
 ```
 
 Answers with this status (200 to 599) and no body of its own. Statuses of 300 and above get
-conduit's small HTML status page ([section 15](#15-responses-conduit-generates)). There is no
-equivalent of nginx's 444 (close without answering): `deny: 444` sends a response with
-status 444.
+conduit's small HTML status page ([section 15](#15-responses-conduit-generates)).
+
+`deny: 444` is nginx's 444: no answer at all. On HTTP/1 the connection closes without a byte
+(requests the client pipelined behind it are dropped too); on HTTP/2 the stream is reset and
+the client's other streams on the connection go on. The access log records status 444. Every
+other place that takes a status treats 444 the same way: `respond`, `ip_filter`, `crowdsec`,
+`rate_limit` and `concurrency` (nginx's `limit_req_status 444`). For hosts no site serves, see
+[`default_site.close`](#default_site).
 
 #### `redirect`
 
@@ -1817,7 +1827,7 @@ Enabling it accepts the CA's terms of service. How it works:
 | Header | Value |
 |--------|-------|
 | `Host` | the client's `Host` as received (for HTTP/2, its `:authority`); the site's `upstream_host` when set |
-| `X-Forwarded-For` | the client's own `X-Forwarded-For` values, if any, followed by the real client address, like nginx's `$proxy_add_x_forwarded_for` |
+| `X-Forwarded-For` | `forwarded_for: append` (default): the client's own `X-Forwarded-For` values, if any, followed by the real client address, like nginx's `$proxy_add_x_forwarded_for`. `replace`: the real client address alone, like nginx's `$remote_addr` |
 | `X-Real-IP` | the real client address |
 | `X-Forwarded-Proto` | `http` or `https`: the connection's scheme, or the value a trusted proxy sent |
 | `X-Forwarded-Host` | the client's `Host` as received, or the value a trusted proxy sent |
@@ -1826,8 +1836,13 @@ Enabling it accepts the CA's terms of service. How it works:
 | `forward_auth` `copy_headers` | from the auth service's answer |
 
 Then the `headers` plugins' `request` changes apply, which can override or remove any of
-these. The leftmost `X-Forwarded-For` entries come from the client and can be forged: an
-upstream should read `X-Real-IP` or the rightmost entry.
+these. With `append`, the leftmost `X-Forwarded-For` entries come from the client and can be
+forged: an upstream should read `X-Real-IP` or the rightmost entry. An upstream that counts a
+fixed number of proxies from the right (Express `trust proxy: 2`, Django
+`NUM_PROXIES`, Rails `trusted_proxies` counts) reads a forged entry whenever a request
+reaches conduit past the proxies it counts, for example straight to the origin instead of
+through a CDN; give such a site `forwarded_for: replace`. The real client address is the one
+`real_ip` resolved, so behind a trusted proxy it is the address that proxy named.
 
 On sites with `upgrade: any`, the hop-by-hop headers no handshake uses (`Keep-Alive`, `TE`,
 `Proxy-Connection`) are removed from upgrade requests, as nginx does.
@@ -1890,13 +1905,22 @@ when:
 - the client accepts it: conduit uses the first of `gzip`, `br` and `zstd` that the client
   lists in `Accept-Encoding` (q-values are not weighed);
 - the response is not compressed already;
-- the content type is text-like: `text/*`, JavaScript, JSON, the web app manifest, XML, RSS
-  and SVG;
+- the content type is text-like: `text/*` except `text/event-stream`, JavaScript, JSON, the
+  web app manifest, XML, RSS and SVG;
 - the status is 200, 403 or 404, as with nginx. A 206 carries a byte range of the
   uncompressed representation and is never compressed.
 
 The level is 1, the fastest, as nginx's default. Files are compressed the same way when
 whole; precompressed siblings are preferred when `precompressed` is set.
+
+Streams are not held back: every piece of a response body is flushed through the compressor
+as it arrives from the upstream, as nginx does with `proxy_buffering off`, so chunked HTML
+(streamed server rendering), long polling and other streams reach the client when the upstream
+sends them. That costs a few bytes per piece: about 0.1% for 64 KiB pieces, a few percent when
+an upstream writes many small ones. Server-Sent Events (`text/event-stream`) are never
+compressed: an event stream lives as long as its page, and a compressor would hold its state
+(about 256 KiB for gzip) for the whole connection. nginx's default `gzip_types` leaves them out
+too.
 
 ## 15. Responses conduit generates
 
@@ -2017,6 +2041,8 @@ Metrics:
 | `listen 80; listen 443 ssl;` | `listen: { http: [...], https: [...] }`, shared by all sites |
 | `server_name a.example.com *.example.com;` | `hosts: [a.example.com, "*.example.com"]` |
 | `default_server` | `default_site.page` (or 404) |
+| `server_name _; return 444;` | `default_site: { close: true }` |
+| `return 444;` | `deny: 444` |
 | `ssl_certificate`, `ssl_certificate_key` | `tls.certs`, selected by SNI ([section 11](#certificate-selection)) |
 | certbot | `acme: true`, or `tls.acme_webroot` for an external client |
 | `return 301 https://$host$request_uri;` | `force_https: true` |
@@ -2033,9 +2059,13 @@ Metrics:
 | `auth_basic`, `auth_basic_user_file` | `basic_auth` (bcrypt hashes only) |
 | `auth_request` | `forward_auth` |
 | `limit_req` | `rate_limit` |
+| `limit_req_status 444;` | `rate_limit: { status: 444 }` |
 | `limit_conn` | `concurrency` (counts requests, not connections) |
 | `sub_filter` | `body_replace` |
 | `proxy_set_header` | `headers.request` |
+| `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` | nothing (`forwarded_for: append`, the default) |
+| `proxy_set_header X-Forwarded-For $remote_addr;` | `forwarded_for: replace` |
+| `client_header_timeout 10s;` | `server: { client_header_timeout: 10s }` |
 | `add_header`, `proxy_hide_header` | `headers.response`; inside a `location`, `headers` with `match` |
 | `proxy_set_header Host example.internal;` | `upstream_host: example.internal` |
 | `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | `real_ip` (top level, or per site) |
@@ -2043,7 +2073,7 @@ Metrics:
 | `client_max_body_size` | `max_body_size` |
 | `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout` | `connect_timeout`, `read_timeout`, `write_timeout` |
 | `proxy_http_version 1.1; proxy_set_header Upgrade ...` | nothing for WebSocket; `upgrade: any` for other protocols |
-| `gzip on;` | `compression` (on by default) |
+| `gzip on;` | `compression` (on by default). `gzip_types` has no counterpart: the text-like types of [section 14](#14-compression) are compressed, never `text/event-stream`, and streams are flushed piece by piece |
 | `proxy_cache` | `cache:` |
 | `stub_status` | `/metrics`, `/status` |
 
@@ -2075,7 +2105,7 @@ Metrics:
 - **Header names.** conduit's `headers` plugin and match conditions compare header names
   case-insensitively; values are compared exactly.
 - **No equivalent** for: variables and `map`, `if`, `error_page` and
-  `proxy_intercept_errors` (conduit's error pages are fixed), `return 444`, `satisfy any`
+  `proxy_intercept_errors` (conduit's error pages are fixed), `satisfy any`
   (plugins all have to pass), per-location certificates, streams (TCP and UDP proxying), and
   Lua or njs scripting. Cleartext HTTP/2 to clients (`listen 80 http2`) is
   [`listen.h2c`](#listen), with prior knowledge only.

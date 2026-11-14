@@ -503,6 +503,19 @@ pub struct ServerSection {
     /// flushed when complete or when the buffer fills, so at most this much waits while an
     /// upstream stalls mid-body; chunked bodies are flushed chunk by chunk. 0: unbuffered.
     pub write_buffer: Size,
+    /// HTTP/1.x: how long a new connection may wait before its first request, and how long a
+    /// request header may take once its first byte is in (nginx's `client_header_timeout`).
+    /// A slow body is bound by the site's timeouts instead.
+    pub client_header_timeout: Dur,
+}
+
+/// `server.client_header_timeout`: at least 1 s (Pingora counts the first wait in seconds).
+pub fn check_server(s: &ServerSection) -> Result<(), String> {
+    let t = s.client_header_timeout.0;
+    if t < Duration::from_secs(1) || t > Duration::from_secs(3600) {
+        return Err("server.client_header_timeout must be between 1s and 1h".into());
+    }
+    Ok(())
 }
 
 impl Default for ServerSection {
@@ -518,6 +531,7 @@ impl Default for ServerSection {
             shutdown_timeout: Dur(Duration::from_secs(5)),
             transparent_huge_pages: false,
             write_buffer: Size(Some(16 << 10)),
+            client_header_timeout: Dur(Duration::from_secs(60)),
         }
     }
 }
@@ -1255,6 +1269,22 @@ pub struct Defaults {
     /// replaces the upstream's own. Default `conduit`; `off`: conduit's responses carry none
     /// and the upstream's passes through.
     pub server_header: ServerHeader,
+    /// What `X-Forwarded-For` the upstream gets: the client's entries followed by the real
+    /// client address (`append`, nginx's `$proxy_add_x_forwarded_for`), or the real client
+    /// address alone (`replace`, nginx's `$remote_addr`).
+    pub forwarded_for: ForwardedFor,
+}
+
+/// `defaults.forwarded_for` and a site's `forwarded_for`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedFor {
+    /// The client's own `X-Forwarded-For` values, then the real client address.
+    #[default]
+    Append,
+    /// Only the real client address (after `real_ip`): entries a client wrote are dropped,
+    /// so an upstream that counts proxies from the right cannot be handed a forged address.
+    Replace,
 }
 
 /// `defaults.server_header`.
@@ -1294,6 +1324,7 @@ impl Default for Defaults {
             max_body_size: Size(Some(2000 << 20)),
             compression: true,
             server_header: ServerHeader::default(),
+            forwarded_for: ForwardedFor::Append,
         }
     }
 }
@@ -1503,6 +1534,9 @@ pub struct CertConfig {
 pub struct DefaultSite {
     /// HTML file returned with 200 for GET/HEAD on unknown hosts. Otherwise they get 404.
     pub page: Option<String>,
+    /// Close connections for unknown hosts without an answer, as nginx's
+    /// `server_name _; return 444;`. ACME challenges are still answered.
+    pub close: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1554,6 +1588,9 @@ pub struct SiteConfig {
     pub real_ip: Option<SiteRealIp>,
     #[serde(default)]
     pub compression: Option<bool>,
+    /// Overrides `defaults.forwarded_for` for this site.
+    #[serde(default)]
+    pub forwarded_for: Option<ForwardedFor>,
     /// `Host` sent upstream. By default the client's own `Host` is passed through.
     #[serde(default)]
     pub upstream_host: Option<String>,

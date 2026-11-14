@@ -45,9 +45,11 @@ scope. They do not validate the separate Krynox run or imply this revision was d
   ACME webroot.
 - HTTP/1.1 clients that sit idle between requests are disconnected after `keepalive_timeout`
   (default 75 seconds, as in nginx). A client's `Keep-Alive: timeout=` is not followed; without
-  this, Pingora keeps idle connections open forever. A request header must be complete within
-  60 seconds of its first byte, so slowloris clients cannot hold connections (Pingora patch
-  `7ffe1c4`). Headers up to 1 MiB and 256 lines are accepted; anything larger is refused with a
+  this, Pingora keeps idle connections open forever. A new connection must start its request,
+  and a request header must be complete, within `server.client_header_timeout` (default 60
+  seconds, nginx's `client_header_timeout`) of its first byte, however slowly it trickles, so
+  slowloris clients cannot hold connections (Pingora patch `7ffe1c4` and
+  `pingora-h1-header-timeout.patch`). Status 444 closes without an answer, as in nginx. Headers up to 1 MiB and 256 lines are accepted; anything larger is refused with a
   4xx. A target without a path (`GET ?x`) is answered with 400, as nginx does, because Pingora
   passes it through as is.
 - Level-1 compression (the first algorithm in `Accept-Encoding`: gzip, br, or zstd) for whole

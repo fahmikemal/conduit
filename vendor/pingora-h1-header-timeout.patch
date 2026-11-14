@@ -1,0 +1,172 @@
+diff --git a/pingora-core/src/apps/mod.rs b/pingora-core/src/apps/mod.rs
+index bd37037..0f7878f 100644
+--- a/pingora-core/src/apps/mod.rs
++++ b/pingora-core/src/apps/mod.rs
+@@ -89,6 +89,13 @@ pub struct HttpServerOptions {
+     ///
+     /// Default: `None`
+     pub h2_idle_timeout: Option<Duration>,
++
++    /// HTTP/1.x: how long a new connection may wait before its first request, and how long a
++    /// request header may take once its first byte is in, like nginx's
++    /// `client_header_timeout`. Reads of the body keep the session's read timeout.
++    ///
++    /// Default: `None` (60 seconds for both).
++    pub h1_header_timeout: Option<Duration>,
+ }
+ 
+ /// Settings persisted across HTTP/1.x keepalive requests on the same downstream connection.
+@@ -344,14 +351,18 @@ where
+             return self.clone().process_custom_session(stream, shutdown).await;
+         } else {
+             // No ALPN or ALPN::H1 and h2c was not configured, fallback to HTTP/1.1
++            let header_timeout = self.server_options().and_then(|o| o.h1_header_timeout);
+             let mut session = ServerSession::new_http1(stream);
+             if *shutdown.borrow() {
+                 // stop downstream from reusing if this service is shutting down soon
+                 session.set_keepalive(None);
+             } else {
+-                // default 60s
+-                session.set_keepalive(Some(60));
++                // How long the first request may take to start: default 60s.
++                session.set_keepalive(Some(
++                    header_timeout.map_or(60, |t| t.as_secs_f64().ceil().max(1.0) as u64),
++                ));
+             }
++            session.set_header_timeout(header_timeout);
+             session.set_keepalive_reuses_remaining(
+                 self.server_options()
+                     .and_then(|opts| opts.keepalive_request_limit),
+@@ -363,6 +374,7 @@ where
+                 if let Some(persistent_settings) = persistent_settings {
+                     persistent_settings.apply_to_session(&mut session);
+                 }
++                session.set_header_timeout(header_timeout);
+ 
+                 result = self.process_new_http(session, shutdown).await;
+             }
+diff --git a/pingora-core/src/protocols/http/server.rs b/pingora-core/src/protocols/http/server.rs
+index 310bec2..d177a05 100644
+--- a/pingora-core/src/protocols/http/server.rs
++++ b/pingora-core/src/protocols/http/server.rs
+@@ -385,6 +385,14 @@ impl Session {
+         }
+     }
+ 
++    /// Sets how long an HTTP/1 request header may take once its first byte has arrived. Only
++    /// for HTTP/1.x; other sessions ignore it.
++    pub fn set_header_timeout(&mut self, timeout: Option<Duration>) {
++        if let Self::H1(s) = self {
++            s.set_header_timeout(timeout)
++        }
++    }
++
+     /// Gets the downstream read timeout if set.
+     pub fn get_read_timeout(&self) -> Option<Duration> {
+         match self {
+diff --git a/pingora-core/src/protocols/http/v1/server.rs b/pingora-core/src/protocols/http/v1/server.rs
+index 0a3a5ad..29e3b5f 100644
+--- a/pingora-core/src/protocols/http/v1/server.rs
++++ b/pingora-core/src/protocols/http/v1/server.rs
+@@ -102,6 +102,9 @@ pub struct HttpSession {
+     /// timeouts:
+     keepalive_timeout: KeepaliveStatus,
+     read_timeout: Option<Duration>,
++    /// How long the request header may take once its first byte is in; `read_timeout` when
++    /// unset.
++    header_timeout: Option<Duration>,
+     write_timeout: Option<Duration>,
+     /// How long to wait to make downstream session reusable, if body needs to be drained.
+     total_drain_timeout: Option<Duration>,
+@@ -187,6 +190,7 @@ impl HttpSession {
+             response_written: None,
+             request_header: None,
+             read_timeout: Some(Duration::from_secs(60)),
++            header_timeout: None,
+             write_timeout: None,
+             total_drain_timeout: None,
+             body_bytes_sent: 0,
+@@ -229,7 +233,7 @@ impl HttpSession {
+                             ReadTimedout,
+                             format!(
+                                 "request header incomplete after {:?}",
+-                                self.read_timeout.unwrap_or_default()
++                                self.header_timeout.or(self.read_timeout).unwrap_or_default()
+                             ),
+                         );
+                     }
+@@ -323,10 +327,11 @@ impl HttpSession {
+             .unwrap_or_else(|| BytesMut::with_capacity(INIT_HEADER_BUF_SIZE));
+         let mut already_read = buf.len();
+         let mut skip_next_read = already_read != 0;
+-        // Once part of the header is in, all of it must arrive within `read_timeout`.
++        // Once part of the header is in, all of it must arrive within `header_timeout`
++        // (`read_timeout` when unset).
+         let header_deadline = |t: Option<Duration>| t.map(|t| Instant::now() + t);
+         let mut deadline = if already_read != 0 {
+-            header_deadline(self.read_timeout)
++            header_deadline(self.header_timeout.or(self.read_timeout))
+         } else {
+             None
+         };
+@@ -356,7 +361,7 @@ impl HttpSession {
+             {
+                 already_read += n;
+                 if deadline.is_none() && already_read != 0 {
+-                    deadline = header_deadline(self.read_timeout);
++                    deadline = header_deadline(self.header_timeout.or(self.read_timeout));
+                 }
+             } else {
+                 return Ok(None);
+@@ -1380,6 +1385,12 @@ impl HttpSession {
+         self.read_timeout = timeout;
+     }
+ 
++    /// Sets how long the request header may take once its first byte has arrived (nginx's
++    /// `client_header_timeout`). Unset, `read_timeout` applies.
++    pub fn set_header_timeout(&mut self, timeout: Option<Duration>) {
++        self.header_timeout = timeout;
++    }
++
+     /// Gets the downstream read timeout.
+     pub fn get_read_timeout(&self) -> Option<Duration> {
+         self.read_timeout
+@@ -3534,6 +3545,38 @@ mod test_proxy_tasks {
+         assert!(http_stream.read_request().await.unwrap().is_some());
+     }
+ 
++    #[tokio::test]
++    async fn header_timeout_bounds_the_header_and_leaves_the_body_alone() {
++        // A header that takes 1.2 s in all is refused with a 1 s header timeout, although
++        // the read timeout is much longer.
++        let mut b = Builder::new();
++        b.read(b"GET / HTTP/1.1\r\n")
++            .wait(Duration::from_millis(600))
++            .read(b"Host: a\r\n")
++            .wait(Duration::from_millis(600))
++            // Never finishes within the test (a pending wait is not unread data).
++            .wait(Duration::from_secs(30));
++        let mut http_stream = HttpSession::new(Box::new(b.build()));
++        http_stream.read_timeout = Some(Duration::from_secs(30));
++        http_stream.set_header_timeout(Some(Duration::from_secs(1)));
++        let started = Instant::now();
++        let err = http_stream.read_request().await.unwrap_err();
++        assert_eq!(err.etype(), &ReadTimedout);
++        assert!(started.elapsed() < Duration::from_millis(1500));
++
++        // A quick header followed by a slow body: the body is bound by the read timeout only.
++        let mut b = Builder::new();
++        b.read(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n")
++            .wait(Duration::from_millis(1200))
++            .read(b"abc");
++        let mut http_stream = HttpSession::new(Box::new(b.build()));
++        http_stream.read_timeout = Some(Duration::from_secs(30));
++        http_stream.set_header_timeout(Some(Duration::from_secs(1)));
++        assert!(http_stream.read_request().await.unwrap().is_some());
++        let body = http_stream.read_body_bytes().await.unwrap().unwrap();
++        assert_eq!(&body[..], b"abc");
++    }
++
+     #[tokio::test]
+     async fn test_read_http_body_timeout_for_read_body_bytes() {
+         // confirm that a `read_timeout` of `None` would've waited "indefinitely"

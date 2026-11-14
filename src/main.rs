@@ -307,12 +307,11 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
             proxy: proxy_listeners,
             shared: shared.clone(),
         }));
-    if cfg.listen.h2c {
-        let mut o = HttpServerOptions::default();
-        o.h2c = true;
-        if let Some(app) = proxy.app_logic_mut() {
-            app.server_options = Some(o);
-        }
+    let mut o = HttpServerOptions::default();
+    o.h2c = cfg.listen.h2c;
+    o.h1_header_timeout = Some(cfg.server.client_header_timeout.0);
+    if let Some(app) = proxy.app_logic_mut() {
+        app.server_options = Some(o);
     }
     for addr in &cfg.listen.http {
         proxy.add_listener(listener(addr, write_buffer, keepalive));

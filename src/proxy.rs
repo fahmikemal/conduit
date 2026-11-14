@@ -125,6 +125,8 @@ pub struct Ctx {
     cache_result: Option<&'static str>,
     /// Set once the upstream switched protocols, cleared by `logging`.
     upgrade_log: Option<Box<UpgradeLog>>,
+    /// Closed without an answer (status 444, as nginx's `return 444`); logged as 444.
+    closed: bool,
 }
 
 /// The access log line of an upgraded connection, for when its task is dropped before
@@ -168,6 +170,7 @@ impl Ctx {
             cache_eligible: false,
             cache_result: None,
             upgrade_log: None,
+            closed: false,
         }
     }
 }
@@ -546,6 +549,9 @@ pub(crate) fn decide(
 
     let Some(site) = site else {
         let get = req.method == Method::GET || req.method == Method::HEAD;
+        if rt.default_close {
+            return Step::Answer(Local::status(444));
+        }
         return Step::Answer(match (&rt.default_page, get) {
             (Some(page), true) => Local::with_body(
                 200,
@@ -800,7 +806,15 @@ fn decorate(resp: &mut ResponseHeader, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-async fn respond(session: &mut Session, mut local: Local, ctx: &Ctx) -> Result<()> {
+async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Result<()> {
+    if local.status == 444 {
+        // nginx's 444: no answer at all. HTTP/1 closes the connection; HTTP/2 resets the
+        // stream, and the client's other streams go on.
+        ctx.closed = true;
+        session.set_keepalive(None);
+        session.downstream_session.shutdown().await;
+        return Ok(());
+    }
     if local.body.is_empty()
         && local.status >= 300
         && local.status != 304
@@ -841,6 +855,12 @@ pub(crate) fn compressible(resp: &ResponseHeader) -> bool {
         return false;
     };
     let ct = ct.split(';').next().unwrap_or("").trim();
+    // Server-Sent Events are a stream that lives as long as the page: a compressor would hold
+    // its state (about 256 KiB for gzip) for the whole connection, for little gain on small
+    // events. nginx's default gzip_types leaves them out too.
+    if ct.eq_ignore_ascii_case("text/event-stream") {
+        return false;
+    }
     const TYPES: [&str; 7] = [
         "application/javascript",
         "application/x-javascript",
@@ -1188,11 +1208,17 @@ impl ProxyHttp for Conduit {
         if let Some(client) = ctx.client {
             let ip = HeaderValue::from_maybe_shared(ip_text(client))
                 .expect("an IP address is a valid header value");
+            // `replace`: the client's own entries are dropped, as nginx's `$remote_addr` does.
+            let replace = ctx
+                .site
+                .as_ref()
+                .is_some_and(|s| s.forwarded_for == crate::config::ForwardedFor::Replace);
             let mut prior = up
                 .headers
                 .get_all(X_FORWARDED_FOR.name())
                 .iter()
-                .filter_map(|v| v.to_str().ok());
+                .filter_map(|v| v.to_str().ok())
+                .filter(|_| !replace);
             let xff = match prior.next() {
                 // Shares the bytes of `ip`.
                 None => ip.clone(),
@@ -1558,7 +1584,11 @@ impl ProxyHttp for Conduit {
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
         ctx.upgrade_log = None;
         let elapsed = ctx.start.elapsed();
-        let status = final_status(session, e);
+        let status = if ctx.closed {
+            444
+        } else {
+            final_status(session, e)
+        };
 
         // An upstream error that ended the request after connecting (reset, timeout)
         // counts against the backend like a connect failure does.
@@ -1987,6 +2017,12 @@ sites:
             .unwrap();
         assert!(!compressible(&r));
         r.insert_header("content-type", "application/json").unwrap();
+        assert!(compressible(&r));
+        for sse in ["text/event-stream", "Text/Event-Stream; charset=utf-8"] {
+            r.insert_header("content-type", sse).unwrap();
+            assert!(!compressible(&r), "{sse}");
+        }
+        r.insert_header("content-type", "text/plain").unwrap();
         assert!(compressible(&r));
     }
 
