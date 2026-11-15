@@ -91,6 +91,13 @@ All thirteen fail the named tests; the code was restored after each.
 
 Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fmt` clean.
 
+## Release
+
+Release `8d3444b8` (PGO, default and console, built from `3614292` with a clean tree) passed
+the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 16 November
+04:23 WIB. The harness's WebSocket and gRPC clients now land in the stream metrics; its
+checks do not read them.
+
 ## Not covered
 
 - The console summary keeps one hour in memory; a p99 past 60 s for reasons other than
