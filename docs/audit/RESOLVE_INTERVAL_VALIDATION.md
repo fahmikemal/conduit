@@ -98,6 +98,8 @@ Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fm
   `535c0b51` (`fdc4b78`, which contains this change), smoke 18 of 18, soak from 23:01 WIB.
   The harness does not exercise `resolve_interval`; the soak shows the release holds up under
   the usual load, the tests and the aardvark run above cover the feature.
+- The 24-hour soak of release `201c84a8` (`df9ed56`, which contains this change) passed 18
+  of 18 checks on 15–16 November: [SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md).
 - The stub resolver has no search domains, no `/etc/hosts` and no DNSSEC; names must be fully
   qualified for the servers given (aardvark and Docker's embedded DNS answer bare container
   names). SRV records are not used.

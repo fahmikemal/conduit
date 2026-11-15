@@ -1,0 +1,48 @@
+{
+  "passed": true,
+  "checks": {
+    "end marker": true,
+    "no abort": true,
+    "no panic/dead process": true,
+    "log dropped/reuse lost counters": true,
+    "all eight load streams": true,
+    "readable load results": true,
+    "load failures attributed to disruptions": true,
+    "WebSocket behavior": true,
+    "gRPC completed and framed replies verified": true,
+    "gRPC failures restricted to upgrade shutdown": true,
+    "gRPC origin protocol integrity": true,
+    "HTTP2 protocol probes": true,
+    "certificate rotation observed": true,
+    "every change applied": true,
+    "every operation active": true,
+    "every file edit recorded": true,
+    "management storage bounded": true,
+    "console polling": true
+  },
+  "requests": 82069304,
+  "grpc": {
+    "bytes": 6351056896,
+    "completed": true,
+    "connections": 6,
+    "early_responses": 3820,
+    "errors": 4,
+    "large_messages": 2862,
+    "messages": 343690,
+    "rpcs": 3820,
+    "sampled_at": 1794766249.2345858,
+    "status_7": 546
+  },
+  "origin": {
+    "active_connections": 0,
+    "connections": 86568,
+    "grpc_streams": 3824,
+    "large_messages": 2862,
+    "messages": 343694,
+    "protocol_errors": 0,
+    "resets": 4,
+    "sampled_at": 1794766272.8828387
+  },
+  "protocol_probe_count": 2847,
+  "certificate_fingerprints": 25
+}

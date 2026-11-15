@@ -147,3 +147,5 @@ established here.
   23:01 WIB. It was replaced after 2 h by release `201c84a8` (`df9ed56`, the minimal design):
   smoke 18 of 18, 24-hour soak from 15 November 01:10 WIB. The harness does not refuse
   requests, so it shows the release holds up under load, not the page itself.
+- The 24-hour soak of release `201c84a8` (`df9ed56`, which contains this change) passed 18
+  of 18 checks on 15–16 November: [SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md).

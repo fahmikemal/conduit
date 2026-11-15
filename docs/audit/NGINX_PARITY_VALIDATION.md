@@ -93,3 +93,5 @@ e2e fails, and the `pingora-core` test fails either way.
   verdict, when release `69c7514e` (`d8ed1da`, which contains them) replaced it; that release
   passed smoke 18 of 18 and is in its 24-hour soak. The harness does not exercise these four
   features.
+- The 24-hour soak of release `201c84a8` (`df9ed56`, which contains this change) passed 18
+  of 18 checks on 15–16 November: [SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md).
