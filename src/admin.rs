@@ -122,6 +122,8 @@ pub fn status_json(s: &Shared) -> serde_json::Value {
                         "address": &*b.label,
                         "weight": b.weight,
                         "healthy": b.healthy,
+                        // Without a health check `healthy` only means not marked down.
+                        "checked": p.check.is_some(),
                         "ejected": b.ejected,
                         "ejected_ms": b.ejected_ms,
                         "in_flight": b.in_flight,

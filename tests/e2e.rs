@@ -600,6 +600,7 @@ fn end_to_end() {
     assert_eq!(r.header("content-type"), Some("text/html"));
     assert_eq!(r.header("access-control-allow-origin"), Some("*"));
     assert!(r.body.contains("502 Bad Gateway"), "{}", r.body);
+    assert_eq!(r.header("cache-control"), Some("no-transform"));
 
     // Plugins: rules match the normalized path, so encodings do not bypass them; headers
     // apply to local and proxied responses; ip_filter sees the real client address.
@@ -1638,7 +1639,7 @@ sites:
     let r = get("plain.cs.test", "/", "198.51.100.10");
     assert_eq!(r.status, 403);
     assert!(r.body.contains("blocked"), "{r:?}");
-    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.header("cache-control"), Some("no-store, no-transform"));
     assert_eq!(get("app.cs.test", "/", "198.51.100.11").status, 200);
 
     // 2. A range, of a captcha decision (refused too: no captcha support).
@@ -7300,7 +7301,7 @@ sites:
     );
     assert_eq!(r.status, 403);
     assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
-    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.header("cache-control"), Some("no-store, no-transform"));
     assert!(
         r.header("content-security-policy")
             .unwrap()
@@ -7341,6 +7342,8 @@ sites:
     let r = http(port, "s.test", "/hidden", &[]);
     assert_eq!(r.status, 404);
     assert!(r.body.contains("<h1>404 Not Found</h1>"), "{}", r.body);
+    // conduit's own status pages may be cached as their status allows, not rewritten.
+    assert_eq!(r.header("cache-control"), Some("no-transform"));
     assert!(!r.body.contains("blocked"));
 
     // A limit: 429 with its Retry-After, and the page says to wait.
@@ -7410,6 +7413,173 @@ sites:
                 && l.contains("\"blocked_by\":\"block_exploits:dotfiles\"")
         })
     });
+}
+
+#[test]
+fn long_lived_responses_stay_out_of_latency() {
+    let (ws_up, _) = upgrade_upstream();
+    let (plain_up, _) = echo_upstream();
+    // Server-Sent Events: one event, then the stream stays open until released.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sse_up = listener.local_addr().unwrap().port();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = read_head(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n10\r\ndata: one\n\n\n\n\r\n",
+                )
+                .unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(20));
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+    });
+    let dir = test_dir("streams");
+    let (port, admin) = (free_port(), free_port());
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 2, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["127.0.0.1:{port}"] }}
+admin: {{ listen: "127.0.0.1:{admin}" }}
+upstreams:
+  checked: {{ backends: ["http://127.0.0.1:{plain_up}"], health_check: {{ type: tcp, interval: 1s }} }}
+sites:
+  - {{ id: plain, hosts: [plain.test], upstream: checked }}
+  - {{ id: ws, hosts: [ws.test], upstream: "http://127.0.0.1:{ws_up}", upgrade: any }}
+  - {{ id: sse, hosts: [sse.test], upstream: "http://127.0.0.1:{sse_up}" }}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    let metrics = || http(admin, "localhost", "/metrics", &[]).body;
+    let value = |m: &str, name: &str, labels: &[&str]| metric(m, name, labels).unwrap_or(-1.0);
+
+    assert_eq!(http(port, "plain.test", "/", &[]).status, 200);
+    // A WebSocket, another upgrade (Tailscale's control protocol) and an event stream, open.
+    let (mut ws, head) = open_upgrade(port, &websocket_request("ws.test"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    echo(&mut ws, b"ping");
+    let (mut ts, head) = open_upgrade(port, &tailscale_request("ws.test"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    echo(&mut ts, b"ctrl");
+    let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    sse.write_all(b"GET /events HTTP/1.1\r\nHost: sse.test\r\nAccept: text/event-stream\r\n\r\n")
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !String::from_utf8_lossy(&got).contains("data: one") {
+        let n = sse.read(&mut buf).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&buf[..n]);
+    }
+
+    // While open they are streams, not requests in flight.
+    let m = metrics();
+    assert_eq!(
+        value(&m, "conduit_streams_open", &[r#"kind="websocket""#]),
+        1.0,
+        "{m}"
+    );
+    assert_eq!(
+        value(&m, "conduit_streams_open", &[r#"kind="upgrade""#]),
+        1.0
+    );
+    assert_eq!(value(&m, "conduit_streams_open", &[r#"kind="sse""#]), 1.0);
+    assert_eq!(value(&m, "conduit_requests_in_flight", &[]), 0.0);
+
+    // Held well past any request's latency, then closed.
+    thread::sleep(Duration::from_millis(1500));
+    drop(ws);
+    drop(ts);
+    release.send(()).unwrap();
+    let mut rest = Vec::new();
+    let _ = sse.read_to_end(&mut rest);
+    drop(sse);
+    wait_until("the streams to end", Duration::from_secs(10), || {
+        let m = metrics();
+        ["websocket", "upgrade", "sse"].iter().all(|k| {
+            let kind = format!(r#"kind="{k}""#);
+            value(&m, "conduit_streams_total", &[&kind]) == 1.0
+                && value(&m, "conduit_streams_open", &[&kind]) == 0.0
+        })
+    });
+    let m = metrics();
+    assert_eq!(value(&m, "conduit_requests_in_flight", &[]), 0.0, "{m}");
+    // Counted as responses with their status...
+    assert_eq!(
+        value(
+            &m,
+            "conduit_requests_total",
+            &[r#"site="ws""#, r#"code="1xx""#]
+        ),
+        2.0
+    );
+    assert_eq!(
+        value(
+            &m,
+            "conduit_requests_total",
+            &[r#"site="sse""#, r#"code="2xx""#]
+        ),
+        1.0
+    );
+    // ...timed apart, and kept out of the request latency.
+    for (site, kind) in [("ws", "websocket"), ("ws", "upgrade"), ("sse", "sse")] {
+        let labels = [&*format!(r#"site="{site}""#), &*format!(r#"kind="{kind}""#)];
+        assert_eq!(
+            value(&m, "conduit_stream_duration_seconds_count", &labels),
+            1.0
+        );
+        assert!(
+            value(&m, "conduit_stream_duration_seconds_sum", &labels) >= 1.4,
+            "{kind}"
+        );
+    }
+    for site in ["ws", "sse"] {
+        assert_eq!(
+            value(
+                &m,
+                "conduit_request_duration_seconds_count",
+                &[&format!(r#"site="{site}""#)]
+            ),
+            0.0,
+            "{site}"
+        );
+    }
+    assert_eq!(
+        value(
+            &m,
+            "conduit_request_duration_seconds_count",
+            &[r#"site="plain""#]
+        ),
+        1.0
+    );
+
+    // /status says which backends a health check looks at.
+    let s = status_json(admin);
+    let pool = |name: &str| {
+        s["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["backends"][0]
+            .clone()
+    };
+    assert_eq!(pool("checked")["checked"], true);
+    assert_eq!(pool("site:ws")["checked"], false);
+    assert_eq!(pool("site:ws")["healthy"], true);
 }
 
 /// A DNS server on 127.0.0.1 for one name: A records from `answer` (none: NXDOMAIN;

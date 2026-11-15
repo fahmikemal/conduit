@@ -4,7 +4,7 @@ import { parse, yamlPath } from "../src/lib/diff";
 import { changedLines, markerLines, matches, merge3 } from "../src/lib/linediff";
 import { fromInput, plan, toInput, type Field, type Section } from "../src/lib/form";
 import { bytesParts, setting, span, when } from "../src/lib/format";
-import { attention, backendState, balanceLabel, certLabel, protocolLabel } from "../src/lib/health";
+import { attention, backendState, balanceLabel, certLabel, healthCount, poolSummary, protocolLabel } from "../src/lib/health";
 import type { Backend, ConfigState, Pool, Status } from "../src/lib/types";
 import { sparkSegments } from "../src/lib/spark";
 
@@ -200,6 +200,18 @@ describe("health", () => {
     expect(backendState(backend({})).word).toBe("Healthy");
     expect(backendState(backend({ ejected: true })).tone).toBe("warn");
     expect(backendState(backend({ healthy: false, ejected: true })).tone).toBe("bad");
+    // No health check: grey "Not checked", never green.
+    expect(backendState(backend({ checked: false }))).toEqual({ tone: "off", word: "Not checked" });
+    expect(backendState(backend({ checked: false, ejected: true })).tone).toBe("warn");
+    expect(backendState(backend({ checked: true })).word).toBe("Healthy");
+  });
+  test("pool summary leaves unchecked backends out of healthy", () => {
+    const pool = (backends: Backend[]) => ({ backends }) as Pool;
+    const s = poolSummary([pool([backend({}), backend({ ejected: true })]), pool([backend({ checked: false }), backend({ checked: false })])]);
+    expect(s).toEqual({ total: 4, ok: 1, warn: 1, bad: 0, off: 2 });
+    expect(healthCount(s)).toBe("1 / 2 healthy · 2 not checked");
+    expect(healthCount(poolSummary([pool([backend({ checked: false })])]))).toBe("1 not checked");
+    expect(healthCount(poolSummary([pool([backend({})])]))).toBe("1 / 1 healthy");
   });
   test("labels", () => {
     const pool = { balance: "Hash", hash_key: "cookie:sid" } as Pool;

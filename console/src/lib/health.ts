@@ -9,6 +9,8 @@ export type Tone = "ok" | "warn" | "bad" | "off";
 export function backendState(b: Backend): { tone: Tone; word: string } {
   if (!b.healthy) return { tone: "bad", word: "Down" };
   if (b.ejected) return { tone: "warn", word: "Ejected" };
+  // No health check: nothing has looked, so it is not shown as healthy.
+  if (b.checked === false) return { tone: "off", word: "Not checked" };
   return { tone: "ok", word: "Healthy" };
 }
 
@@ -17,16 +19,25 @@ export interface PoolSummary {
   ok: number;
   warn: number;
   bad: number;
+  /** Backends of pools without a health check. */
+  off: number;
 }
 
 export function poolSummary(pools: Pool[]): PoolSummary {
-  const s = { total: 0, ok: 0, warn: 0, bad: 0 };
+  const s = { total: 0, ok: 0, warn: 0, bad: 0, off: 0 };
   for (const p of pools)
     for (const b of p.backends) {
       s.total++;
-      s[backendState(b).tone as "ok" | "warn" | "bad"]++;
+      s[backendState(b).tone]++;
     }
   return s;
+}
+
+/** "3 / 4 healthy", leaving out backends nothing checks; "5 not checked" when none is. */
+export function healthCount(h: PoolSummary): string {
+  const checked = h.total - h.off;
+  if (!checked) return `${h.off} not checked`;
+  return `${h.ok} / ${checked} healthy${h.off ? ` · ${h.off} not checked` : ""}`;
 }
 
 export function balanceLabel(p: Pool): string {

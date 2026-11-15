@@ -23,6 +23,9 @@ use http::{HeaderName, HeaderValue, header};
 
 use crate::config::{BlockPageConfig, BlockPageLanguage};
 
+/// `Cache-Control` of pages conduit writes itself: not stored, not rewritten on the way.
+pub const NO_STORE: &str = "no-store, no-transform";
+
 /// Largest template file accepted.
 const MAX_TEMPLATE: u64 = 256 << 10;
 /// Longest URL shown; longer ones are cut with an ellipsis.
@@ -444,7 +447,9 @@ impl BlockPage {
             .map_or(0, |d| d.as_secs());
         let stamp = crate::timefmt::rfc3339(secs);
         let mut headers = vec![
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            // no-transform: a CDN must not rewrite the page (Cloudflare's Email Obfuscation
+            // would hide the contact behind a script this page's CSP does not run).
+            (header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE)),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
@@ -798,7 +803,10 @@ mod tests {
             header(&r, &header::CONTENT_TYPE),
             Some("text/html; charset=utf-8")
         );
-        assert_eq!(header(&r, &header::CACHE_CONTROL), Some("no-store"));
+        assert_eq!(
+            header(&r, &header::CACHE_CONTROL),
+            Some("no-store, no-transform")
+        );
         assert_eq!(header(&r, &header::CONTENT_LANGUAGE), Some("id"));
         assert!(
             header(&r, &header::CONTENT_SECURITY_POLICY)

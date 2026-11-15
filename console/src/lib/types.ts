@@ -6,6 +6,8 @@ export interface Backend {
   address: string;
   weight: number;
   healthy: boolean;
+  /** False when the pool has no health check: `healthy` then only means not marked down. */
+  checked?: boolean;
   ejected: boolean;
   /** Milliseconds until an ejected backend is tried again. */
   ejected_ms: number;
@@ -110,7 +112,11 @@ export interface Point {
   requests: number;
   errors_5xx: number;
   p99_ms: number | null;
+  /** p99 is above the histogram's last bound (`p99_ms`): only "more than" it is known. */
+  p99_over?: boolean;
   in_flight: number;
+  /** WebSocket and Server-Sent Events open, not counted in `in_flight`. */
+  streams_open?: number;
   blocked: number;
 }
 

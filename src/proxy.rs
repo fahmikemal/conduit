@@ -128,6 +128,9 @@ pub struct Ctx {
     upgrade_log: Option<Box<UpgradeLog>>,
     /// Closed without an answer (status 444, as nginx's `return 444`); logged as 444.
     closed: bool,
+    /// A long-lived response (WebSocket, other upgrades, Server-Sent Events): counted in
+    /// `conduit_streams_open` instead of the in-flight requests, timed apart from them.
+    stream: Option<metrics::Stream>,
 }
 
 /// The access log line of an upgraded connection, for when its task is dropped before
@@ -172,13 +175,17 @@ impl Ctx {
             cache_result: None,
             upgrade_log: None,
             closed: false,
+            stream: None,
         }
     }
 }
 
 impl Drop for Ctx {
     fn drop(&mut self) {
-        metrics::IN_FLIGHT.dec();
+        match self.stream {
+            Some(kind) => kind.closed(),
+            None => metrics::IN_FLIGHT.dec(),
+        }
         if let Some(u) = self.upgrade_log.take() {
             // Bytes are unknown here; the line says when and why the connection ended.
             u.shared.access_log.write(&Entry {
@@ -771,6 +778,10 @@ fn files_and_cache(
 }
 
 /// A small HTML page for status responses that have no body of their own.
+/// `Cache-Control` of conduit's status pages: a CDN may cache them as the status allows but
+/// must not rewrite them (inject scripts, obfuscate addresses).
+const STATUS_PAGE_CACHE: &str = "no-transform";
+
 fn status_page(code: u16) -> Bytes {
     let reason = http::StatusCode::from_u16(code)
         .ok()
@@ -858,6 +869,16 @@ async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Resu
         local
             .headers
             .push((header::CONTENT_TYPE, HeaderValue::from_static("text/html")));
+        if !local
+            .headers
+            .iter()
+            .any(|(n, _)| n == header::CACHE_CONTROL)
+        {
+            local.headers.push((
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(STATUS_PAGE_CACHE),
+            ));
+        }
     }
     let mut resp = ResponseHeader::build(local.status, Some(local.headers.len() + 4))?;
     // Appended: an auth service may answer with several Set-Cookie.
@@ -877,6 +898,35 @@ async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Resu
         session.write_response_body(Some(local.body), true).await?;
     }
     Ok(())
+}
+
+/// Whether an upstream response is a long-lived one: 101 Switching Protocols, or Server-Sent
+/// Events (`text/event-stream`, not to a HEAD request).
+fn stream_kind(req: &RequestHeader, resp: &ResponseHeader) -> Option<metrics::Stream> {
+    if resp.status == http::StatusCode::SWITCHING_PROTOCOLS {
+        let websocket = req
+            .headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+        return Some(if websocket {
+            metrics::Stream::WebSocket
+        } else {
+            metrics::Stream::Upgrade
+        });
+    }
+    let sse = resp
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        });
+    (sse && req.method != Method::HEAD).then_some(metrics::Stream::Sse)
 }
 
 /// Content types worth compressing when the upstream sent them uncompressed.
@@ -1348,6 +1398,12 @@ impl ProxyHttp for Conduit {
         ctx: &mut Ctx,
     ) -> Result<()> {
         ctx.upstream_status = Some(resp.status.as_u16());
+        if ctx.stream.is_none()
+            && let Some(kind) = stream_kind(session.req_header(), resp)
+        {
+            kind.opened();
+            ctx.stream = Some(kind);
+        }
         if resp.status == http::StatusCode::SWITCHING_PROTOCOLS && self.shared.access_log.enabled()
         {
             let req = session.req_header();
@@ -1586,6 +1642,7 @@ impl ProxyHttp for Conduit {
             };
             let resp = ResponseHeader::build(code, Some(4)).and_then(|mut r| {
                 r.insert_header(header::CONTENT_TYPE, "text/html")?;
+                r.insert_header(header::CACHE_CONTROL, STATUS_PAGE_CACHE)?;
                 r.insert_header(header::CONTENT_LENGTH, body.len())?;
                 decorate(&mut r, ctx)?;
                 Ok(r)
@@ -1643,20 +1700,21 @@ impl ProxyHttp for Conduit {
             return;
         }
         let body_bytes = session.body_bytes_sent();
+        // A stream's duration is how long the client kept it, not how fast the site
+        // answered: it stays out of the latency histogram.
+        let record = |m: &metrics::SiteMetrics| match ctx.stream {
+            Some(kind) => m.stream(kind, status, elapsed, body_bytes),
+            None => m.response(status, elapsed, body_bytes),
+        };
         match (&ctx.site, &ctx.rt) {
             (Some(site), _) => {
-                site.metrics.response(status, elapsed, body_bytes);
+                record(&site.metrics);
                 if let Some(r) = ctx.cache_result {
                     site.metrics.cache(r);
                 }
             }
-            (None, Some(rt)) => rt.default_metrics.response(status, elapsed, body_bytes),
-            (None, None) => self
-                .shared
-                .runtime
-                .load()
-                .default_metrics
-                .response(status, elapsed, body_bytes),
+            (None, Some(rt)) => record(&rt.default_metrics),
+            (None, None) => record(&self.shared.runtime.load().default_metrics),
         }
 
         let log = &self.shared.access_log;

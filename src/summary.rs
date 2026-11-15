@@ -44,6 +44,8 @@ struct Sample {
     /// Cumulative request-duration bucket counts across sites, one per upper bound.
     latency: Vec<u64>,
     in_flight: i64,
+    /// Long-lived responses open (WebSocket, SSE), apart from `in_flight`.
+    streams: i64,
     blocked: [u64; BLOCKERS.len()],
 }
 
@@ -75,6 +77,7 @@ fn take() -> Sample {
             .unwrap_or_default()
             .as_secs(),
         in_flight: metrics::IN_FLIGHT.get(),
+        streams: metrics::streams_open(),
         ..Sample::default()
     };
     counters(&*metrics::REQUESTS, |m, v| {
@@ -156,8 +159,15 @@ const BOUNDS_MS: [f64; metrics::LATENCY_BUCKETS.len()] = {
 };
 
 /// The 99th percentile from bucket-count deltas, interpolated within its bucket; `None`
-/// without requests. Above the last bound it reports the last bound.
-fn p99(new: &[u64], old: &[u64]) -> Option<f64> {
+/// without requests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum P99 {
+    Within(f64),
+    /// Above the last bucket bound: only "more than" it is known.
+    Above(f64),
+}
+
+fn p99(new: &[u64], old: &[u64]) -> Option<P99> {
     let delta = |i: usize| {
         new.get(i)
             .copied()
@@ -180,22 +190,31 @@ fn p99(new: &[u64], old: &[u64]) -> Option<f64> {
             } else {
                 (rank - below) as f64 / inside as f64
             };
-            return Some(((lower + (upper - lower) * frac) * 10.0).round() / 10.0);
+            return Some(P99::Within(
+                ((lower + (upper - lower) * frac) * 10.0).round() / 10.0,
+            ));
         }
         below = at;
     }
-    Some(BOUNDS_MS[BOUNDS_MS.len() - 1])
+    Some(P99::Above(BOUNDS_MS[BOUNDS_MS.len() - 1]))
 }
 
 fn point(new: &Sample, old: &Sample) -> Value {
     let secs = new.at.saturating_sub(old.at).max(1) as f64;
     let per_min = |n: u64, o: u64| (n.saturating_sub(o) as f64 * 60.0 / secs).round() as u64;
+    // Above the histogram's last bound the value is that bound and `p99_over` says the
+    // real one is higher.
+    let p99 = p99(&new.latency, &old.latency);
     json!({
         "at": new.at,
         "requests": per_min(new.requests, old.requests),
         "errors_5xx": per_min(new.errors, old.errors),
-        "p99_ms": p99(&new.latency, &old.latency),
+        "p99_ms": p99.map(|p| match p {
+            P99::Within(ms) | P99::Above(ms) => ms,
+        }),
+        "p99_over": matches!(p99, Some(P99::Above(_))),
         "in_flight": new.in_flight,
+        "streams_open": new.streams,
         "blocked": (0..BLOCKERS.len())
             .map(|i| new.blocked[i].saturating_sub(old.blocked[i]))
             .sum::<u64>(),
@@ -274,6 +293,7 @@ mod tests {
             errors,
             latency,
             in_flight: 3,
+            streams: 2,
             blocked: [1, 0, 0, 0, 0, 0, 0],
         }
     }
@@ -295,9 +315,34 @@ mod tests {
         assert_eq!(p["requests"], 1200);
         assert_eq!(p["errors_5xx"], 12);
         assert_eq!(p["in_flight"], 3);
+        assert_eq!(p["streams_open"], 2);
         // 1100 new requests: 1088 fast, 12 slow; rank 1089 falls in the 100–250 ms bucket.
         let ms = p["p99_ms"].as_f64().unwrap();
         assert!((100.0..=250.0).contains(&ms), "{ms}");
+        assert_eq!(p["p99_over"], false);
+    }
+
+    #[test]
+    fn p99_above_the_last_bound_says_so() {
+        // 100 requests, 2 of them longer than the last bound (only in the +Inf bucket).
+        let last = BOUNDS_MS.len();
+        let old = vec![0u64; last + 1];
+        let mut new = vec![98u64; last + 1];
+        new[last] = 100;
+        assert_eq!(p99(&new, &old), Some(P99::Above(60_000.0)));
+        // 1 of 100 above: the 99th is still within the buckets.
+        new[..last].fill(99);
+        assert!(matches!(p99(&new, &old), Some(P99::Within(ms)) if ms <= 60_000.0));
+        let mut a = sample(0, 0, 0, 0, 0);
+        let mut b = sample(60, 100, 0, 0, 0);
+        a.latency = old;
+        b.latency = vec![98; last + 1];
+        b.latency[last] = 100;
+        let p = &build(vec![&a, &b])["current"];
+        assert_eq!(
+            (p["p99_ms"].as_f64(), &p["p99_over"]),
+            (Some(60_000.0), &json!(true))
+        );
     }
 
     #[test]
@@ -307,6 +352,7 @@ mod tests {
         let p = &build(vec![&a, &b])["current"];
         assert_eq!(p["requests"], 0);
         assert_eq!(p["p99_ms"], Value::Null);
+        assert_eq!(p["p99_over"], false);
     }
 
     #[test]

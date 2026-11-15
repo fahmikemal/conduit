@@ -5,7 +5,7 @@
   import Segbar from "../components/Segbar.svelte";
   import StateWord from "../components/StateWord.svelte";
   import { count, plural, setting, span } from "../lib/format";
-  import { backendState, balanceLabel, checkLabel, poolSummary, protocolLabel } from "../lib/health";
+  import { backendState, balanceLabel, checkLabel, healthCount, poolSummary, protocolLabel } from "../lib/health";
   import { status } from "../lib/live.svelte";
   import { href } from "../lib/router.svelte";
   import { isAdmin } from "../lib/session.svelte";
@@ -35,6 +35,7 @@
     const t = poolSummary([p]);
     if (t.bad) return `${t.bad} of ${t.total} backends down`;
     if (t.warn) return `${t.warn} of ${t.total} backends ejected`;
+    if (t.off) return `${t.off} of ${t.total} ${t.total === 1 ? "backend" : "backends"} not checked: the pool has no health check`;
     return `${t.ok} of ${t.total} ${t.total === 1 ? "backend" : "backends"} healthy`;
   }
 </script>
@@ -43,7 +44,7 @@
   <div class="head-t">
     <h1 tabindex="-1">Upstreams</h1>
     {#if s.data}
-      <div class="chips"><span class="chip"><b>{pools.length}</b> pools</span><span class="chip"><b>{total.ok}</b> / {total.total} healthy</span></div>
+      <div class="chips"><span class="chip"><b>{pools.length}</b> pools</span><span class="chip">{healthCount(total)}</span></div>
     {/if}
   </div>
   {#if isAdmin()}<a class="btn pri" href={href("configuration/form", { section: "upstream" })}><Icon name="plus" />Add pool</a>{/if}
@@ -65,7 +66,7 @@
             </div>
             <div class="chips">
               <span class="chip">{balanceLabel(p)}</span>
-              {#if check}<span class="chip">{check}</span>{/if}
+              {#if check}<span class="chip">{check}</span>{:else if p.backends.length}<span class="chip">no health check</span>{/if}
               {#if p.passive}<span class="chip">eject {setting(p.passive.eject_seconds)}</span>{/if}
               {#if p.retries}<span class="chip">{p.retries} {p.retries === 1 ? "retry" : "retries"}</span>{/if}
               {#if isAdmin() && !p.name.includes("/")}<a class="btn sm" href={href("configuration/form", { section: "upstream", id: p.name })} aria-label="Edit {p.name}">Edit</a>{/if}
@@ -80,7 +81,7 @@
                 {#each p.backends as b (b.address)}
                   {@const st = backendState(b)}
                   <tr>
-                    <td class="id" class:strong={st.tone !== "ok"}>{b.address}</td>
+                    <td class="id" class:strong={st.tone === "bad" || st.tone === "warn"}>{b.address}</td>
                     <td class="st"><StateWord tone={st.tone} word={st.word} /></td>
                     <td class="c1"><span class="cellbar"><span>{b.in_flight}</span><Meter value={b.in_flight} max={peak} /></span></td>
                     <td class="num hide-s">{b.weight}</td>

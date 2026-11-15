@@ -526,6 +526,14 @@ The traffic figures come from a summary conduit keeps in memory while the consol
 process's own counters sampled every 10 seconds, one hour, about 70 KiB. It starts empty with
 the process; Prometheus remains the place for history.
 
+- **p99 latency** leaves out long-lived responses (WebSocket and other upgrades, Server-Sent
+  Events): their duration is how long a client kept them open. When the 99th percentile is
+  above the histogram's last bound (60 s) the console shows "> 60 s", not a measured value.
+- **In flight** counts requests being handled; open WebSockets and event streams are shown
+  apart ("plus 3 open streams").
+- **Backends** of a pool without `health_check` show "Not checked" in grey: nothing looks at
+  them, so they are not counted as healthy ("2 / 2 healthy · 53 not checked").
+
 Every console response carries a strict Content-Security-Policy (`default-src 'none'`, only its
 own scripts, styles and fonts, `connect-src 'self'`, no inline code), `frame-ancestors 'none'`
 and the management API's `Host` rule. Hashed assets are cached as immutable and served gzipped.
@@ -565,7 +573,7 @@ listener. Request bodies are JSON (`Content-Type: application/json`), at most 16
 | `GET /auth/sessions` | session | your live sessions: address, browser, start, expiry, `current` |
 | `DELETE /auth/sessions/{id}` | session | end one of your other sessions (`409` for the one in use: log out) |
 | `GET /status` | viewer | `/status` as JSON with host names, certificate and settings per site, pool and backend detail; `ETag`, `304` on `If-None-Match` |
-| `GET /metrics/summary` | viewer | last hour per minute: requests, 5xx, p99, in flight, refusals; refusals per plugin (empty unless `console: true`) |
+| `GET /metrics/summary` | viewer | last hour per minute: requests, 5xx, p99 (`p99_over: true` when above the last bound), in flight, open streams (`streams_open`), refusals; refusals per plugin (empty unless `console: true`) |
 | `GET /config` | viewer | latest/active revision, file fingerprint, `in_sync`, `drift`, `pending_restart`, redacted `document` |
 | `POST /config/validate` | viewer | `{base_revision, document}` → diff, `secrets_changed`, warnings, `pending_restart` |
 | `GET /config/schema` | viewer | the fields the forms edit: sections `site`, `upstream`, `certificate` with key, type, default, choices, help |

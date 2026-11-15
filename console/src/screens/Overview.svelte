@@ -4,8 +4,8 @@
   import RouteMap from "../components/RouteMap.svelte";
   import Segbar from "../components/Segbar.svelte";
   import Spark from "../components/Spark.svelte";
-  import { clock, count, decimal, span } from "../lib/format";
-  import { attention, poolSummary, seenSince } from "../lib/health";
+  import { clock, count, decimal, plural, span } from "../lib/format";
+  import { attention, healthCount, poolSummary, seenSince } from "../lib/health";
   import { config, status, summary } from "../lib/live.svelte";
   import { href } from "../lib/router.svelte";
 
@@ -28,6 +28,7 @@
     const parts = [`${h.ok} healthy`];
     if (h.warn) parts.push(`${h.warn} ejected`);
     if (h.bad) parts.push(`${h.bad} down`);
+    if (h.off) parts.push(`${h.off} not checked`);
     return `${h.total} backends: ${parts.join(", ")}`;
   }
 </script>
@@ -61,12 +62,18 @@
         </div>
         <div class="fig">
           <span class="xs muted">p99 latency</span>
-          <b>{cur?.p99_ms == null ? "—" : count(Math.round(cur.p99_ms))} <small>ms</small></b>
+          {#if cur?.p99_over && cur.p99_ms != null}
+            <!-- Above the histogram's last bound only "more than" is known. -->
+            <b>&gt; {count(Math.round(cur.p99_ms / 1000))} <small>s</small></b>
+          {:else}
+            <b>{cur?.p99_ms == null ? "—" : count(Math.round(cur.p99_ms))} <small>ms</small></b>
+          {/if}
           <Spark values={points.map((p) => p.p99_ms)} label="p99 latency over the last {points.length} minutes" />
         </div>
         <div class="fig">
           <span class="xs muted">In flight</span>
           <b>{cur ? count(cur.in_flight) : "—"}</b>
+          {#if cur?.streams_open}<span class="xs muted">plus {plural(cur.streams_open, "open stream")} (WebSocket, SSE)</span>{/if}
           <Spark values={points.map((p) => p.in_flight)} label="Requests in flight over the last {points.length} minutes" />
         </div>
       </div>
@@ -97,7 +104,7 @@
   <div class="box-h">
     <h2 id="h-map">Route map</h2>
     {#if health.total}
-      <div class="chips"><Segbar backends={allBackends} label={healthLabel(health)} /><span class="xs muted">{health.ok} / {health.total} healthy</span></div>
+      <div class="chips"><Segbar backends={allBackends} label={healthLabel(health)} /><span class="xs muted">{healthCount(health)}</span></div>
     {/if}
   </div>
   <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} empty={!s.data?.sites.length} emptyText="No sites configured">

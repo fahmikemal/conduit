@@ -781,7 +781,10 @@ impl Plan {
                         header::CONTENT_TYPE,
                         HeaderValue::from_static("text/html; charset=utf-8"),
                     ),
-                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static(crate::blockpage::NO_STORE),
+                    ),
                 ],
                 page.clone(),
             ),

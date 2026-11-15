@@ -37,9 +37,33 @@ lazy!(REQUESTS: IntCounterVec = register_int_counter_vec!(
 ));
 lazy!(DURATION: HistogramVec = register_histogram_vec!(
     "conduit_request_duration_seconds",
-    "Time from the request header to the end of the response",
+    "Time from the request header to the end of the response; long-lived responses \
+     (conduit_streams_total) are left out",
     &["site"],
     LATENCY_BUCKETS.to_vec()
+));
+/// How long a long-lived response may stay open: a second to a day.
+pub(crate) const STREAM_BUCKETS: [f64; 12] = [
+    1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 7200.0, 14400.0, 43200.0, 86400.0,
+];
+lazy!(STREAMS: IntCounterVec = register_int_counter_vec!(
+    "conduit_streams_total",
+    "Long-lived responses that ended, by kind: websocket and upgrade (101 Switching \
+     Protocols), sse (text/event-stream). Counted in conduit_requests_total, not in \
+     conduit_request_duration_seconds",
+    &["site", "kind"]
+));
+lazy!(STREAM_DURATION: HistogramVec = register_histogram_vec!(
+    "conduit_stream_duration_seconds",
+    "How long long-lived responses stayed open, from the request header to the end",
+    &["site", "kind"],
+    STREAM_BUCKETS.to_vec()
+));
+lazy!(STREAMS_OPEN: IntGaugeVec = register_int_gauge_vec!(
+    "conduit_streams_open",
+    "Long-lived responses open now, by kind; they leave conduit_requests_in_flight when \
+     they start",
+    &["kind"]
 ));
 lazy!(UPSTREAM_HEADER: HistogramVec = register_histogram_vec!(
     "conduit_upstream_header_duration_seconds",
@@ -54,7 +78,7 @@ lazy!(RESPONSE_BYTES: IntCounterVec = register_int_counter_vec!(
 ));
 lazy!(IN_FLIGHT: IntGauge = register_int_gauge!(
     "conduit_requests_in_flight",
-    "Requests being processed"
+    "Requests being processed; a long-lived response moves to conduit_streams_open"
 ));
 lazy!(BACKEND_REQUESTS: IntCounterVec = register_int_counter_vec!(
     "conduit_backend_requests_total",
@@ -190,8 +214,53 @@ lazy!(BUILD_INFO: IntGaugeVec = register_int_gauge_vec!(
 
 const CLASSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other"];
 
+/// A response that lives as long as the client keeps it: its duration says nothing about
+/// how fast the site answers, so it is kept out of the latency histogram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// 101 to `Upgrade: websocket`.
+    WebSocket,
+    /// 101 to another protocol.
+    Upgrade,
+    /// `text/event-stream` (Server-Sent Events).
+    Sse,
+}
+
+impl Stream {
+    pub const ALL: [Stream; 3] = [Stream::WebSocket, Stream::Upgrade, Stream::Sse];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stream::WebSocket => "websocket",
+            Stream::Upgrade => "upgrade",
+            Stream::Sse => "sse",
+        }
+    }
+
+    /// The request leaves `conduit_requests_in_flight` for `conduit_streams_open`.
+    pub fn opened(self) {
+        IN_FLIGHT.dec();
+        STREAMS_OPEN.with_label_values(&[self.name()]).inc();
+    }
+
+    /// Undoes `opened` when the request ends.
+    pub fn closed(self) {
+        STREAMS_OPEN.with_label_values(&[self.name()]).dec();
+    }
+}
+
+/// Long-lived responses open now, all kinds together.
+pub fn streams_open() -> i64 {
+    Stream::ALL
+        .iter()
+        .map(|k| STREAMS_OPEN.with_label_values(&[k.name()]).get())
+        .sum()
+}
+
 /// Handles for one site, looked up once when the configuration is built.
 pub struct SiteMetrics {
+    /// The `site` label, for series made only when needed (streams).
+    site: Box<str>,
     codes: [IntCounter; 6],
     duration: Histogram,
     upstream_header: Histogram,
@@ -203,6 +272,7 @@ pub struct SiteMetrics {
 impl SiteMetrics {
     pub fn new(site: &str, cache: bool) -> SiteMetrics {
         SiteMetrics {
+            site: site.into(),
             codes: CLASSES.map(|c| REQUESTS.with_label_values(&[site, c])),
             duration: DURATION.with_label_values(&[site]),
             upstream_header: UPSTREAM_HEADER.with_label_values(&[site]),
@@ -219,12 +289,25 @@ impl SiteMetrics {
     }
 
     pub fn response(&self, status: u16, elapsed: Duration, body_bytes: usize) {
+        self.count(status, body_bytes);
+        self.duration.observe(elapsed.as_secs_f64());
+    }
+
+    /// A long-lived response that ended: counted like any response, timed apart.
+    pub fn stream(&self, kind: Stream, status: u16, elapsed: Duration, body_bytes: usize) {
+        self.count(status, body_bytes);
+        STREAMS.with_label_values(&[&self.site, kind.name()]).inc();
+        STREAM_DURATION
+            .with_label_values(&[&self.site, kind.name()])
+            .observe(elapsed.as_secs_f64());
+    }
+
+    fn count(&self, status: u16, body_bytes: usize) {
         let class = match status {
             100..=599 => usize::from(status / 100 - 1),
             _ => 5,
         };
         self.codes[class].inc();
-        self.duration.observe(elapsed.as_secs_f64());
         self.bytes.inc_by(body_bytes as u64);
     }
 
@@ -239,6 +322,10 @@ pub fn forget_site(site: &str) {
         let _ = REQUESTS.remove_label_values(&[site, c]);
     }
     let _ = DURATION.remove_label_values(&[site]);
+    for kind in Stream::ALL {
+        let _ = STREAMS.remove_label_values(&[site, kind.name()]);
+        let _ = STREAM_DURATION.remove_label_values(&[site, kind.name()]);
+    }
     let _ = UPSTREAM_HEADER.remove_label_values(&[site]);
     let _ = RESPONSE_BYTES.remove_label_values(&[site]);
     for limit in ["rate_limit", "concurrency"] {
@@ -262,6 +349,9 @@ pub fn forget_site(site: &str) {
 /// Touch every metric so it is exported (with zero values) before its first event.
 pub fn init() {
     LazyLock::force(&IN_FLIGHT);
+    for kind in Stream::ALL {
+        STREAMS_OPEN.with_label_values(&[kind.name()]);
+    }
     LazyLock::force(&RETRIES);
     LazyLock::force(&RELOADS);
     LazyLock::force(&LAST_RELOAD);
@@ -358,5 +448,37 @@ mod tests {
         );
         forget_site("metrics-test");
         assert_eq!(get("2xx"), 0);
+    }
+
+    #[test]
+    fn streams_are_counted_but_not_timed_as_requests() {
+        let m = SiteMetrics::new("metrics-stream", false);
+        let latency = || {
+            DURATION
+                .with_label_values(&["metrics-stream"])
+                .get_sample_count()
+        };
+        m.response(200, Duration::from_millis(5), 2);
+        m.stream(Stream::WebSocket, 101, Duration::from_secs(600), 0);
+        m.stream(Stream::Sse, 200, Duration::from_secs(3600), 7);
+        let get = |c: &str| REQUESTS.with_label_values(&["metrics-stream", c]).get();
+        assert_eq!((get("1xx"), get("2xx")), (1, 2));
+        assert_eq!(latency(), 1);
+        for (kind, secs) in [(Stream::WebSocket, 600.0), (Stream::Sse, 3600.0)] {
+            assert_eq!(
+                STREAMS
+                    .with_label_values(&["metrics-stream", kind.name()])
+                    .get(),
+                1
+            );
+            let h = STREAM_DURATION.with_label_values(&["metrics-stream", kind.name()]);
+            assert_eq!((h.get_sample_count(), h.get_sample_sum()), (1, secs));
+        }
+        assert_eq!(
+            RESPONSE_BYTES.with_label_values(&["metrics-stream"]).get(),
+            9
+        );
+        forget_site("metrics-stream");
+        assert_eq!(latency(), 0);
     }
 }

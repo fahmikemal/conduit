@@ -286,6 +286,12 @@ bouncer
   exempts categories for matching requests. The access log records
   `"blocked_by": "block_exploits:<category>"`, the metric is
   `conduit_block_exploits_total{site, category, action}`.
+- **Long-lived responses** (101 upgrades, `text/event-stream`) are recognized when the
+  upstream's response header arrives: they move from `conduit_requests_in_flight` to
+  `conduit_streams_open{kind}`, and when they end they are counted in
+  `conduit_requests_total` and `conduit_streams_total{site, kind}` and timed in
+  `conduit_stream_duration_seconds`, not in the request latency histogram that the console's
+  p99 comes from.
 - **Block page** (`src/blockpage.rs`, `defaults.block_page` and per site): a refusal by a
   security plugin (403 from `block_exploits`, AppSec, `deny: 403`, `crowdsec`, `ip_filter`) or
   a limit (429/503) gets a page with the reason in one sentence (a limit adds a "Try again"

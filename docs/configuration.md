@@ -371,9 +371,11 @@ The page names no product and no rule, so a scanner learns nothing about what ca
 the access log's `blocked_by` and the plugin's log line carry that. Everything taken from
 the request is HTML-escaped. The built-in page has no script, loads nothing, and is sent with
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; ...`, along with
-`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Language` and
+`Cache-Control: no-store, no-transform`, `X-Content-Type-Options: nosniff`, `Content-Language` and
 `Vary: Accept, Accept-Language`. It follows the visitor's light or dark setting and fits a
-phone screen.
+phone screen. `no-transform` keeps a CDN from rewriting it: Cloudflare's Email Address
+Obfuscation, for one, would replace the contact address with a script-decoded placeholder
+that this page's CSP does not run (Cloudflare skips responses with `no-transform`).
 
 A client whose `Accept` names a JSON type and not HTML gets JSON instead:
 
@@ -581,7 +583,7 @@ How decisions work:
 - When the local API cannot be reached, the decisions already held keep applying until they
   expire, and the next successful pull fetches the full list again.
 - A refused client gets 403 with the [block page](#block-page) (or `ban_page`) and
-  `Cache-Control: no-store`. The access log line says `"blocked_by": "crowdsec"` (or `"appsec"`).
+  `Cache-Control: no-store, no-transform`. The access log line says `"blocked_by": "crowdsec"` (or `"appsec"`).
 - Clients are checked by their real address ([`real_ip`](#real_ip)), so behind Cloudflare a
   visitor is blocked, not Cloudflare.
 
@@ -2069,7 +2071,9 @@ too.
 
 Refusals by a security plugin (403) or a limit (429, 503) get the [block page](#block-page).
 Other local responses with an empty body, a status of 300 or above (except 304) and no
-`Content-Type` get a small HTML page naming the status, signed `conduit`. When proxying
+`Content-Type` get a small HTML page naming the status, signed `conduit`, with
+`Cache-Control: no-transform` (a CDN may cache it as the status allows but not rewrite it)
+unless the answer set its own `Cache-Control`. When proxying
 fails (502, 504, a 413 for a body that grew past the limit), the error response closes the
 client connection; so does a local answer to a request whose body was not read. A client
 that disconnects before the response is logged with 499, as nginx does; no response is sent.
@@ -2123,7 +2127,7 @@ needs the viewer role, `POST /cache/purge` the admin role (and is audited), `/me
 |----------|-------------|
 | `GET /metrics` | Prometheus text format. |
 | `GET /healthz` | `ok`: the process is alive. |
-| `GET /status` | JSON: sites (upstream, files, cache, plugins, mTLS), pools and backends (healthy, ejected, in flight), certificates and expiry, ACME and CrowdSec state, the last reload and its error, cache size. |
+| `GET /status` | JSON: sites (upstream, files, cache, plugins, mTLS), pools and backends (healthy, checked, ejected, in flight), certificates and expiry, ACME and CrowdSec state, the last reload and its error, cache size. A backend of a pool without `health_check` has `checked: false`: its `healthy: true` only means nothing marked it down (passive ejection still can). |
 | `POST /cache/purge?site=<id>[&prefix=<path>]` | Drops cached responses ([section 10](#purging)). |
 
 Metrics:
@@ -2131,13 +2135,16 @@ Metrics:
 | Metric | Labels | Description |
 |--------|--------|-------------|
 | `conduit_requests_total` | `site`, `code` | responses sent, by status class; `site="-"` for unknown hosts |
-| `conduit_request_duration_seconds` | `site` | histogram, request header to end of response |
+| `conduit_request_duration_seconds` | `site` | histogram, request header to end of response; long-lived responses (below) are left out |
 | `conduit_upstream_header_duration_seconds` | `site` | histogram, backend chosen to response header |
 | `conduit_response_body_bytes_total` | `site` | |
-| `conduit_requests_in_flight` | | |
+| `conduit_requests_in_flight` | | requests being handled; a long-lived response leaves it when it starts |
+| `conduit_streams_open` | `kind` | long-lived responses open now: `websocket`, `upgrade` (another protocol after 101), `sse` (`text/event-stream`) |
+| `conduit_streams_total` | `site`, `kind` | long-lived responses that ended; also counted in `conduit_requests_total` with their status |
+| `conduit_stream_duration_seconds` | `site`, `kind` | histogram, how long they stayed open (1 s to 1 day) |
 | `conduit_backend_requests_total` | `pool`, `backend` | retries included |
 | `conduit_backend_failures_total` | `pool`, `backend` | connect failures and upstream errors |
-| `conduit_backend_up` | `pool`, `backend` | 1 when passing active checks (always 1 without) |
+| `conduit_backend_up` | `pool`, `backend` | 1 when passing active checks; always 1 in a pool without `health_check` (`/status` says `checked: false`) |
 | `conduit_backend_ejected` | `pool`, `backend` | 1 while passively ejected |
 | `conduit_backend_requests_in_flight` | `pool`, `backend` | |
 | `conduit_upstream_retries_total` | `pool` | |
