@@ -122,6 +122,9 @@
             <div><span class="hl c-warn"><span class="g g-warn"></span>Session ended</span><span class="small">Sign in again to continue</span></div>
           </div>
         {/if}
+        {#if !session.signInKnown}
+          <p class="small muted" role="status"><span class="spin" aria-hidden="true"></span>Checking how to sign in</p>
+        {:else}
         {#if ssoFailure}
           <div class="notice n-bad" role="alert">
             <div><span class="strong c-bad">{ssoFailure[0]}</span><span class="small">{ssoFailure[1]}</span></div>
@@ -161,6 +164,7 @@
               <span class="small">Open the console through an SSH tunnel, for example <span class="id wrap-any">ssh -L 9180:127.0.0.1:9180 HOST</span>, then sign in at http://127.0.0.1:9180/console/.</span>
             </div>
           </div>
+        {/if}
         {/if}
       {/if}
     </div>

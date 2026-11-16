@@ -157,6 +157,27 @@ await step("a person without a role at the provider is refused", fresh, async ()
   await fresh.screenshot({ path: path.join(out, `${info.provider}-no-role.png`) });
 });
 
+// Regression (16 Nov 2026): a console opened while signed in never received the signed-out
+// answer, so when the session ended the sign-in screen fell back to its defaults: a password
+// form (refused from a browser under password_login: loopback) and no single sign-on button.
+const ended = await (await browser.createBrowserContext()).newPage();
+ended.on("pageerror", (e) => errors.push(String(e)));
+await ended.setViewport({ width: 1280, height: 860 });
+await step("after the session ends, sign-in offers the provider again", ended, async () => {
+  await ended.goto(base + "/console/sites", { waitUntil: "networkidle0" });
+  await Promise.all([ended.waitForNavigation(), ended.$$eval("a.btn", (as, l) => as.find((a) => a.textContent.includes(l))?.click(), `Sign in with ${info.label}`)]);
+  await providerLogin(ended, info.people.admin);
+  await atConsole(ended);
+  await ended.waitForSelector(".shell", { timeout: 20000 });
+  // End the session under the open console (as an expiry or a revocation does).
+  await ended.deleteCookie(...(await ended.cookies(base)));
+  // The next request the console makes answers 401, which ends the session in place.
+  await ended.$$eval("a.nav", (as) => as.find((a) => a.textContent.includes("Access"))?.click());
+  await waitText(ended, "Session ended");
+  await waitText(ended, `Sign in with ${info.label}`);
+  await ended.screenshot({ path: path.join(out, `${info.provider}-session-ended.png`) });
+});
+
 await browser.close();
 console.log(`${engine} ${info.provider}\n` + results.join("\n"));
 if (errors.length) console.log("page errors:\n  " + errors.join("\n  "));

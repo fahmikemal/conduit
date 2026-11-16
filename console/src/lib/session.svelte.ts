@@ -36,6 +36,12 @@ export const session = $state({
   version: "",
   /** The password form may be used from here; off when sign-in is single sign-on only. */
   passwordLogin: true,
+  /**
+   * ssoLabel and passwordLogin come from a signed-out answer. A console opened while signed in
+   * never received one, so after the session ends they must be asked for again before the
+   * sign-in screen offers anything.
+   */
+  signInKnown: false,
 });
 
 export function isAdmin(): boolean {
@@ -51,12 +57,14 @@ function apply(a: SessionAnswer): void {
     session.role = a.role ?? "viewer";
     session.expiresAt = a.expires_at ?? null;
     session.ssoAccount = a.sso === true;
+    session.signInKnown = false;
     setCsrf(a.csrf_token ?? null);
   } else {
     session.state = a.setup_required ? "setup" : session.state === "expired" ? "expired" : "anonymous";
     session.ssoLabel = typeof a.sso === "object" && a.sso ? a.sso.label : null;
     session.version = a.version ?? "";
     session.passwordLogin = a.password_login ?? true;
+    session.signInKnown = true;
     setCsrf(null);
   }
 }
@@ -97,9 +105,13 @@ export async function logout(): Promise<void> {
 }
 
 // Any 401 after sign-in means the session ended (expiry, revocation, role change).
+// Ask again how to sign in from here: the signed-in answer did not say (single sign-on label,
+// password_login), and the defaults would offer a password form that this client may not use.
 onSessionLost(() => {
   if (session.state === "authenticated") {
     session.state = "expired";
+    session.signInKnown = false;
     setCsrf(null);
+    void refresh();
   }
 });
