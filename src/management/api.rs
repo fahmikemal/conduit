@@ -879,6 +879,16 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 .map_err(|e| Refusal::new(502, "bad_gateway", e))?;
             Ok(json_reply(200, &json!({ "decisions": decisions })))
         }
+        (["security", "threats"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let stats = crate::exploits::category_stats();
+            let events = crate::exploits::recent_events(100);
+            Ok(json_reply(200, &json!({
+                "active": true,
+                "stats": stats,
+                "events": events
+            })))
+        }
         (["security", "unban"], &Method::POST) => {
             let id = authorize(m, session, Role::Admin).await?;
             need_json(session)?;
@@ -1051,7 +1061,7 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             | ["auth", "oidc", "start" | "callback"]
             | ["metrics", "summary"]
             | ["audit", "actors"]
-            | ["security", "decisions" | "unban" | "ban" | "whitelist"]
+            | ["security", "decisions" | "unban" | "ban" | "whitelist" | "threats"]
             | ["status"]
             | ["config"]
             | [

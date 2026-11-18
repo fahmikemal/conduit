@@ -260,3 +260,37 @@ export interface WhitelistStatus {
   cidr: string[];
 }
 
+export interface ThreatEvent {
+  id: number;
+  timestamp: string;
+  site: string;
+  client_ip: string;
+  category: string;
+  rule: string;
+  place: string;
+  action: "block" | "log";
+  method: string;
+  host: string;
+  uri: string;
+}
+
+export interface ThreatCategoryStat {
+  category: string;
+  blocked: number;
+  logged: number;
+  total: number;
+}
+
+export interface ThreatStats {
+  total_blocked: number;
+  total_logged: number;
+  categories: ThreatCategoryStat[];
+}
+
+export interface ThreatResponse {
+  active: boolean;
+  stats: ThreatStats;
+  events: ThreatEvent[];
+}
+
+

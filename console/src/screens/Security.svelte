@@ -11,7 +11,7 @@
   import { status, summary } from "../lib/live.svelte";
   import { session } from "../lib/session.svelte";
   import { toast } from "../lib/ui.svelte";
-  import type { CrowdSecDecision, WhitelistStatus } from "../lib/types";
+  import type { CrowdSecDecision, WhitelistStatus, ThreatResponse, ThreatEvent } from "../lib/types";
 
   const s = status();
   const m = summary();
@@ -27,6 +27,104 @@
   // Sub-tabs navigation & view toggle
   let activeTab = $state<"access" | "threats" | "limits" | "bots">("access");
   let accessView = $state<"banned" | "whitelist">("banned");
+
+  // Threat Monitor state
+  let threatsData = $state<ThreatResponse | null>(null);
+  let threatsLoading = $state(false);
+  let threatsError = $state<ApiError | null>(null);
+  let threatSearch = $state("");
+  let threatCategoryFilter = $state<string>("all");
+
+  const CATEGORY_META: Record<string, { label: string; tone: "bad" | "warn" | "ember" | "mute" }> = {
+    sqli: { label: "SQL Injection", tone: "bad" },
+    rce: { label: "Remote Code Exec", tone: "bad" },
+    traversal: { label: "Path Traversal", tone: "warn" },
+    xss: { label: "Cross-Site Scripting", tone: "warn" },
+    php: { label: "PHP Exploits", tone: "ember" },
+    ssrf: { label: "SSRF Probe", tone: "ember" },
+    dotfiles: { label: "Dotfiles Probing", tone: "mute" },
+    scanners: { label: "Security Scanners", tone: "mute" },
+    spam: { label: "Spam Bot", tone: "mute" },
+  };
+
+  async function loadThreats(): Promise<void> {
+    threatsLoading = true;
+    try {
+      threatsData = await get<ThreatResponse>("/api/v1/security/threats");
+      threatsError = null;
+    } catch (e) {
+      threatsError = e instanceof ApiError ? e : new ApiError(0, "network", String(e));
+    } finally {
+      threatsLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (activeTab === "threats" && !threatsData && !threatsLoading) {
+      loadThreats();
+    }
+  });
+
+  const protectedSites = $derived((s.data?.sites ?? []).filter((site) => site.plugins.includes("block_exploits")));
+
+  const filteredThreatEvents = $derived.by<ThreatEvent[]>(() => {
+    const events = threatsData?.events ?? [];
+    const q = threatSearch.trim().toLowerCase();
+    return events.filter((e) => {
+      if (threatCategoryFilter !== "all" && e.category !== threatCategoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        e.client_ip.toLowerCase().includes(q) ||
+        e.site.toLowerCase().includes(q) ||
+        e.rule.toLowerCase().includes(q) ||
+        e.uri.toLowerCase().includes(q) ||
+        e.category.toLowerCase().includes(q)
+      );
+    });
+  });
+
+  const topCategory = $derived.by(() => {
+    const cats = threatsData?.stats?.categories ?? [];
+    if (!cats.length || !cats[0]) return null;
+    let top = cats[0];
+    for (const c of cats) {
+      if (c && c.total > top.total) top = c;
+    }
+    return top.total > 0 ? top : null;
+  });
+
+  const catPeak = $derived(
+    Math.max(1, ...(threatsData?.stats?.categories ?? []).map((c) => c.total))
+  );
+
+  async function banThreatIp(targetIp: string, cat: string, rule: string): Promise<void> {
+    try {
+      await send("POST", "/api/v1/security/ban", {
+        value: targetIp,
+        duration: "24h",
+        reason: `Auto-ban from Threat Monitor: ${cat} (${rule})`,
+      });
+      toast("ok", `Banned ${targetIp}`, "Duration 24h");
+      loadDecisions();
+    } catch (e) {
+      toast("bad", `Failed to ban ${targetIp}`, failure(e));
+    }
+  }
+
+  async function whitelistThreatIp(targetIp: string): Promise<void> {
+    try {
+      await send("POST", "/api/v1/security/whitelist", {
+        kind: "ip",
+        value: targetIp,
+      });
+      toast("ok", `Added to whitelist`, `IP ${targetIp}`);
+      loadWhitelist();
+    } catch (e) {
+      toast("bad", `Failed to whitelist ${targetIp}`, failure(e));
+    }
+  }
 
   // Decisions state
   let decisions = $state<CrowdSecDecision[] | null>(null);
@@ -623,31 +721,170 @@
 </div>
 
 {:else if activeTab === "threats"}
-  <!-- FASE 2: THREAT MONITOR TAB -->
-  <section class="box">
-    <div class="box-h">
-      <div>
-        <h2>Threat Monitor & WAF Activity</h2>
-        <span class="xs muted">Fase 2 Roadmap · Integrated with exploits.rs</span>
+  <!-- THREAT MONITOR SUMMARY FIGURES -->
+  <section class="box" aria-label="Threat summary">
+    <div class="figs">
+      <div class="fig">
+        <span class="xs muted">Attacks Blocked</span>
+        <b>{threatsData ? count(threatsData.stats.total_blocked) : "—"}</b>
+        <span class="xs muted">{threatsData ? `${count(threatsData.stats.total_logged)} logged (alert only)` : "In-memory telemetry"}</span>
       </div>
-      <div class="chips">
-        <span class="chip"><span class="g g-ok"></span>Engine <b>Active</b></span>
+      <div class="fig">
+        <span class="xs muted">Detection Engine</span>
+        <b>Aho-Corasick</b>
+        <div><StateWord tone="ok" word="Enforcing" color /></div>
       </div>
-    </div>
-    <div class="box-b">
-      <div class="chips" style="gap: 8px;">
-        <span class="tag t-mute">SQL Injection</span>
-        <span class="tag t-mute">Path Traversal (LFI)</span>
-        <span class="tag t-mute">Dotfiles Probing</span>
-        <span class="tag t-mute">Remote Code Execution</span>
-        <span class="tag t-mute">Malicious Scanners</span>
+      <div class="fig">
+        <span class="xs muted">Top Attack Vector</span>
+        <b>{topCategory ? (CATEGORY_META[topCategory.category]?.label ?? topCategory.category) : "None"}</b>
+        <span class="xs muted">{topCategory ? `${count(topCategory.total)} detections` : "Clean traffic"}</span>
       </div>
-      <p class="small muted" style="margin-top: 0.5rem;">
-        Conduit memfilter request berbahaya secara in-memory menggunakan algoritma Aho-Corasick sebelum menyentuh upstream.
-        Feed serangan live dan riwayat investigasi IP akan hadir di fase ini.
-      </p>
+      <div class="fig">
+        <span class="xs muted">Protected Sites</span>
+        <b>{protectedSites.length} <small>of {s.data?.sites?.length ?? 0}</small></b>
+        <span class="xs muted">block_exploits enabled</span>
+      </div>
     </div>
   </section>
+
+  <!-- TWO-COLUMN WORKSPACE: THREAT EVENT LOG (LEFT) & THREAT BREAKDOWN (RIGHT) -->
+  <div class="cols wide">
+    <!-- PRIMARY: LIVE THREAT EVENTS -->
+    <section class="box" aria-labelledby="h-threats">
+      <div class="box-h">
+        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+          <h2 id="h-threats">Threat Activity Feed</h2>
+          <span class="tag t-ok">Real-time DFA</span>
+        </div>
+        <div class="acts">
+          <button class="btn sm quiet" type="button" onclick={loadThreats} disabled={threatsLoading} title="Refresh threat events">
+            <Icon name="refresh" />
+          </button>
+        </div>
+      </div>
+
+      <div class="box-b" style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 0.5rem;">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1;">
+          <input
+            type="search"
+            class="in"
+            bind:value={threatSearch}
+            placeholder="Search IP, URI, rule, or site..."
+            style="width: 100%; max-width: 240px;" />
+          <select class="in" bind:value={threatCategoryFilter} style="width: auto; min-width: 140px;">
+            <option value="all">All Categories</option>
+            {#each Object.entries(CATEGORY_META) as [key, meta]}
+              <option value={key}>{meta.label}</option>
+            {/each}
+          </select>
+        </div>
+        <span class="xs muted nowrap">
+          {filteredThreatEvents.length} {filteredThreatEvents.length === 1 ? "event" : "events"} recorded
+        </span>
+      </div>
+
+      <Loadable data={threatsData} error={threatsError} loading={threatsLoading} retry={loadThreats} empty={filteredThreatEvents.length === 0} emptyText="No threat events recorded in buffer">
+        {#snippet children()}
+          <div style="overflow-x: auto; width: 100%;">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th scope="col" style="width: 65px;">Time</th>
+                  <th scope="col" style="width: 115px;">Attacker IP</th>
+                  <th scope="col">Target & URI</th>
+                  <th scope="col" style="width: 130px;">Threat & Rule</th>
+                  <th scope="col" style="width: 65px;">Action</th>
+                  <th scope="col" style="width: 110px; text-align: right;">Mitigation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each filteredThreatEvents as evt (evt.id)}
+                  {@const meta = CATEGORY_META[evt.category] ?? { label: evt.category, tone: "mute" }}
+                  <tr>
+                    <td class="small muted nowrap" title={evt.timestamp}>
+                      {relative(evt.timestamp)}
+                    </td>
+                    <td>
+                      <span class="id strong nowrap" style="font-size: 13px;">{evt.client_ip}</span>
+                    </td>
+                    <td style="max-width: 160px;">
+                      <div style="display: flex; flex-direction: column; gap: 2px;">
+                        <span class="chip id xs cut" style="align-self: flex-start; max-width: 100%;" title={evt.site}>{evt.site}</span>
+                        <span class="cut small" style="font-family: var(--mono); color: var(--ink);" title="{evt.method} {evt.uri}">
+                          <b style="color: var(--muted);">{evt.method}</b> {evt.uri}
+                        </span>
+                      </div>
+                    </td>
+                    <td style="max-width: 130px;">
+                      <div style="display: flex; flex-direction: column; gap: 2px;">
+                        <span class="tag t-{meta.tone} cut" style="align-self: flex-start; max-width: 100%;">{meta.label}</span>
+                        <span class="xs muted id cut" title="{evt.rule} ({evt.place})">{evt.rule} ({evt.place})</span>
+                      </div>
+                    </td>
+                    <td>
+                      {#if evt.action === "block"}
+                        <span class="tag t-bad">Blocked</span>
+                      {:else}
+                        <span class="tag t-mute">Logged</span>
+                      {/if}
+                    </td>
+                    <td style="text-align: right;">
+                      <div class="acts" style="justify-content: flex-end; gap: 4px; flex-wrap: nowrap;">
+                        {#if session.role === "admin" && evt.client_ip !== "-"}
+                          <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
+                          <Confirm sm label="Whitelist" confirm="Whitelist {evt.client_ip}?" run={() => whitelistThreatIp(evt.client_ip)} />
+                        {:else}
+                          <span class="xs muted">—</span>
+                        {/if}
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/snippet}
+      </Loadable>
+    </section>
+
+    <!-- SECONDARY: THREAT CATEGORIES & ENGINE STATUS (RIGHT SIDEBAR) -->
+    <div class="stack">
+      <!-- ATTACK CATEGORIES DISTRIBUTION -->
+      <section class="box" aria-labelledby="h-cats">
+        <div class="box-h">
+          <h2 id="h-cats">Attack Categories</h2>
+          <span class="xs muted">In-Memory DFA</span>
+        </div>
+        <div class="box-b" style="padding: 0;">
+          <div class="bars">
+            {#each (threatsData?.stats?.categories ?? []) as cat (cat.category)}
+              {@const meta = CATEGORY_META[cat.category] ?? { label: cat.category, tone: "plain" }}
+              <span class="id small" title={meta.label}>{meta.label}</span>
+              <Meter value={cat.total} max={catPeak} tone={cat.blocked > 0 ? "bad" : "plain"} />
+              <span class="num small">{count(cat.total)}</span>
+            {/each}
+          </div>
+        </div>
+      </section>
+
+      <!-- ENGINE SPECS -->
+      <section class="box" aria-labelledby="h-specs">
+        <div class="box-h">
+          <h2 id="h-specs">WAF Specifications</h2>
+          <span class="tag t-ok">Zero Regex Backtrack</span>
+        </div>
+        <div class="box-b">
+          <dl class="kv">
+            <dt>Algorithm</dt><dd>Aho-Corasick Automaton</dd>
+            <dt>Execution</dt><dd>Deterministic Finite (DFA)</dd>
+            <dt>Time Cost</dt><dd class="id">O(N) linear to request length</dd>
+            <dt>Inspected</dt><dd>URI Path, Query, User-Agent, Headers</dd>
+            <dt>Protection</dt><dd>{protectedSites.length} sites active</dd>
+          </dl>
+        </div>
+      </section>
+    </div>
+  </div>
 
 {:else if activeTab === "limits"}
   <!-- FASE 3: RATE LIMITING TAB -->
