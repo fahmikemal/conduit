@@ -29,16 +29,14 @@
   let decLoading = $state(false);
   let decError = $state<ApiError | null>(null);
   let searchFilter = $state("");
-  let originFilter = $state<"all" | "local" | "capi">("all");
 
   async function loadDecisions(): Promise<void> {
     if (!cs) return;
     decLoading = true;
     try {
-      let q = "limit=300";
-      if (originFilter === "local") q += "&origins=crowdsec,cscli";
-      else if (originFilter === "capi") q += "&origins=CAPI";
-      const res = await get<{ decisions: CrowdSecDecision[] }>(`/api/v1/security/decisions?${q}`);
+      // Filter strictly to local decisions (crowdsec and cscli),
+      // omitting the 15,000+ global CAPI community blocklist.
+      const res = await get<{ decisions: CrowdSecDecision[] }>("/api/v1/security/decisions?origins=crowdsec,cscli");
       decisions = res.decisions ?? [];
       decError = null;
     } catch (e) {
@@ -52,6 +50,78 @@
   let whitelist = $state<WhitelistStatus | null>(null);
   let wlLoading = $state(false);
   let wlError = $state<ApiError | null>(null);
+  let wlSearch = $state("");
+  let wlTypeFilter = $state<"all" | "ip" | "cidr">("all");
+
+  interface WhitelistItem {
+    kind: "ip" | "cidr";
+    value: string;
+    category: string;
+  }
+
+  function categorizeWhitelistEntry(val: string, kind: "ip" | "cidr"): string {
+    if (val === "127.0.0.1" || val === "::1") return "Localhost";
+    if (val.startsWith("10.122.") || val.startsWith("192.168.") || val.startsWith("172.16.")) return "Internal Network";
+    if (val.startsWith("100.64.")) return "Carrier-Grade NAT";
+    if (
+      val.startsWith("173.245.") ||
+      val.startsWith("103.21.") ||
+      val.startsWith("103.22.") ||
+      val.startsWith("103.31.") ||
+      val.startsWith("141.101.") ||
+      val.startsWith("108.162.") ||
+      val.startsWith("190.93.") ||
+      val.startsWith("188.114.") ||
+      val.startsWith("197.234.") ||
+      val.startsWith("198.41.") ||
+      val.startsWith("162.158.") ||
+      val.startsWith("104.16.") ||
+      val.startsWith("104.24.") ||
+      val.startsWith("172.64.") ||
+      val.startsWith("131.0.") ||
+      val.startsWith("2400:cb00") ||
+      val.startsWith("2606:4700") ||
+      val.startsWith("2803:f800") ||
+      val.startsWith("2405:b500") ||
+      val.startsWith("2405:8100") ||
+      val.startsWith("2a06:98c0") ||
+      val.startsWith("2c0f:f248")
+    ) {
+      return "Cloudflare Proxy";
+    }
+    return kind === "ip" ? "Trusted Address" : "Custom Subnet";
+  }
+
+  const allWhitelistEntries = $derived.by<WhitelistItem[]>(() => {
+    if (!whitelist) return [];
+    const ips: WhitelistItem[] = (whitelist.ip ?? []).map((v) => ({
+      kind: "ip",
+      value: v,
+      category: categorizeWhitelistEntry(v, "ip"),
+    }));
+    const cidrs: WhitelistItem[] = (whitelist.cidr ?? []).map((v) => ({
+      kind: "cidr",
+      value: v,
+      category: categorizeWhitelistEntry(v, "cidr"),
+    }));
+    return [...ips, ...cidrs];
+  });
+
+  const visibleWhitelist = $derived.by<WhitelistItem[]>(() => {
+    let list = allWhitelistEntries;
+    if (wlTypeFilter === "ip") list = list.filter((i) => i.kind === "ip");
+    else if (wlTypeFilter === "cidr") list = list.filter((i) => i.kind === "cidr");
+
+    const term = wlSearch.trim().toLowerCase();
+    if (term) {
+      list = list.filter(
+        (i) =>
+          i.value.toLowerCase().includes(term) ||
+          i.category.toLowerCase().includes(term)
+      );
+    }
+    return list;
+  });
 
   async function loadWhitelist(): Promise<void> {
     if (!cs) return;
@@ -276,33 +346,18 @@
   </section>
 </div>
 
-<!-- SECTION: ACTIVE DECISIONS (BANNED IPS) -->
+<!-- SECTION: ACTIVE DECISIONS (LOCAL DETECTIONS) -->
 <section class="box" aria-labelledby="h-decisions">
   <div class="box-h">
     <div>
-      <h2 id="h-decisions">Active Decisions</h2>
+      <h2 id="h-decisions">Active Decisions (Local Detections)</h2>
       {#if decisions}
-        <span class="xs muted">{visibleDecisions.length} of {decisions.length} loaded</span>
+        <span class="xs muted">
+          {visibleDecisions.length} active {visibleDecisions.length === 1 ? "ban" : "bans"} from local rules and attacks
+        </span>
       {/if}
     </div>
     <div class="acts">
-      <div class="seg" role="radiogroup" aria-label="Origin filter">
-        <button
-          type="button"
-          class="seg-btn"
-          class:on={originFilter === "all"}
-          onclick={() => { originFilter = "all"; void loadDecisions(); }}>All</button>
-        <button
-          type="button"
-          class="seg-btn"
-          class:on={originFilter === "local"}
-          onclick={() => { originFilter = "local"; void loadDecisions(); }}>Local</button>
-        <button
-          type="button"
-          class="seg-btn"
-          class:on={originFilter === "capi"}
-          onclick={() => { originFilter = "capi"; void loadDecisions(); }}>Community</button>
-      </div>
       {#if session.role === "admin"}
         <button class="btn sm pri" type="button" aria-expanded={banning} onclick={() => { banning = !banning; banError = ""; }}>
           <Icon name={banning ? "close" : "plus"} />{banning ? "Cancel" : "Ban IP / Range"}
@@ -348,11 +403,11 @@
       type="search"
       class="in"
       bind:value={searchFilter}
-      placeholder="Search banned IP, scenario, or origin..."
+      placeholder="Search banned IP, scenario, or reason..."
       style="width: 100%; max-width: 400px;" />
   </div>
 
-  <Loadable data={decisions} error={decError} loading={decLoading} retry={loadDecisions} empty={visibleDecisions.length === 0} emptyText="No decisions matching filter">
+  <Loadable data={decisions} error={decError} loading={decLoading} retry={loadDecisions} empty={visibleDecisions.length === 0} emptyText="No active local bans">
     {#snippet children()}
       <table class="tbl">
         <thead>
@@ -377,7 +432,7 @@
                 {:else if d.origin === "crowdsec"}
                   <span class="tag t-bad">crowdsec</span>
                 {:else}
-                  <span class="tag t-mute">{d.origin ?? "CAPI"}</span>
+                  <span class="tag t-mute">{d.origin ?? "local"}</span>
                 {/if}
               </td>
               <td class="small muted">{d.duration ?? "—"}</td>
@@ -403,7 +458,7 @@
       <h2 id="h-whitelist">Whitelist Management</h2>
       {#if whitelist}
         <span class="xs muted">
-          {whitelist.ip.length} IPs, {whitelist.cidr.length} CIDRs
+          {whitelist.ip.length} IPs · {whitelist.cidr.length} Subnets
           {#if whitelist.file} · <span class="id">{whitelist.file}</span>{/if}
         </span>
       {/if}
@@ -426,65 +481,83 @@
         <label for="wl-kind">Type</label>
         <select class="in" id="wl-kind" bind:value={wlKind}>
           <option value="ip">Single IP</option>
-          <option value="cidr">CIDR Range</option>
+          <option value="cidr">CIDR Subnet</option>
         </select>
       </div>
       <div class="field" style="flex: 1;">
-        <label for="wl-val">{wlKind === "ip" ? "IP Address" : "CIDR Range"}</label>
+        <label for="wl-val">{wlKind === "ip" ? "IP Address" : "CIDR Subnet"}</label>
         <input class="in" id="wl-val" bind:value={wlValue} placeholder={wlKind === "ip" ? "e.g. 182.10.131.205" : "e.g. 10.122.95.0/24"} autocomplete="off" spellcheck="false" />
       </div>
       <div class="acts">
         <button class="btn pri" type="submit" disabled={wlBusy} aria-busy={wlBusy}>
-          {#if wlBusy}<span class="spin" aria-hidden="true"></span>{/if}Add
+          {#if wlBusy}<span class="spin" aria-hidden="true"></span>{/if}Add entry
         </button>
       </div>
       {#if wlAddError}<span class="xs c-bad" role="alert">{wlAddError}</span>{/if}
     </form>
   {/if}
 
-  <Loadable data={whitelist} error={wlError} loading={wlLoading} retry={loadWhitelist}>
-    {#snippet children(wl)}
-      <div class="box-b" style="display: flex; flex-direction: column; gap: 1.25rem;">
-        <div>
-          <span class="small muted" style="display: block; margin-bottom: 0.5rem; font-weight: 500;">
-            Whitelisted IP Addresses ({wl.ip.length})
-          </span>
-          {#if wl.ip.length === 0}
-            <span class="xs muted">No specific IP addresses whitelisted.</span>
-          {:else}
-            <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-              {#each wl.ip as ip (ip)}
-                <span class="chip" style="display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0.6rem;">
-                  <span class="id strong">{ip}</span>
-                  {#if session.role === "admin"}
-                    <Confirm sm label="×" confirm="Remove {ip}" run={() => removeWhitelistEntry("ip", ip)} />
-                  {/if}
-                </span>
-              {/each}
-            </div>
-          {/if}
-        </div>
+  <div class="box-b" style="padding-bottom: 0.5rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem; align-items: center;">
+    <input
+      type="search"
+      class="in"
+      bind:value={wlSearch}
+      placeholder="Search whitelisted IP or subnet..."
+      style="width: 100%; max-width: 360px;" />
 
-        <div>
-          <span class="small muted" style="display: block; margin-bottom: 0.5rem; font-weight: 500;">
-            Whitelisted CIDR Subnets ({wl.cidr.length})
-          </span>
-          {#if wl.cidr.length === 0}
-            <span class="xs muted">No CIDR ranges whitelisted.</span>
-          {:else}
-            <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-              {#each wl.cidr as cidr (cidr)}
-                <span class="chip" style="display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0.6rem;">
-                  <span class="id">{cidr}</span>
-                  {#if session.role === "admin"}
-                    <Confirm sm label="×" confirm="Remove {cidr}" run={() => removeWhitelistEntry("cidr", cidr)} />
-                  {/if}
-                </span>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      </div>
+    <div class="seg" role="radiogroup" aria-label="Whitelist type filter">
+      <button
+        type="button"
+        class="seg-btn"
+        class:on={wlTypeFilter === "all"}
+        onclick={() => { wlTypeFilter = "all"; }}>All ({allWhitelistEntries.length})</button>
+      <button
+        type="button"
+        class="seg-btn"
+        class:on={wlTypeFilter === "ip"}
+        onclick={() => { wlTypeFilter = "ip"; }}>IPs ({whitelist?.ip.length ?? 0})</button>
+      <button
+        type="button"
+        class="seg-btn"
+        class:on={wlTypeFilter === "cidr"}
+        onclick={() => { wlTypeFilter = "cidr"; }}>Subnets ({whitelist?.cidr.length ?? 0})</button>
+    </div>
+  </div>
+
+  <Loadable data={whitelist} error={wlError} loading={wlLoading} retry={loadWhitelist} empty={visibleWhitelist.length === 0} emptyText={wlSearch ? "No whitelist entries matching search" : "No whitelisted entries"}>
+    {#snippet children()}
+      <table class="tbl">
+        <thead>
+          <tr>
+            <th scope="col">Entry / Target</th>
+            <th scope="col">Type</th>
+            <th scope="col">Category</th>
+            <th scope="col" style="text-align: right;">Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each visibleWhitelist as item (item.kind + ':' + item.value)}
+            <tr>
+              <td><span class="id strong">{item.value}</span></td>
+              <td>
+                {#if item.kind === "ip"}
+                  <span class="tag t-ember">IP</span>
+                {:else}
+                  <span class="tag t-mute">CIDR</span>
+                {/if}
+              </td>
+              <td class="small muted">{item.category}</td>
+              <td style="text-align: right;">
+                {#if session.role === "admin"}
+                  <Confirm sm label="Remove" confirm="Remove {item.value}" run={() => removeWhitelistEntry(item.kind, item.value)} />
+                {:else}
+                  <span class="xs muted">Admin only</span>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
     {/snippet}
   </Loadable>
 </section>
