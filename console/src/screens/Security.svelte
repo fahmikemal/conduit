@@ -343,101 +343,53 @@
     </Loadable>
   </section>
 
-  <!-- BLOCKED BY & CROWDSEC STATUS -->
-  <div class="cols">
-    <section class="box" aria-labelledby="h-by">
+  <!-- TWO-COLUMN WORKSPACE: ACCESS MANAGEMENT (LEFT) & STATUS SIDEBAR (RIGHT) -->
+  <div class="cols wide">
+    <!-- PRIMARY: ACCESS MANAGEMENT (TABLE, FILTERS, SWITCHER) -->
+    <section class="box" aria-labelledby="h-access">
       <div class="box-h">
-        <h2 id="h-by">Blocked by</h2>
-        <span class="xs muted">last {span(covered || 60)}</span>
-      </div>
-      <Loadable data={m.data} error={m.error} loading={m.loading} retry={m.refresh} empty={blocked.length === 0} emptyText="Nothing blocked in this window">
-        {#snippet children()}
-          <div class="bars">
-            {#each blocked as b (b.by)}
-              <span class="id">{b.by}</span><Meter value={b.count} max={peak} tone="plain" /><span class="num">{count(b.count)}</span>
-            {/each}
+        <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
+          <h2 id="h-access">Access Management</h2>
+          <div class="seg" role="radiogroup" aria-label="Access view selector">
+            <button
+              type="button"
+              class="seg-btn"
+              class:on={accessView === "banned"}
+              onclick={() => { accessView = "banned"; }}>
+              Banned IPs ({decisions?.length ?? 0})
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              class:on={accessView === "whitelist"}
+              onclick={() => { accessView = "whitelist"; }}>
+              Whitelist ({allWhitelistEntries.length})
+            </button>
           </div>
-        {/snippet}
-      </Loadable>
-    </section>
+        </div>
 
-    <section class="box" aria-labelledby="h-cs">
-      <div class="box-h">
-        <h2 id="h-cs">CrowdSec</h2>
-        {#if cs}<StateWord tone={failing ? "bad" : "ok"} word={failing ? "failing" : "connected"} color />{/if}
-      </div>
-      {#if cs}
-        <div class="box-b">
-          <dl class="kv">
-            <dt>LAPI</dt><dd class="id">{cs.lapi_url}</dd>
-            <dt>Pull</dt><dd>every {setting(cs.update_interval_seconds)}</dd>
-            <dt>Failures</dt><dd>{cs.failures_in_a_row} in a row</dd>
-            {#if cs.last_pull}<dt>Last success</dt><dd>{relative(cs.last_pull)}</dd>{/if}
-            {#if cs.appsec_settings}
-              <dt>AppSec</dt><dd class="id">{cs.appsec_settings.url}</dd>
-              <dt>On timeout</dt><dd>{cs.appsec_settings.fails_open ? "allow" : "block"}</dd>
+        <div class="acts">
+          {#if accessView === "banned"}
+            {#if session.role === "admin"}
+              <button class="btn sm pri" type="button" aria-expanded={banning} onclick={() => { banning = !banning; banError = ""; }}>
+                <Icon name={banning ? "close" : "plus"} />{banning ? "Cancel" : "Ban IP / Range"}
+              </button>
             {/if}
-          </dl>
-          {#if cs.last_error}
-            <div class="notice n-bad" role="status"><div><span class="strong c-bad">Last pull failed</span><span class="id small wrap-any">{cs.last_error}</span></div></div>
-          {/if}
-        </div>
-      {:else if s.data}
-        <div class="box-b">
-          <span class="small muted">Not configured. Sites with <span class="id">crowdsec</span> in their plugins need a top-level <span class="id">crowdsec:</span> section.</span>
-          {#if pluginsInUse.size}
-            <div class="chips">{#each [...pluginsInUse].sort() as p (p)}<span class="chip id">{p}</span>{/each}</div>
-          {/if}
-        </div>
-      {/if}
-    </section>
-  </div>
-
-  <!-- COMBINED ACCESS MANAGEMENT BOX WITH DYNAMIC SWITCHER -->
-  <section class="box" aria-labelledby="h-access">
-    <div class="box-h">
-      <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
-        <h2 id="h-access">Access Management</h2>
-        <div class="seg" role="radiogroup" aria-label="Access view selector">
-          <button
-            type="button"
-            class="seg-btn"
-            class:on={accessView === "banned"}
-            onclick={() => { accessView = "banned"; }}>
-            Banned IPs ({decisions?.length ?? 0})
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            class:on={accessView === "whitelist"}
-            onclick={() => { accessView = "whitelist"; }}>
-            Whitelist ({allWhitelistEntries.length})
-          </button>
-        </div>
-      </div>
-
-      <div class="acts">
-        {#if accessView === "banned"}
-          {#if session.role === "admin"}
-            <button class="btn sm pri" type="button" aria-expanded={banning} onclick={() => { banning = !banning; banError = ""; }}>
-              <Icon name={banning ? "close" : "plus"} />{banning ? "Cancel" : "Ban IP / Range"}
+            <button class="btn sm quiet" type="button" onclick={loadDecisions} disabled={decLoading} title="Refresh decisions">
+              <Icon name="refresh" />
+            </button>
+          {:else}
+            {#if session.role === "admin"}
+              <button class="btn sm pri" type="button" aria-expanded={addingWl} onclick={() => { addingWl = !addingWl; wlAddError = ""; }}>
+                <Icon name={addingWl ? "close" : "plus"} />{addingWl ? "Cancel" : "Add to Whitelist"}
+              </button>
+            {/if}
+            <button class="btn sm quiet" type="button" onclick={loadWhitelist} disabled={wlLoading} title="Refresh whitelist">
+              <Icon name="refresh" />
             </button>
           {/if}
-          <button class="btn sm quiet" type="button" onclick={loadDecisions} disabled={decLoading} title="Refresh decisions">
-            <Icon name="refresh" />
-          </button>
-        {:else}
-          {#if session.role === "admin"}
-            <button class="btn sm pri" type="button" aria-expanded={addingWl} onclick={() => { addingWl = !addingWl; wlAddError = ""; }}>
-              <Icon name={addingWl ? "close" : "plus"} />{addingWl ? "Cancel" : "Add to Whitelist"}
-            </button>
-          {/if}
-          <button class="btn sm quiet" type="button" onclick={loadWhitelist} disabled={wlLoading} title="Refresh whitelist">
-            <Icon name="refresh" />
-          </button>
-        {/if}
+        </div>
       </div>
-    </div>
 
     <!-- INLINE FORM: BAN IP -->
     {#if accessView === "banned" && banning}
@@ -616,6 +568,59 @@
       </Loadable>
     {/if}
   </section>
+
+  <!-- SECONDARY: TELEMETRY & PROVIDER STATUS -->
+  <div class="stack">
+    <!-- CROWDSEC STATUS -->
+    <section class="box" aria-labelledby="h-cs">
+      <div class="box-h">
+        <h2 id="h-cs">CrowdSec</h2>
+        {#if cs}<StateWord tone={failing ? "bad" : "ok"} word={failing ? "failing" : "connected"} color />{/if}
+      </div>
+      {#if cs}
+        <div class="box-b">
+          <dl class="kv">
+            <dt>LAPI</dt><dd class="id">{cs.lapi_url}</dd>
+            <dt>Pull</dt><dd>every {setting(cs.update_interval_seconds)}</dd>
+            <dt>Failures</dt><dd>{cs.failures_in_a_row} in a row</dd>
+            {#if cs.last_pull}<dt>Last success</dt><dd>{relative(cs.last_pull)}</dd>{/if}
+            {#if cs.appsec_settings}
+              <dt>AppSec</dt><dd class="id">{cs.appsec_settings.url}</dd>
+              <dt>On timeout</dt><dd>{cs.appsec_settings.fails_open ? "allow" : "block"}</dd>
+            {/if}
+          </dl>
+          {#if cs.last_error}
+            <div class="notice n-bad" role="status"><div><span class="strong c-bad">Last pull failed</span><span class="id small wrap-any">{cs.last_error}</span></div></div>
+          {/if}
+        </div>
+      {:else if s.data}
+        <div class="box-b">
+          <span class="small muted">Not configured. Sites with <span class="id">crowdsec</span> in their plugins need a top-level <span class="id">crowdsec:</span> section.</span>
+          {#if pluginsInUse.size}
+            <div class="chips">{#each [...pluginsInUse].sort() as p (p)}<span class="chip id">{p}</span>{/each}</div>
+          {/if}
+        </div>
+      {/if}
+    </section>
+
+    <!-- BLOCKED BY -->
+    <section class="box" aria-labelledby="h-by">
+      <div class="box-h">
+        <h2 id="h-by">Blocked by</h2>
+        <span class="xs muted">last {span(covered || 60)}</span>
+      </div>
+      <Loadable data={m.data} error={m.error} loading={m.loading} retry={m.refresh} empty={blocked.length === 0} emptyText="Nothing blocked in this window">
+        {#snippet children()}
+          <div class="bars">
+            {#each blocked as b (b.by)}
+              <span class="id">{b.by}</span><Meter value={b.count} max={peak} tone="plain" /><span class="num">{count(b.count)}</span>
+            {/each}
+          </div>
+        {/snippet}
+      </Loadable>
+    </section>
+  </div>
+</div>
 
 {:else if activeTab === "threats"}
   <!-- FASE 2: THREAT MONITOR TAB -->
