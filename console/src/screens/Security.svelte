@@ -24,6 +24,10 @@
   const pulledAgo = $derived(cs?.last_pull ? (Date.now() - Date.parse(cs.last_pull)) / 1000 : null);
   const pluginsInUse = $derived(new Set((s.data?.sites ?? []).flatMap((x) => x.plugins)));
 
+  // Sub-tabs navigation & view toggle
+  let activeTab = $state<"access" | "threats" | "limits" | "bots">("access");
+  let accessView = $state<"banned" | "whitelist">("banned");
+
   // Decisions state
   let decisions = $state<CrowdSecDecision[] | null>(null);
   let decLoading = $state(false);
@@ -268,296 +272,410 @@
   </div>
 </div>
 
-<section class="box" aria-label="Security summary">
-  <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} rows={2}>
-    {#snippet children()}
-      <div class="figs">
-        <div class="fig">
-          <span class="xs muted">Active decisions</span>
-          <b>{cs ? count(cs.decisions) : "—"}</b>
-          <span class="xs muted">{cs ? "from CrowdSec" : "CrowdSec not configured"}</span>
-        </div>
-        <div class="fig">
-          <span class="xs muted">Last pull</span>
-          <b>{pulledAgo === null ? "—" : span(pulledAgo)}</b>
-          {#if cs}<StateWord tone={failing ? "bad" : "ok"} word={failing ? `Failed × ${cs.failures_in_a_row}` : "OK"} color />{/if}
-        </div>
-        <div class="fig">
-          <span class="xs muted">Blocked</span>
-          <b>{m.data ? count(blockedTotal) : "—"} <small>/{span(covered || 60)}</small></b>
-          <Spark values={(m.data?.points ?? []).map((p) => p.blocked)} hot label="Blocked requests per minute over the last hour" />
-        </div>
-        <div class="fig">
-          <span class="xs muted">AppSec</span>
-          <b>{cs?.appsec ? "On" : "Off"}</b>
-          {#if cs?.appsec_settings}<span class="xs muted">fails {cs.appsec_settings.fails_open ? "open" : "closed"} · {cs.appsec_settings.timeout_ms} ms</span>{/if}
-        </div>
-      </div>
-    {/snippet}
-  </Loadable>
-</section>
+<!-- SUB-TABS NAVIGATION -->
+<div class="seg" role="tablist" aria-label="Security sections" style="align-self: flex-start; margin-bottom: 0.25rem;">
+  <button
+    type="button"
+    class="seg-btn"
+    class:on={activeTab === "access"}
+    role="tab"
+    aria-selected={activeTab === "access"}
+    onclick={() => (activeTab = "access")}>
+    🛡️ Access Control
+  </button>
+  <button
+    type="button"
+    class="seg-btn"
+    class:on={activeTab === "threats"}
+    role="tab"
+    aria-selected={activeTab === "threats"}
+    onclick={() => (activeTab = "threats")}>
+    🚨 Threat Monitor
+  </button>
+  <button
+    type="button"
+    class="seg-btn"
+    class:on={activeTab === "limits"}
+    role="tab"
+    aria-selected={activeTab === "limits"}
+    onclick={() => (activeTab = "limits")}>
+    ⏱️ Rate Limiting
+  </button>
+  <button
+    type="button"
+    class="seg-btn"
+    class:on={activeTab === "bots"}
+    role="tab"
+    aria-selected={activeTab === "bots"}
+    onclick={() => (activeTab = "bots")}>
+    🤖 Bot & Policy
+  </button>
+</div>
 
-<div class="cols">
-  <section class="box" aria-labelledby="h-by">
-    <div class="box-h">
-      <h2 id="h-by">Blocked by</h2>
-      <span class="xs muted">last {span(covered || 60)}</span>
-    </div>
-    <Loadable data={m.data} error={m.error} loading={m.loading} retry={m.refresh} empty={blocked.length === 0} emptyText="Nothing blocked in this window">
+{#if activeTab === "access"}
+  <!-- METRICS SUMMARY BOX -->
+  <section class="box" aria-label="Security summary">
+    <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} rows={2}>
       {#snippet children()}
-        <div class="bars">
-          {#each blocked as b (b.by)}
-            <span class="id">{b.by}</span><Meter value={b.count} max={peak} tone="plain" /><span class="num">{count(b.count)}</span>
-          {/each}
+        <div class="figs">
+          <div class="fig">
+            <span class="xs muted">Active decisions</span>
+            <b>{cs ? count(cs.decisions) : "—"}</b>
+            <span class="xs muted">{cs ? "from CrowdSec" : "CrowdSec not configured"}</span>
+          </div>
+          <div class="fig">
+            <span class="xs muted">Last pull</span>
+            <b>{pulledAgo === null ? "—" : span(pulledAgo)}</b>
+            {#if cs}<StateWord tone={failing ? "bad" : "ok"} word={failing ? `Failed × ${cs.failures_in_a_row}` : "OK"} color />{/if}
+          </div>
+          <div class="fig">
+            <span class="xs muted">Blocked</span>
+            <b>{m.data ? count(blockedTotal) : "—"} <small>/{span(covered || 60)}</small></b>
+            <Spark values={(m.data?.points ?? []).map((p) => p.blocked)} hot label="Blocked requests per minute over the last hour" />
+          </div>
+          <div class="fig">
+            <span class="xs muted">AppSec</span>
+            <b>{cs?.appsec ? "On" : "Off"}</b>
+            {#if cs?.appsec_settings}<span class="xs muted">fails {cs.appsec_settings.fails_open ? "open" : "closed"} · {cs.appsec_settings.timeout_ms} ms</span>{/if}
+          </div>
         </div>
       {/snippet}
     </Loadable>
   </section>
 
-  <section class="box" aria-labelledby="h-cs">
-    <div class="box-h">
-      <h2 id="h-cs">CrowdSec</h2>
-      {#if cs}<StateWord tone={failing ? "bad" : "ok"} word={failing ? "failing" : "connected"} color />{/if}
-    </div>
-    {#if cs}
-      <div class="box-b">
-        <dl class="kv">
-          <dt>LAPI</dt><dd class="id">{cs.lapi_url}</dd>
-          <dt>Pull</dt><dd>every {setting(cs.update_interval_seconds)}</dd>
-          <dt>Failures</dt><dd>{cs.failures_in_a_row} in a row</dd>
-          {#if cs.last_pull}<dt>Last success</dt><dd>{relative(cs.last_pull)}</dd>{/if}
-          {#if cs.appsec_settings}
-            <dt>AppSec</dt><dd class="id">{cs.appsec_settings.url}</dd>
-            <dt>On timeout</dt><dd>{cs.appsec_settings.fails_open ? "allow" : "block"}</dd>
+  <!-- BLOCKED BY & CROWDSEC STATUS -->
+  <div class="cols">
+    <section class="box" aria-labelledby="h-by">
+      <div class="box-h">
+        <h2 id="h-by">Blocked by</h2>
+        <span class="xs muted">last {span(covered || 60)}</span>
+      </div>
+      <Loadable data={m.data} error={m.error} loading={m.loading} retry={m.refresh} empty={blocked.length === 0} emptyText="Nothing blocked in this window">
+        {#snippet children()}
+          <div class="bars">
+            {#each blocked as b (b.by)}
+              <span class="id">{b.by}</span><Meter value={b.count} max={peak} tone="plain" /><span class="num">{count(b.count)}</span>
+            {/each}
+          </div>
+        {/snippet}
+      </Loadable>
+    </section>
+
+    <section class="box" aria-labelledby="h-cs">
+      <div class="box-h">
+        <h2 id="h-cs">CrowdSec</h2>
+        {#if cs}<StateWord tone={failing ? "bad" : "ok"} word={failing ? "failing" : "connected"} color />{/if}
+      </div>
+      {#if cs}
+        <div class="box-b">
+          <dl class="kv">
+            <dt>LAPI</dt><dd class="id">{cs.lapi_url}</dd>
+            <dt>Pull</dt><dd>every {setting(cs.update_interval_seconds)}</dd>
+            <dt>Failures</dt><dd>{cs.failures_in_a_row} in a row</dd>
+            {#if cs.last_pull}<dt>Last success</dt><dd>{relative(cs.last_pull)}</dd>{/if}
+            {#if cs.appsec_settings}
+              <dt>AppSec</dt><dd class="id">{cs.appsec_settings.url}</dd>
+              <dt>On timeout</dt><dd>{cs.appsec_settings.fails_open ? "allow" : "block"}</dd>
+            {/if}
+          </dl>
+          {#if cs.last_error}
+            <div class="notice n-bad" role="status"><div><span class="strong c-bad">Last pull failed</span><span class="id small wrap-any">{cs.last_error}</span></div></div>
           {/if}
-        </dl>
-        {#if cs.last_error}
-          <div class="notice n-bad" role="status"><div><span class="strong c-bad">Last pull failed</span><span class="id small wrap-any">{cs.last_error}</span></div></div>
+        </div>
+      {:else if s.data}
+        <div class="box-b">
+          <span class="small muted">Not configured. Sites with <span class="id">crowdsec</span> in their plugins need a top-level <span class="id">crowdsec:</span> section.</span>
+          {#if pluginsInUse.size}
+            <div class="chips">{#each [...pluginsInUse].sort() as p (p)}<span class="chip id">{p}</span>{/each}</div>
+          {/if}
+        </div>
+      {/if}
+    </section>
+  </div>
+
+  <!-- COMBINED ACCESS MANAGEMENT BOX WITH DYNAMIC SWITCHER -->
+  <section class="box" aria-labelledby="h-access">
+    <div class="box-h">
+      <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
+        <h2 id="h-access">Access Management</h2>
+        <div class="seg" role="radiogroup" aria-label="Access view selector">
+          <button
+            type="button"
+            class="seg-btn"
+            class:on={accessView === "banned"}
+            onclick={() => { accessView = "banned"; }}>
+            🚫 Banned IPs ({decisions?.length ?? 0})
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:on={accessView === "whitelist"}
+            onclick={() => { accessView = "whitelist"; }}>
+            🛡️ Whitelist ({allWhitelistEntries.length})
+          </button>
+        </div>
+      </div>
+
+      <div class="acts">
+        {#if accessView === "banned"}
+          {#if session.role === "admin"}
+            <button class="btn sm pri" type="button" aria-expanded={banning} onclick={() => { banning = !banning; banError = ""; }}>
+              <Icon name={banning ? "close" : "plus"} />{banning ? "Cancel" : "Ban IP / Range"}
+            </button>
+          {/if}
+          <button class="btn sm quiet" type="button" onclick={loadDecisions} disabled={decLoading} title="Refresh decisions">
+            <Icon name="refresh" />
+          </button>
+        {:else}
+          {#if session.role === "admin"}
+            <button class="btn sm pri" type="button" aria-expanded={addingWl} onclick={() => { addingWl = !addingWl; wlAddError = ""; }}>
+              <Icon name={addingWl ? "close" : "plus"} />{addingWl ? "Cancel" : "Add to Whitelist"}
+            </button>
+          {/if}
+          <button class="btn sm quiet" type="button" onclick={loadWhitelist} disabled={wlLoading} title="Refresh whitelist">
+            <Icon name="refresh" />
+          </button>
         {/if}
       </div>
-    {:else if s.data}
-      <div class="box-b">
-        <span class="small muted">Not configured. Sites with <span class="id">crowdsec</span> in their plugins need a top-level <span class="id">crowdsec:</span> section.</span>
-        {#if pluginsInUse.size}
-          <div class="chips">{#each [...pluginsInUse].sort() as p (p)}<span class="chip id">{p}</span>{/each}</div>
-        {/if}
+    </div>
+
+    <!-- INLINE FORM: BAN IP -->
+    {#if accessView === "banned" && banning}
+      <form class="inline-form" onsubmit={addBan} novalidate>
+        <div class="field">
+          <label for="ban-target">Target IP / CIDR</label>
+          <input class="in" id="ban-target" bind:value={banTarget} placeholder="e.g. 198.51.100.99 or 198.51.100.0/24" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="field narrow">
+          <label for="ban-dur">Duration</label>
+          <select class="in" id="ban-dur" bind:value={banDuration}>
+            <option value="1h">1 hour</option>
+            <option value="4h">4 hours</option>
+            <option value="24h">24 hours</option>
+            <option value="7d">7 days</option>
+            <option value="30d">30 days</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="ban-rsn">Reason / Scenario</label>
+          <input class="in" id="ban-rsn" bind:value={banReason} placeholder="e.g. manual ban from conduit" autocomplete="off" />
+        </div>
+        <div class="acts">
+          <button class="btn danger" type="submit" disabled={banBusy} aria-busy={banBusy}>
+            {#if banBusy}<span class="spin" aria-hidden="true"></span>{/if}Ban target
+          </button>
+        </div>
+        {#if banError}<span class="xs c-bad" role="alert">{banError}</span>{/if}
+      </form>
+    {/if}
+
+    <!-- INLINE FORM: WHITELIST ENTRY -->
+    {#if accessView === "whitelist" && addingWl}
+      <form class="inline-form" onsubmit={addWhitelistEntry} novalidate>
+        <div class="field narrow">
+          <label for="wl-kind">Type</label>
+          <select class="in" id="wl-kind" bind:value={wlKind}>
+            <option value="ip">Single IP</option>
+            <option value="cidr">CIDR Subnet</option>
+          </select>
+        </div>
+        <div class="field" style="flex: 1;">
+          <label for="wl-val">{wlKind === "ip" ? "IP Address" : "CIDR Subnet"}</label>
+          <input class="in" id="wl-val" bind:value={wlValue} placeholder={wlKind === "ip" ? "e.g. 182.10.131.205" : "e.g. 10.122.95.0/24"} autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="acts">
+          <button class="btn pri" type="submit" disabled={wlBusy} aria-busy={wlBusy}>
+            {#if wlBusy}<span class="spin" aria-hidden="true"></span>{/if}Add entry
+          </button>
+        </div>
+        {#if wlAddError}<span class="xs c-bad" role="alert">{wlAddError}</span>{/if}
+      </form>
+    {/if}
+
+    <!-- VIEW 1: BANNED IPS TABLE -->
+    {#if accessView === "banned"}
+      <div class="box-b" style="padding-bottom: 0.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;">
+        <input
+          type="search"
+          class="in"
+          bind:value={searchFilter}
+          placeholder="Search banned IP, scenario, or reason..."
+          style="width: 100%; max-width: 380px;" />
+        <span class="xs muted">
+          {visibleDecisions.length} active {visibleDecisions.length === 1 ? "ban" : "bans"} from local rules
+        </span>
       </div>
+
+      <Loadable data={decisions} error={decError} loading={decLoading} retry={loadDecisions} empty={visibleDecisions.length === 0} emptyText="No active local bans">
+        {#snippet children()}
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th scope="col">Target</th>
+                <th scope="col">Scope</th>
+                <th scope="col">Scenario / Reason</th>
+                <th scope="col">Origin</th>
+                <th scope="col">Duration</th>
+                <th scope="col" style="text-align: right;">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each visibleDecisions as d (d.id ?? d.value)}
+                <tr>
+                  <td><span class="id strong">{d.value}</span></td>
+                  <td><span class="tag t-mute">{d.scope ?? "Ip"}</span></td>
+                  <td class="wrap-any small">{d.scenario ?? "—"}</td>
+                  <td>
+                    {#if d.origin === "cscli"}
+                      <span class="tag t-ember">manual (cscli)</span>
+                    {:else if d.origin === "crowdsec"}
+                      <span class="tag t-bad">crowdsec</span>
+                    {:else}
+                      <span class="tag t-mute">{d.origin ?? "local"}</span>
+                    {/if}
+                  </td>
+                  <td class="small muted">{d.duration ?? "—"}</td>
+                  <td style="text-align: right;">
+                    {#if session.role === "admin"}
+                      <Confirm sm label="Unban" confirm="Unban {d.value}" run={() => unban(d.value)} />
+                    {:else}
+                      <span class="xs muted">Admin only</span>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/snippet}
+      </Loadable>
+
+    <!-- VIEW 2: WHITELIST TABLE -->
+    {:else}
+      <div class="box-b" style="padding-bottom: 0.5rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem; align-items: center;">
+        <input
+          type="search"
+          class="in"
+          bind:value={wlSearch}
+          placeholder="Search whitelisted IP or subnet..."
+          style="width: 100%; max-width: 360px;" />
+
+        <div class="seg" role="radiogroup" aria-label="Whitelist type filter">
+          <button
+            type="button"
+            class="seg-btn"
+            class:on={wlTypeFilter === "all"}
+            onclick={() => { wlTypeFilter = "all"; }}>All ({allWhitelistEntries.length})</button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:on={wlTypeFilter === "ip"}
+            onclick={() => { wlTypeFilter = "ip"; }}>IPs ({whitelist?.ip.length ?? 0})</button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:on={wlTypeFilter === "cidr"}
+            onclick={() => { wlTypeFilter = "cidr"; }}>Subnets ({whitelist?.cidr.length ?? 0})</button>
+        </div>
+      </div>
+
+      <Loadable data={whitelist} error={wlError} loading={wlLoading} retry={loadWhitelist} empty={visibleWhitelist.length === 0} emptyText={wlSearch ? "No whitelist entries matching search" : "No whitelist entries configured"}>
+        {#snippet children()}
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th scope="col">Entry / Target</th>
+                <th scope="col">Type</th>
+                <th scope="col">Category</th>
+                <th scope="col" style="text-align: right;">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each visibleWhitelist as item (item.kind + ':' + item.value)}
+                <tr>
+                  <td><span class="id strong">{item.value}</span></td>
+                  <td>
+                    {#if item.kind === "ip"}
+                      <span class="tag t-ember">IP</span>
+                    {:else}
+                      <span class="tag t-mute">CIDR</span>
+                    {/if}
+                  </td>
+                  <td class="small muted">{item.category}</td>
+                  <td style="text-align: right;">
+                    {#if session.role === "admin"}
+                      <Confirm sm label="Remove" confirm="Remove {item.value}" run={() => removeWhitelistEntry(item.kind, item.value)} />
+                    {:else}
+                      <span class="xs muted">Admin only</span>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/snippet}
+      </Loadable>
     {/if}
   </section>
-</div>
 
-<!-- SECTION: ACTIVE DECISIONS (LOCAL DETECTIONS) -->
-<section class="box" aria-labelledby="h-decisions">
-  <div class="box-h">
-    <div>
-      <h2 id="h-decisions">Active Decisions (Local Detections)</h2>
-      {#if decisions}
-        <span class="xs muted">
-          {visibleDecisions.length} active {visibleDecisions.length === 1 ? "ban" : "bans"} from local rules and attacks
-        </span>
-      {/if}
+{:else if activeTab === "threats"}
+  <!-- FASE 2: THREAT MONITOR TAB -->
+  <section class="box">
+    <div class="box-h">
+      <div>
+        <h2>Threat Monitor & WAF Activity</h2>
+        <span class="xs muted">Fase 2 Roadmap · Integrated with exploits.rs</span>
+      </div>
+      <div class="chips">
+        <span class="chip"><span class="g g-ok"></span>Engine <b>Active</b></span>
+      </div>
     </div>
-    <div class="acts">
-      {#if session.role === "admin"}
-        <button class="btn sm pri" type="button" aria-expanded={banning} onclick={() => { banning = !banning; banError = ""; }}>
-          <Icon name={banning ? "close" : "plus"} />{banning ? "Cancel" : "Ban IP / Range"}
-        </button>
-      {/if}
-      <button class="btn sm quiet" type="button" onclick={loadDecisions} disabled={decLoading} title="Refresh decisions">
-        <Icon name="refresh" />
-      </button>
+    <div class="box-b">
+      <div class="chips" style="gap: 8px;">
+        <span class="tag t-mute">SQL Injection</span>
+        <span class="tag t-mute">Path Traversal (LFI)</span>
+        <span class="tag t-mute">Dotfiles Probing</span>
+        <span class="tag t-mute">Remote Code Execution</span>
+        <span class="tag t-mute">Malicious Scanners</span>
+      </div>
+      <p class="small muted" style="margin-top: 0.5rem;">
+        Conduit memfilter request berbahaya secara in-memory menggunakan algoritma Aho-Corasick sebelum menyentuh upstream.
+        Feed serangan live dan riwayat investigasi IP akan hadir di fase ini.
+      </p>
     </div>
-  </div>
+  </section>
 
-  {#if banning}
-    <form class="inline-form" onsubmit={addBan} novalidate>
-      <div class="field">
-        <label for="ban-target">Target IP / CIDR</label>
-        <input class="in" id="ban-target" bind:value={banTarget} placeholder="e.g. 198.51.100.99 or 198.51.100.0/24" autocomplete="off" spellcheck="false" />
+{:else if activeTab === "limits"}
+  <!-- FASE 3: RATE LIMITING TAB -->
+  <section class="box">
+    <div class="box-h">
+      <div>
+        <h2>Rate Limiting & Traffic Protection</h2>
+        <span class="xs muted">Fase 3 Roadmap · Integrated with limits.rs</span>
       </div>
-      <div class="field narrow">
-        <label for="ban-dur">Duration</label>
-        <select class="in" id="ban-dur" bind:value={banDuration}>
-          <option value="1h">1 hour</option>
-          <option value="4h">4 hours</option>
-          <option value="24h">24 hours</option>
-          <option value="7d">7 days</option>
-          <option value="30d">30 days</option>
-        </select>
+      <div class="chips">
+        <span class="chip">Under Attack Mode <b>Standby</b></span>
       </div>
-      <div class="field">
-        <label for="ban-rsn">Reason / Scenario</label>
-        <input class="in" id="ban-rsn" bind:value={banReason} placeholder="e.g. manual ban from conduit" autocomplete="off" />
-      </div>
-      <div class="acts">
-        <button class="btn danger" type="submit" disabled={banBusy} aria-busy={banBusy}>
-          {#if banBusy}<span class="spin" aria-hidden="true"></span>{/if}Ban target
-        </button>
-      </div>
-      {#if banError}<span class="xs c-bad" role="alert">{banError}</span>{/if}
-    </form>
-  {/if}
-
-  <div class="box-b" style="padding-bottom: 0.5rem;">
-    <input
-      type="search"
-      class="in"
-      bind:value={searchFilter}
-      placeholder="Search banned IP, scenario, or reason..."
-      style="width: 100%; max-width: 400px;" />
-  </div>
-
-  <Loadable data={decisions} error={decError} loading={decLoading} retry={loadDecisions} empty={visibleDecisions.length === 0} emptyText="No active local bans">
-    {#snippet children()}
-      <table class="tbl">
-        <thead>
-          <tr>
-            <th scope="col">Target</th>
-            <th scope="col">Scope</th>
-            <th scope="col">Scenario / Reason</th>
-            <th scope="col">Origin</th>
-            <th scope="col">Duration</th>
-            <th scope="col" style="text-align: right;">Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each visibleDecisions as d (d.id ?? d.value)}
-            <tr>
-              <td><span class="id strong">{d.value}</span></td>
-              <td><span class="tag t-mute">{d.scope ?? "Ip"}</span></td>
-              <td class="wrap-any small">{d.scenario ?? "—"}</td>
-              <td>
-                {#if d.origin === "cscli"}
-                  <span class="tag t-ember">manual (cscli)</span>
-                {:else if d.origin === "crowdsec"}
-                  <span class="tag t-bad">crowdsec</span>
-                {:else}
-                  <span class="tag t-mute">{d.origin ?? "local"}</span>
-                {/if}
-              </td>
-              <td class="small muted">{d.duration ?? "—"}</td>
-              <td style="text-align: right;">
-                {#if session.role === "admin"}
-                  <Confirm sm label="Unban" confirm="Unban {d.value}" run={() => unban(d.value)} />
-                {:else}
-                  <span class="xs muted">Admin only</span>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    {/snippet}
-  </Loadable>
-</section>
-
-<!-- SECTION: WHITELIST MANAGEMENT -->
-<section class="box" aria-labelledby="h-whitelist">
-  <div class="box-h">
-    <div>
-      <h2 id="h-whitelist">Whitelist Management</h2>
-      {#if whitelist}
-        <span class="xs muted">
-          {whitelist.ip.length} IPs · {whitelist.cidr.length} Subnets
-          {#if whitelist.file} · <span class="id">{whitelist.file}</span>{/if}
-        </span>
-      {/if}
     </div>
-    <div class="acts">
-      {#if session.role === "admin"}
-        <button class="btn sm pri" type="button" aria-expanded={addingWl} onclick={() => { addingWl = !addingWl; wlAddError = ""; }}>
-          <Icon name={addingWl ? "close" : "plus"} />{addingWl ? "Cancel" : "Add to Whitelist"}
-        </button>
-      {/if}
-      <button class="btn sm quiet" type="button" onclick={loadWhitelist} disabled={wlLoading} title="Refresh whitelist">
-        <Icon name="refresh" />
-      </button>
+    <div class="box-b">
+      <p class="small muted">
+        Proteksi DDoS dan pembatasan frekuensi request per-client menggunakan Count-Min Sketch memory-safe (64 KiB per plugin).
+      </p>
     </div>
-  </div>
+  </section>
 
-  {#if addingWl}
-    <form class="inline-form" onsubmit={addWhitelistEntry} novalidate>
-      <div class="field narrow">
-        <label for="wl-kind">Type</label>
-        <select class="in" id="wl-kind" bind:value={wlKind}>
-          <option value="ip">Single IP</option>
-          <option value="cidr">CIDR Subnet</option>
-        </select>
+{:else if activeTab === "bots"}
+  <!-- FASE 4: BOT & POLICIES TAB -->
+  <section class="box">
+    <div class="box-h">
+      <div>
+        <h2>Bot & Crawler Policies</h2>
+        <span class="xs muted">Fase 4 & 5 Roadmap</span>
       </div>
-      <div class="field" style="flex: 1;">
-        <label for="wl-val">{wlKind === "ip" ? "IP Address" : "CIDR Subnet"}</label>
-        <input class="in" id="wl-val" bind:value={wlValue} placeholder={wlKind === "ip" ? "e.g. 182.10.131.205" : "e.g. 10.122.95.0/24"} autocomplete="off" spellcheck="false" />
-      </div>
-      <div class="acts">
-        <button class="btn pri" type="submit" disabled={wlBusy} aria-busy={wlBusy}>
-          {#if wlBusy}<span class="spin" aria-hidden="true"></span>{/if}Add entry
-        </button>
-      </div>
-      {#if wlAddError}<span class="xs c-bad" role="alert">{wlAddError}</span>{/if}
-    </form>
-  {/if}
-
-  <div class="box-b" style="padding-bottom: 0.5rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem; align-items: center;">
-    <input
-      type="search"
-      class="in"
-      bind:value={wlSearch}
-      placeholder="Search whitelisted IP or subnet..."
-      style="width: 100%; max-width: 360px;" />
-
-    <div class="seg" role="radiogroup" aria-label="Whitelist type filter">
-      <button
-        type="button"
-        class="seg-btn"
-        class:on={wlTypeFilter === "all"}
-        onclick={() => { wlTypeFilter = "all"; }}>All ({allWhitelistEntries.length})</button>
-      <button
-        type="button"
-        class="seg-btn"
-        class:on={wlTypeFilter === "ip"}
-        onclick={() => { wlTypeFilter = "ip"; }}>IPs ({whitelist?.ip.length ?? 0})</button>
-      <button
-        type="button"
-        class="seg-btn"
-        class:on={wlTypeFilter === "cidr"}
-        onclick={() => { wlTypeFilter = "cidr"; }}>Subnets ({whitelist?.cidr.length ?? 0})</button>
     </div>
-  </div>
-
-  <Loadable data={whitelist} error={wlError} loading={wlLoading} retry={loadWhitelist} empty={visibleWhitelist.length === 0} emptyText={wlSearch ? "No whitelist entries matching search" : "No whitelisted entries"}>
-    {#snippet children()}
-      <table class="tbl">
-        <thead>
-          <tr>
-            <th scope="col">Entry / Target</th>
-            <th scope="col">Type</th>
-            <th scope="col">Category</th>
-            <th scope="col" style="text-align: right;">Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each visibleWhitelist as item (item.kind + ':' + item.value)}
-            <tr>
-              <td><span class="id strong">{item.value}</span></td>
-              <td>
-                {#if item.kind === "ip"}
-                  <span class="tag t-ember">IP</span>
-                {:else}
-                  <span class="tag t-mute">CIDR</span>
-                {/if}
-              </td>
-              <td class="small muted">{item.category}</td>
-              <td style="text-align: right;">
-                {#if session.role === "admin"}
-                  <Confirm sm label="Remove" confirm="Remove {item.value}" run={() => removeWhitelistEntry(item.kind, item.value)} />
-                {:else}
-                  <span class="xs muted">Admin only</span>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    {/snippet}
-  </Loadable>
-</section>
+    <div class="box-b">
+      <p class="small muted">
+        Manajemen pemblokiran crawler AI agresif (Bytespider, ClaudeBot, GPTBot) dan kebijakan Geo-IP per negara.
+      </p>
+    </div>
+  </section>
+{/if}
