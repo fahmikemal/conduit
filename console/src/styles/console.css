@@ -179,7 +179,8 @@ body { margin: 0; background: var(--page-bg, #F7F3EF); }
 .btn[disabled] { opacity: 0.5; cursor: not-allowed; }
 .btn.on { background: var(--ember-soft); border-color: var(--ember-text); }
 .seg { display: inline-flex; align-items: center; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--sunk); }
-.seg-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 0 14px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background 0.15s, color 0.15s, box-shadow 0.15s, border-color 0.15s; }
+.seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 14px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background 0.15s, color 0.15s, box-shadow 0.15s, border-color 0.15s; }
+.seg-btn svg { width: 16px; height: 16px; flex: none; }
 .seg-btn:hover { color: var(--ink); background: var(--surface); }
 .seg-btn.on { background: var(--surface); color: var(--ink); border-color: var(--line); font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06); }
 .cd.dark .seg-btn.on { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }

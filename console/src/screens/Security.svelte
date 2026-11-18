@@ -281,7 +281,7 @@
     role="tab"
     aria-selected={activeTab === "access"}
     onclick={() => (activeTab = "access")}>
-    🛡️ Access Control
+    <Icon name="security" />Access Control
   </button>
   <button
     type="button"
@@ -290,7 +290,7 @@
     role="tab"
     aria-selected={activeTab === "threats"}
     onclick={() => (activeTab = "threats")}>
-    🚨 Threat Monitor
+    <Icon name="overview" />Threat Monitor
   </button>
   <button
     type="button"
@@ -299,7 +299,7 @@
     role="tab"
     aria-selected={activeTab === "limits"}
     onclick={() => (activeTab = "limits")}>
-    ⏱️ Rate Limiting
+    <Icon name="configuration" />Rate Limiting
   </button>
   <button
     type="button"
@@ -308,7 +308,7 @@
     role="tab"
     aria-selected={activeTab === "bots"}
     onclick={() => (activeTab = "bots")}>
-    🤖 Bot & Policy
+    <Icon name="audit" />Bot & Policy
   </button>
 </div>
 
@@ -404,14 +404,14 @@
             class="seg-btn"
             class:on={accessView === "banned"}
             onclick={() => { accessView = "banned"; }}>
-            🚫 Banned IPs ({decisions?.length ?? 0})
+            Banned IPs ({decisions?.length ?? 0})
           </button>
           <button
             type="button"
             class="seg-btn"
             class:on={accessView === "whitelist"}
             onclick={() => { accessView = "whitelist"; }}>
-            🛡️ Whitelist ({allWhitelistEntries.length})
+            Whitelist ({allWhitelistEntries.length})
           </button>
         </div>
       </div>
