@@ -1566,6 +1566,11 @@ pub struct CrowdSecSection {
     /// on the listeners (not only those with the `crowdsec` plugin). Cheaper than a 403 per
     /// request under attack; the client sees the connection closed instead of the ban page.
     pub drop_connections: bool,
+    /// Watcher admin credentials file (YAML) containing `login` and `password` for
+    /// CrowdSec LAPI management operations (unban, ban).
+    pub admin_credentials_file: Option<String>,
+    /// CrowdSec whitelist YAML file for viewing and editing allowlisted IPs/CIDRs.
+    pub whitelist_file: Option<String>,
 }
 
 impl Default for CrowdSecSection {
@@ -1582,6 +1587,8 @@ impl Default for CrowdSecSection {
             ban_page: None,
             appsec: None,
             drop_connections: false,
+            admin_credentials_file: None,
+            whitelist_file: None,
         }
     }
 }

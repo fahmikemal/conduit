@@ -578,6 +578,7 @@ listener. Request bodies are JSON (`Content-Type: application/json`), at most 16
 | `POST /config/validate` | viewer | `{base_revision, document}` → diff, `secrets_changed`, warnings, `pending_restart` |
 | `GET /config/schema` | viewer | the fields the forms edit: sections `site`, `upstream`, `certificate` with key, type, default, choices, help |
 | `GET /config/value?path=` | viewer | the redacted value at a path of the latest revision |
+| `GET /config/upstream?name=` | viewer | configuration target (`kind`, exact `path`, raw `value`, `site_id`, `removable`) and revision for a runtime pool name; resolves named, inline site, URL, and proxy-rule pools; YAML aliases require the document editor |
 | `POST /config/patch` | viewer | `{base_revision, ops: [{op: set\|remove\|append, path, value?}]}` → `{base_revision, document, validation}`: the edited document, validated, to review and apply; `422 bad_edit` when a path or value does not fit the document |
 | `POST /config/apply` | admin | `{base_revision, document}` + `Idempotency-Key` → `{operation, replayed}` |
 | `GET /revisions?before=&limit=` | viewer | newest first, at most 500 |
@@ -588,8 +589,23 @@ listener. Request bodies are JSON (`Content-Type: application/json`), at most 16
 | `PATCH /users/{id}` | admin | any of `{role, disabled, password, revoke_sessions}`; role or password of an SSO account: `409` |
 | `GET /tokens`, `POST /tokens` | admin | `{name, role, expires_in?}` → token shown once |
 | `DELETE /tokens/{id}` | admin | revoke |
+| `GET /security/decisions?ip=&origins=&limit=` | viewer | active CrowdSec decisions (banned IPs/ranges) from LAPI |
+| `POST /security/unban` | admin | `{ip}` → `{ok, deleted}`: unban an IP by removing its decisions |
+| `POST /security/ban` | admin | `{value, duration?, reason?}` → `{ok}`: manual ban alert to CrowdSec |
+| `GET /security/whitelist` | viewer | CrowdSec allowlist file path, writable status, and whitelisted IPs and CIDRs |
+| `POST /security/whitelist` | admin | `{action: add|remove, kind: ip|cidr, value}` → updated whitelist status |
 | `GET /audit?before=&limit=` | admin | newest first; filters `actor`, `action` (or its family: `config`), `outcome` (`ok`, `denied`, `failed`, `not_ok`), `since` (unix seconds), `q` (substring) |
 | `GET /audit/actors` | admin | the actor names in the log |
+
+Upstream forms resolve runtime names back to their owning configuration: named pools
+live under `upstreams`, inline pools under their site, and rule pools under that
+site's proxy rule. Literal dotted pool keys use JSON-quoted paths such as
+`upstreams["api.v1"].retries`. URL shorthand is shown as one backend and stays a
+scalar until edited. Inline pools are removed through their owning site or rule,
+not through the standalone pool form. If the revision changes while editing a rule
+pool or converting URL shorthand, reload the upstream before entering the changes
+again; these edits are not automatically rebased onto another target.
+
 
 Status codes: `400` malformed, `401` no or bad credentials, `403` role, CSRF or origin, `404`,
 `409` conflict / file changed / last admin / busy, `410` revision content expired, `413` too

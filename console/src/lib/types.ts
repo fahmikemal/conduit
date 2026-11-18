@@ -238,3 +238,25 @@ export interface AuditRecord {
   client_ip: string;
   detail: Record<string, unknown> | null;
 }
+
+export interface CrowdSecDecision {
+  id: number | null;
+  origin: string | null;
+  scenario: string | null;
+  scope: string | null;
+  value: string | null;
+  duration: string | null;
+  type: string | null;
+  until: string | null;
+  simulated?: boolean;
+}
+
+export interface WhitelistStatus {
+  file: string | null;
+  configured: boolean;
+  writable: boolean;
+  reason: string | null;
+  ip: string[];
+  cidr: string[];
+}
+

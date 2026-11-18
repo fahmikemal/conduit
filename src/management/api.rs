@@ -599,6 +599,21 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             authorize(m, session, Role::Viewer).await?;
             Ok(json_reply(200, &super::schema::json()))
         }
+        (["config", "upstream"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let name = filter_param(&query, "name", 512)?.ok_or_else(|| {
+                Refusal::new(400, "bad_request", "send ?name=the-runtime-pool-name")
+            })?;
+            let c = m.ready()?.clone();
+            blocking(move || {
+                let (revision, doc) = redacted_latest(&c, None)?;
+                let target = super::patch::upstream_target(&doc, &name)
+                    .map_err(|e| Refusal::new(422, "bad_path", e))?
+                    .ok_or_else(|| Refusal::new(404, "not_found", "This upstream is no longer in the configuration; refresh the upstream list"))?;
+                Ok(json_reply(200, &json!({ "revision": revision, "target": target })))
+            })
+            .await
+        }
         (["config", "value"], &Method::GET) => {
             authorize(m, session, Role::Viewer).await?;
             let path = filter_param(&query, "path", 512)?
@@ -846,6 +861,187 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             let list = blocking(move || lock(&c).audit_actors().map_err(Refusal::from)).await?;
             Ok(json_reply(200, &json!({ "actors": list })))
         }
+        (["security", "decisions"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let plan = m
+                .core()
+                .shared()
+                .runtime
+                .load()
+                .crowdsec
+                .clone()
+                .ok_or_else(|| {
+                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                })?;
+            let decisions = plan
+                .fetch_decisions(&query)
+                .await
+                .map_err(|e| Refusal::new(502, "bad_gateway", e))?;
+            Ok(json_reply(200, &json!({ "decisions": decisions })))
+        }
+        (["security", "unban"], &Method::POST) => {
+            let id = authorize(m, session, Role::Admin).await?;
+            need_json(session)?;
+            #[derive(Deserialize)]
+            struct UnbanBody {
+                ip: String,
+            }
+            let body: UnbanBody = parse_json(&read_body(session, SMALL_BODY).await?)?;
+            let ip_target = body.ip.trim().to_string();
+            if ip_target.is_empty() {
+                return Err(Refusal::new(400, "bad_request", "ip is required"));
+            }
+            let plan = m
+                .core()
+                .shared()
+                .runtime
+                .load()
+                .crowdsec
+                .clone()
+                .ok_or_else(|| {
+                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                })?;
+            let deleted = plan
+                .unban_decision(&ip_target)
+                .await
+                .map_err(|e| Refusal::new(502, "bad_gateway", e))?;
+
+            // Audit
+            let c = m.ready()?.clone();
+            let actor = id.actor.clone();
+            let target = format!("ip:{ip_target}");
+            let client_ip = ip.clone();
+            let _ = blocking(move || {
+                lock(&c)
+                    .audit(&Audit {
+                        actor: &actor,
+                        action: "security.unban",
+                        target: &target,
+                        outcome: "ok",
+                        client_ip: &client_ip,
+                        detail: json!({ "deleted": deleted }),
+                    })
+                    .map_err(Refusal::from)
+            })
+            .await;
+
+            Ok(json_reply(200, &json!({ "ok": true, "deleted": deleted })))
+        }
+        (["security", "ban"], &Method::POST) => {
+            let id = authorize(m, session, Role::Admin).await?;
+            need_json(session)?;
+            #[derive(Deserialize)]
+            struct BanBody {
+                value: String,
+                duration: Option<String>,
+                reason: Option<String>,
+            }
+            let body: BanBody = parse_json(&read_body(session, SMALL_BODY).await?)?;
+            let val_target = body.value.trim().to_string();
+            if val_target.is_empty() {
+                return Err(Refusal::new(400, "bad_request", "value is required"));
+            }
+            let plan = m
+                .core()
+                .shared()
+                .runtime
+                .load()
+                .crowdsec
+                .clone()
+                .ok_or_else(|| {
+                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                })?;
+            let alert_ids = plan
+                .ban_decision(&val_target, body.duration.as_deref(), body.reason.as_deref())
+                .await
+                .map_err(|e| Refusal::new(502, "bad_gateway", e))?;
+
+            // Audit
+            let c = m.ready()?.clone();
+            let actor = id.actor.clone();
+            let target = format!("target:{val_target}");
+            let client_ip = ip.clone();
+            let dur = body.duration.unwrap_or_else(|| "4h".into());
+            let rsn = body.reason.unwrap_or_else(|| "manual ban from conduit".into());
+            let _ = blocking(move || {
+                lock(&c)
+                    .audit(&Audit {
+                        actor: &actor,
+                        action: "security.ban",
+                        target: &target,
+                        outcome: "ok",
+                        client_ip: &client_ip,
+                        detail: json!({ "duration": dur, "reason": rsn, "alerts": alert_ids }),
+                    })
+                    .map_err(Refusal::from)
+            })
+            .await;
+
+            Ok(json_reply(200, &json!({ "ok": true })))
+        }
+        (["security", "whitelist"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let plan = m
+                .core()
+                .shared()
+                .runtime
+                .load()
+                .crowdsec
+                .clone()
+                .ok_or_else(|| {
+                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                })?;
+            let status = plan
+                .get_whitelist()
+                .map_err(|e| Refusal::new(500, "internal_error", e))?;
+            Ok(json_reply(200, &json!(status)))
+        }
+        (["security", "whitelist"], &Method::POST) => {
+            let id = authorize(m, session, Role::Admin).await?;
+            need_json(session)?;
+            #[derive(Deserialize)]
+            struct WhitelistBody {
+                action: String,
+                kind: String,
+                value: String,
+            }
+            let body: WhitelistBody = parse_json(&read_body(session, SMALL_BODY).await?)?;
+            let plan = m
+                .core()
+                .shared()
+                .runtime
+                .load()
+                .crowdsec
+                .clone()
+                .ok_or_else(|| {
+                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                })?;
+            let status = plan
+                .update_whitelist(&body.action, &body.kind, &body.value)
+                .map_err(|e| Refusal::new(400, "bad_request", e))?;
+
+            // Audit
+            let c = m.ready()?.clone();
+            let actor = id.actor.clone();
+            let target = format!("{}:{}", body.kind, body.value);
+            let action_name = format!("security.whitelist.{}", body.action);
+            let client_ip = ip.clone();
+            let _ = blocking(move || {
+                lock(&c)
+                    .audit(&Audit {
+                        actor: &actor,
+                        action: &action_name,
+                        target: &target,
+                        outcome: "ok",
+                        client_ip: &client_ip,
+                        detail: json!({}),
+                    })
+                    .map_err(Refusal::from)
+            })
+            .await;
+
+            Ok(json_reply(200, &json!(status)))
+        }
         (
             [
                 "auth",
@@ -855,6 +1051,7 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             | ["auth", "oidc", "start" | "callback"]
             | ["metrics", "summary"]
             | ["audit", "actors"]
+            | ["security", "decisions" | "unban" | "ban" | "whitelist"]
             | ["status"]
             | ["config"]
             | [

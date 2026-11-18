@@ -22,12 +22,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, Uri, header};
+use http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use log::{info, warn};
 use pingora::http::RequestHeader;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::config::{CrowdSecSection, FailureAction};
@@ -631,6 +631,67 @@ pub fn drop_banned(shared: &Shared, ip: IpAddr) -> pingora::Result<()> {
 
 static X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
+/// Watcher admin credentials from YAML file (`login` or `machine_id`, and `password`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct AdminCredentials {
+    #[serde(alias = "machine_id")]
+    pub login: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug)]
+struct CachedToken {
+    token: String,
+    expires_at: Instant,
+}
+
+/// A decision record returned by CrowdSec LAPI GET /v1/decisions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub id: Option<i64>,
+    pub origin: Option<String>,
+    pub scenario: Option<String>,
+    pub scope: Option<String>,
+    pub value: Option<String>,
+    pub duration: Option<String>,
+    #[serde(rename = "type")]
+    pub decision_type: Option<String>,
+    pub until: Option<String>,
+    pub simulated: Option<bool>,
+}
+
+/// Whitelist YAML representation on disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WhitelistFile {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub whitelist: WhitelistInner,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WhitelistInner {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub ip: Vec<String>,
+    #[serde(default)]
+    pub cidr: Vec<String>,
+}
+
+/// Status and contents of the whitelist file for the management API.
+#[derive(Clone, Debug, Serialize)]
+pub struct WhitelistStatus {
+    pub file: Option<String>,
+    pub configured: bool,
+    pub writable: bool,
+    pub reason: Option<String>,
+    pub ip: Vec<String>,
+    pub cidr: Vec<String>,
+}
+
 /// The `crowdsec:` section, checked and ready; rebuilt with every reload.
 pub struct Plan {
     pub lapi_url: String,
@@ -646,6 +707,9 @@ pub struct Plan {
     pub appsec: Option<AppSec>,
     /// `drop_connections`: close a banned client's connections before TLS or HTTP.
     pub drop_connections: bool,
+    pub admin_credentials: Option<AdminCredentials>,
+    admin_token: Mutex<Option<CachedToken>>,
+    pub whitelist_file: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for Plan {
@@ -757,6 +821,46 @@ impl Plan {
             }
             None => None,
         };
+
+        let admin_credentials = match &c.admin_credentials_file {
+            Some(f) => {
+                watched.push(f.into());
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| format!("crowdsec.admin_credentials_file {f}: {e}"))?;
+                Some(crate::config::yaml::<AdminCredentials>(&text)
+                    .map_err(|e| format!("crowdsec.admin_credentials_file {f}: {e}"))?)
+            }
+            None => {
+                let p = std::path::Path::new("/etc/conduit/crowdsec-admin.yaml");
+                if p.is_file() {
+                    watched.push(p.into());
+                    std::fs::read_to_string(p)
+                        .ok()
+                        .and_then(|t| crate::config::yaml::<AdminCredentials>(&t).ok())
+                } else {
+                    None
+                }
+            }
+        };
+
+        let whitelist_file = match &c.whitelist_file {
+            Some(f) => {
+                let p = std::path::PathBuf::from(f);
+                watched.push(p.clone());
+                Some(p)
+            }
+            None => {
+                let p = std::path::Path::new("/etc/conduit/whitelist.yaml");
+                if p.is_file() {
+                    let pb = p.to_path_buf();
+                    watched.push(pb.clone());
+                    Some(pb)
+                } else {
+                    None
+                }
+            }
+        };
+
         Ok(Plan {
             lapi_url: base,
             source: format!("{stream}\n{key}\n{:?}", c.ca_file),
@@ -767,7 +871,388 @@ impl Plan {
             ban_page,
             appsec,
             drop_connections: c.drop_connections,
+            admin_credentials,
+            admin_token: Mutex::new(None),
+            whitelist_file,
         })
+    }
+
+    /// Obtain a cached or fresh watcher JWT token for LAPI management calls.
+    pub async fn admin_token(&self) -> Result<String, String> {
+        let creds = self
+            .admin_credentials
+            .as_ref()
+            .ok_or_else(|| "CrowdSec admin credentials not configured (crowdsec-admin.yaml)".to_string())?;
+
+        {
+            let guard = self.admin_token.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = &*guard {
+                if cached.expires_at > Instant::now() + Duration::from_secs(60) {
+                    return Ok(cached.token.clone());
+                }
+            }
+        }
+
+        let login_uri: Uri = format!("{}/v1/watchers/login", self.lapi_url.trim_end_matches('/'))
+            .parse()
+            .map_err(|e| format!("invalid login URI: {e}"))?;
+
+        let body = serde_json::json!({
+            "machine_id": creds.login.trim(),
+            "password": creds.password.trim(),
+        });
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+
+        let headers = vec![
+            (
+                header::USER_AGENT,
+                HeaderValue::from_static(concat!("conduit/", env!("CARGO_PKG_VERSION"))),
+            ),
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (header::ACCEPT, HeaderValue::from_static("application/json")),
+        ];
+
+        let reply = self
+            .lapi
+            .send(Method::POST, &login_uri, &headers, body_bytes.into(), false)
+            .await
+            .map_err(|e| format!("CrowdSec watcher login request failed: {e}"))?;
+
+        if reply.status != StatusCode::OK {
+            let msg = String::from_utf8_lossy(&reply.body);
+            return Err(format!("CrowdSec login failed (HTTP {}): {msg}", reply.status));
+        }
+
+        #[derive(Deserialize)]
+        struct LoginResp {
+            token: String,
+        }
+
+        let parsed: LoginResp = serde_json::from_slice(&reply.body)
+            .map_err(|e| format!("Failed to parse CrowdSec login reply: {e}"))?;
+
+        let ttl = Duration::from_secs(12 * 3600);
+        let mut guard = self.admin_token.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(CachedToken {
+            token: parsed.token.clone(),
+            expires_at: Instant::now() + ttl,
+        });
+
+        Ok(parsed.token)
+    }
+
+    /// Fetch active decisions matching optional query string from CrowdSec LAPI.
+    pub async fn fetch_decisions(&self, query_string: &str) -> Result<Vec<DecisionRecord>, String> {
+        let base = format!("{}/v1/decisions", self.lapi_url.trim_end_matches('/'));
+        let url_str = if query_string.is_empty() {
+            base
+        } else {
+            format!("{base}?{query_string}")
+        };
+
+        let uri: Uri = url_str.parse().map_err(|e| format!("invalid decisions URI: {e}"))?;
+        let headers = vec![
+            (
+                header::USER_AGENT,
+                HeaderValue::from_static(concat!("conduit/", env!("CARGO_PKG_VERSION"))),
+            ),
+            (X_API_KEY.clone(), self.api_key.clone()),
+            (header::ACCEPT, HeaderValue::from_static("application/json")),
+        ];
+
+        let reply = self
+            .lapi
+            .send(Method::GET, &uri, &headers, Bytes::new(), false)
+            .await
+            .map_err(|e| format!("CrowdSec GET decisions failed: {e}"))?;
+
+        if reply.status != StatusCode::OK {
+            let msg = String::from_utf8_lossy(&reply.body);
+            return Err(format!("CrowdSec GET decisions HTTP {}: {msg}", reply.status));
+        }
+
+        let body_ref = reply.body.as_ref();
+        if body_ref.is_empty() || body_ref == b"null\n" || body_ref == b"null" {
+            return Ok(Vec::new());
+        }
+
+        serde_json::from_slice(&reply.body)
+            .map_err(|e| format!("Failed to parse decisions: {e}"))
+    }
+
+    /// Unban an IP address or range by deleting its active decisions.
+    pub async fn unban_decision(&self, ip_or_val: &str) -> Result<u64, String> {
+        let token = self.admin_token().await?;
+        let uri: Uri = format!(
+            "{}/v1/decisions?ip={}",
+            self.lapi_url.trim_end_matches('/'),
+            query_value(ip_or_val.trim())
+        )
+        .parse()
+        .map_err(|e| format!("invalid unban URI: {e}"))?;
+
+        let auth_val = format!("Bearer {token}");
+        let auth_header = HeaderValue::try_from(auth_val)
+            .map_err(|e| format!("invalid authorization header: {e}"))?;
+
+        let headers = vec![
+            (
+                header::USER_AGENT,
+                HeaderValue::from_static(concat!("conduit/", env!("CARGO_PKG_VERSION"))),
+            ),
+            (header::AUTHORIZATION, auth_header),
+            (header::ACCEPT, HeaderValue::from_static("application/json")),
+        ];
+
+        let reply = self
+            .lapi
+            .send(Method::DELETE, &uri, &headers, Bytes::new(), false)
+            .await
+            .map_err(|e| format!("CrowdSec DELETE decisions failed: {e}"))?;
+
+        if reply.status != StatusCode::OK {
+            let msg = String::from_utf8_lossy(&reply.body);
+            return Err(format!("CrowdSec unban failed (HTTP {}): {msg}", reply.status));
+        }
+
+        #[derive(Deserialize)]
+        struct DelResponse {
+            #[serde(default)]
+            #[serde(rename = "nbDeleted")]
+            nb_deleted: Option<String>,
+        }
+
+        let parsed: DelResponse =
+            serde_json::from_slice(&reply.body).unwrap_or(DelResponse { nb_deleted: None });
+        let count = parsed.nb_deleted.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        Ok(count)
+    }
+
+    /// Add a manual ban decision via CrowdSec LAPI POST /v1/alerts.
+    pub async fn ban_decision(
+        &self,
+        value: &str,
+        duration: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let token = self.admin_token().await?;
+        let dur = duration.unwrap_or("4h").trim();
+        let rsn = reason.unwrap_or("manual ban from conduit").trim();
+        let val = value.trim();
+        let is_range = val.contains('/');
+        let scope = if is_range { "Range" } else { "Ip" };
+
+        let now_str = crate::timefmt::rfc3339(crate::timefmt::now_secs());
+        let payload = serde_json::json!([{
+            "capacity": 0,
+            "decisions": [{
+                "duration": dur,
+                "scope": scope,
+                "value": val,
+                "type": "ban",
+                "scenario": rsn,
+                "origin": "cscli"
+            }],
+            "events": [],
+            "events_count": 1,
+            "leakspeed": "0",
+            "message": rsn,
+            "scenario_hash": "",
+            "scenario": rsn,
+            "scenario_version": "",
+            "simulated": false,
+            "source": {
+                "ip": val,
+                "scope": scope,
+                "value": val
+            },
+            "start_at": now_str,
+            "stop_at": now_str,
+            "created_at": now_str,
+            "remediation": true,
+            "kind": "alert"
+        }]);
+
+        let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let uri: Uri = format!("{}/v1/alerts", self.lapi_url.trim_end_matches('/'))
+            .parse()
+            .map_err(|e| format!("invalid alerts URI: {e}"))?;
+
+        let auth_val = format!("Bearer {token}");
+        let auth_header = HeaderValue::try_from(auth_val)
+            .map_err(|e| format!("invalid auth header: {e}"))?;
+
+        let headers = vec![
+            (
+                header::USER_AGENT,
+                HeaderValue::from_static(concat!("conduit/", env!("CARGO_PKG_VERSION"))),
+            ),
+            (header::AUTHORIZATION, auth_header),
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (header::ACCEPT, HeaderValue::from_static("application/json")),
+        ];
+
+        let reply = self
+            .lapi
+            .send(Method::POST, &uri, &headers, body_bytes.into(), false)
+            .await
+            .map_err(|e| format!("CrowdSec POST alert failed: {e}"))?;
+
+        if reply.status != StatusCode::CREATED && reply.status != StatusCode::OK {
+            let msg = String::from_utf8_lossy(&reply.body);
+            return Err(format!("CrowdSec manual ban failed (HTTP {}): {msg}", reply.status));
+        }
+
+        let alert_ids: Vec<String> = serde_json::from_slice(&reply.body).unwrap_or_default();
+        Ok(alert_ids)
+    }
+
+    /// Read the current whitelist status and entries.
+    pub fn get_whitelist(&self) -> Result<WhitelistStatus, String> {
+        let Some(path) = &self.whitelist_file else {
+            return Ok(WhitelistStatus {
+                file: None,
+                configured: false,
+                writable: false,
+                reason: None,
+                ip: Vec::new(),
+                cidr: Vec::new(),
+            });
+        };
+
+        if !path.exists() {
+            return Ok(WhitelistStatus {
+                file: Some(path.display().to_string()),
+                configured: true,
+                writable: false,
+                reason: None,
+                ip: Vec::new(),
+                cidr: Vec::new(),
+            });
+        }
+
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read whitelist file {}: {e}", path.display()))?;
+
+        let parsed: WhitelistFile = crate::config::yaml(&content)
+            .map_err(|e| format!("cannot parse whitelist file {}: {e}", path.display()))?;
+
+        let writable = std::fs::OpenOptions::new().write(true).open(path).is_ok();
+
+        Ok(WhitelistStatus {
+            file: Some(path.display().to_string()),
+            configured: true,
+            writable,
+            reason: parsed.whitelist.reason,
+            ip: parsed.whitelist.ip,
+            cidr: parsed.whitelist.cidr,
+        })
+    }
+
+    /// Add or remove an IP or CIDR from the whitelist YAML file.
+    pub fn update_whitelist(
+        &self,
+        action: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<WhitelistStatus, String> {
+        let path = self
+            .whitelist_file
+            .as_ref()
+            .ok_or_else(|| "Whitelist file is not configured".to_string())?;
+
+        let val = value.trim();
+        if val.is_empty() {
+            return Err("value cannot be empty".to_string());
+        }
+
+        if kind == "ip" {
+            val.parse::<IpAddr>()
+                .map_err(|e| format!("invalid IP address '{val}': {e}"))?;
+        } else if kind == "cidr" {
+            let parts: Vec<&str> = val.split('/').collect();
+            if parts.len() != 2 {
+                return Err(format!("invalid CIDR '{val}': must be in ip/prefix format"));
+            }
+            parts[0]
+                .parse::<IpAddr>()
+                .map_err(|e| format!("invalid CIDR IP '{val}': {e}"))?;
+            let prefix: u32 = parts[1]
+                .parse()
+                .map_err(|e| format!("invalid CIDR prefix '{val}': {e}"))?;
+            if prefix > 128 {
+                return Err(format!("invalid CIDR prefix '{val}': must be <= 128"));
+            }
+        } else {
+            return Err(format!("unknown kind '{kind}', expected 'ip' or 'cidr'"));
+        }
+
+        let content = if path.exists() {
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read whitelist file {}: {e}", path.display()))?
+        } else {
+            String::new()
+        };
+
+        let mut parsed: WhitelistFile = if !content.trim().is_empty() {
+            crate::config::yaml(&content)
+                .map_err(|e| format!("cannot parse whitelist file {}: {e}", path.display()))?
+        } else {
+            WhitelistFile {
+                name: Some("indoteksaft/gateway-whitelist".into()),
+                description: Some("Gateway and trusted infrastructure whitelist".into()),
+                whitelist: WhitelistInner {
+                    reason: Some("Trusted infrastructure".into()),
+                    ip: Vec::new(),
+                    cidr: Vec::new(),
+                },
+            }
+        };
+
+        match (action, kind) {
+            ("add", "ip") => {
+                if !parsed.whitelist.ip.iter().any(|x| x.trim() == val) {
+                    parsed.whitelist.ip.push(val.to_string());
+                }
+            }
+            ("add", "cidr") => {
+                if !parsed.whitelist.cidr.iter().any(|x| x.trim() == val) {
+                    parsed.whitelist.cidr.push(val.to_string());
+                }
+            }
+            ("remove", "ip") => {
+                parsed.whitelist.ip.retain(|x| x.trim() != val);
+            }
+            ("remove", "cidr") => {
+                parsed.whitelist.cidr.retain(|x| x.trim() != val);
+            }
+            _ => return Err(format!("invalid action '{action}', expected 'add' or 'remove'")),
+        }
+
+        let mut out = String::new();
+        if let Some(n) = &parsed.name {
+            out.push_str(&format!("name: {n}\n"));
+        }
+        if let Some(d) = &parsed.description {
+            out.push_str(&format!("description: {d}\n"));
+        }
+        out.push_str("whitelist:\n");
+        if let Some(r) = &parsed.whitelist.reason {
+            out.push_str(&format!("  reason: {r}\n"));
+        }
+        out.push_str("  ip:\n");
+        for ip in &parsed.whitelist.ip {
+            out.push_str(&format!("    - {ip}\n"));
+        }
+        out.push_str("  cidr:\n");
+        for cidr in &parsed.whitelist.cidr {
+            out.push_str(&format!("    - {cidr}\n"));
+        }
+
+        std::fs::write(path, out.as_bytes())
+            .map_err(|e| format!("cannot write whitelist to {}: {e}", path.display()))?;
+
+        self.get_whitelist()
     }
 
     /// The response to a refused client.
@@ -1532,5 +2017,57 @@ mod tests {
             )
             .contains("needs crowdsec.appsec")
         );
+    }
+
+    #[test]
+    fn whitelist_management_round_trip() {
+        let file = std::env::temp_dir().join(format!(
+            "conduit-test-wl-{}-{}.yaml",
+            std::process::id(),
+            crate::timefmt::now_secs()
+        ));
+
+        let initial_content = "name: test/whitelist\ndescription: test desc\nwhitelist:\n  reason: test reason\n  ip:\n    - 127.0.0.1\n  cidr:\n    - 10.0.0.0/8\n";
+        std::fs::write(&file, initial_content).unwrap();
+
+        let plan = Plan {
+            lapi_url: "http://127.0.0.1:8080".into(),
+            stream: "".into(),
+            api_key: HeaderValue::from_static("test-key"),
+            source: "".into(),
+            update_interval: Duration::from_secs(10),
+            lapi: httpc::Client::new(None, Duration::from_secs(1), 1024, 1),
+            ban_page: None,
+            appsec: None,
+            drop_connections: false,
+            admin_credentials: None,
+            admin_token: Mutex::new(None),
+            whitelist_file: Some(file.clone()),
+        };
+
+        // Test get_whitelist
+        let status = plan.get_whitelist().unwrap();
+        assert!(status.configured);
+        assert_eq!(status.ip, vec!["127.0.0.1"]);
+        assert_eq!(status.cidr, vec!["10.0.0.0/8"]);
+
+        // Test update_whitelist add ip
+        let status = plan.update_whitelist("add", "ip", "182.10.131.205").unwrap();
+        assert_eq!(status.ip, vec!["127.0.0.1", "182.10.131.205"]);
+
+        // Test update_whitelist add cidr
+        let status = plan.update_whitelist("add", "cidr", "100.64.0.0/10").unwrap();
+        assert_eq!(status.cidr, vec!["10.0.0.0/8", "100.64.0.0/10"]);
+
+        // Test update_whitelist remove ip
+        let status = plan.update_whitelist("remove", "ip", "127.0.0.1").unwrap();
+        assert_eq!(status.ip, vec!["182.10.131.205"]);
+
+        // Test invalid IP
+        assert!(plan.update_whitelist("add", "ip", "invalid-ip").is_err());
+        // Test invalid CIDR
+        assert!(plan.update_whitelist("add", "cidr", "10.0.0.0/300").is_err());
+
+        let _ = std::fs::remove_file(file);
     }
 }
