@@ -855,10 +855,10 @@
                     <td class="col-time small muted nowrap" title={evt.timestamp}>
                       {relative(evt.timestamp)}
                     </td>
-                    <td class="col-ip">
+                    <td class="col-ip" data-l="Attacker">
                       <span class="id strong nowrap" style="font-size: 12px;">{evt.client_ip}</span>
                     </td>
-                    <td class="col-target">
+                    <td class="col-target" data-l="Target">
                       <div class="feed-target-cell">
                         <span class="chip id xs cut" style="align-self: flex-start; max-width: 100%;" title={evt.site}>{evt.site}</span>
                         <span class="cut small feed-uri" title="{evt.method} {evt.uri}">
@@ -866,21 +866,21 @@
                         </span>
                       </div>
                     </td>
-                    <td class="col-threat">
+                    <td class="col-threat" data-l="Threat">
                       <div class="feed-threat-cell">
                         <span class="tag t-{meta.tone} cut" style="align-self: flex-start; max-width: 100%;">{meta.label}</span>
                         <span class="xs muted id cut" title="{evt.rule} ({evt.place})">{evt.rule} ({evt.place})</span>
                       </div>
                     </td>
-                    <td class="col-action">
+                    <td class="col-action st" data-l="Action">
                       {#if evt.action === "block"}
                         <span class="tag t-bad">Blocked</span>
                       {:else}
                         <span class="tag t-mute">Logged</span>
                       {/if}
                     </td>
-                    <td class="col-mitigation">
-                      <div class="acts" style="justify-content: flex-end; gap: 6px; flex-wrap: nowrap;">
+                    <td class="col-mitigation" data-l="Mitigation">
+                      <div class="acts feed-mitigation-acts">
                         {#if session.role === "admin" && evt.client_ip !== "-"}
                           <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
                           <Confirm sm label="Whitelist" confirm="Whitelist {evt.client_ip}?" run={() => whitelistThreatIp(evt.client_ip)} />
@@ -1103,30 +1103,71 @@
     min-height: var(--row);
   }
   .feed-tbl .col-time {
-    width: 64px;
+    width: 72px;
     padding-left: var(--pad) !important;
   }
   .feed-tbl .col-ip {
-    width: 96px;
-    padding-left: 4px;
-    padding-right: 4px;
+    width: 148px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+  .feed-tbl .col-ip .id {
+    display: block;
   }
   .feed-tbl .col-target {
     width: auto;
+    min-width: 220px;
   }
   .feed-tbl .col-threat {
-    width: 170px;
+    width: 200px;
   }
   .feed-tbl .col-action {
-    width: 58px;
+    width: 92px;
     text-align: center;
-    padding-left: 4px;
-    padding-right: 4px;
+    padding-left: 8px;
+    padding-right: 8px;
   }
   .feed-tbl .col-mitigation {
-    width: 120px;
+    min-width: 180px;
+    width: 180px;
     text-align: right;
     padding-right: var(--pad) !important;
+    white-space: normal;
+  }
+  .feed-mitigation-acts {
+    justify-content: flex-end;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  /* Mobile/tablet: follow the global stacked-table pattern so the feed never
+     forces horizontal scrolling. Wide table only on larger boxes. Label comes
+     from data-l, same as the other console tables. */
+  @container box (max-width: 760px) {
+    .feed-tbl .col-mitigation {
+      width: auto;
+      min-width: 0;
+      text-align: left;
+      padding-right: 0 !important;
+    }
+    .feed-mitigation-acts {
+      justify-content: flex-start;
+      width: 100%;
+    }
+  }
+  .feed-mitigation-acts :global(.confirm) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .feed-mitigation-acts :global(.btn.sm) {
+    white-space: nowrap;
+  }
+  .feed-threat-cell .tag {
+    max-width: 100%;
+  }
+  .feed-target-cell {
+    overflow-wrap: anywhere;
   }
   .feed-target-cell,
   .feed-threat-cell {
@@ -1139,6 +1180,8 @@
     font-family: var(--mono);
     color: var(--ink);
     font-size: 13px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .feed-method {
     color: var(--muted);
