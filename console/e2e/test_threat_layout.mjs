@@ -109,7 +109,7 @@ server.listen(0, async () => {
   const port = server.address().port;
   const browser = await launch();
   const page = await browser.newPage();
-  await page.setViewport({ width: 1440, height: 900 });
+  await page.setViewport({ width: 1684, height: 900 });
   await useTheme(page, "dark");
   await page.goto(`http://127.0.0.1:${port}/console/security`);
 
@@ -125,23 +125,28 @@ server.listen(0, async () => {
     }));
     const tbl = document.querySelector(".feed-tbl");
     const wrap = document.querySelector(".feed-table-wrap");
-    const chip = document.querySelector(".feed-target-cell .chip");
+    const rightBox = document.querySelector(".threats-cols > .stack");
+    const numEl = document.querySelector(".threat-bars .num");
+    const meterEl = document.querySelector(".threat-bars .meter");
+    const numRect = numEl?.getBoundingClientRect();
+    const meterRect = meterEl?.getBoundingClientRect();
+    const overlap = numRect && meterRect ? !(meterRect.right <= numRect.left || numRect.right <= meterRect.left) : false;
+
     return {
       tblWidth: Math.round(tbl.getBoundingClientRect().width),
+      rightBoxWidth: Math.round(rightBox.getBoundingClientRect().width),
       wrapScrollWidth: wrap.scrollWidth,
       wrapClientWidth: wrap.clientWidth,
       ths,
-      chipWidth: Math.round(chip.getBoundingClientRect().width),
-      chipScroll: Math.round(chip.scrollWidth),
-      chipTruncated: chip.scrollWidth > chip.getBoundingClientRect().width + 1
+      meterNumOverlap: overlap
     };
   });
-  console.log("VIEWPORT 1440 METRICS:", JSON.stringify(metrics, null, 2));
+  console.log("VIEWPORT 1684 METRICS:", JSON.stringify(metrics, null, 2));
 
   const artifactPath =
-    "/home/tesseract/.gemini/antigravity-cli/brain/dae42f10-2ff6-4d70-8ff4-50742cef1265/threat-feed-shifted-left.png";
-  const feedBox = await page.waitForSelector('section[aria-labelledby="h-threats"]');
-  await feedBox.screenshot({ path: artifactPath });
+    "/home/tesseract/.gemini/antigravity-cli/brain/dae42f10-2ff6-4d70-8ff4-50742cef1265/threat-feed-and-sidebar-balanced.png";
+  const layoutCols = await page.waitForSelector('.threats-cols');
+  await layoutCols.screenshot({ path: artifactPath });
   console.log("Screenshot saved to", artifactPath);
 
   await browser.close();

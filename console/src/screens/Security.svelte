@@ -838,35 +838,27 @@
         {#snippet children()}
           <div class="feed-table-wrap">
             <table class="tbl feed-tbl">
-              <colgroup>
-                <col style="width: 68px;" />
-                <col style="width: 106px;" />
-                <col style="width: 68%;" />
-                <col style="width: 32%;" />
-                <col style="width: 68px;" />
-                <col style="width: 125px;" />
-              </colgroup>
               <thead>
                 <tr>
-                  <th scope="col">Time</th>
-                  <th scope="col">Attacker IP</th>
-                  <th scope="col">Target & URI</th>
-                  <th scope="col">Threat & Rule</th>
-                  <th scope="col">Action</th>
-                  <th scope="col" style="text-align: right; padding-right: var(--pad);">Mitigation</th>
+                  <th class="col-time" scope="col">Time</th>
+                  <th class="col-ip" scope="col">Attacker IP</th>
+                  <th class="col-target" scope="col">Target & URI</th>
+                  <th class="col-threat" scope="col">Threat & Rule</th>
+                  <th class="col-action" scope="col">Action</th>
+                  <th class="col-mitigation" scope="col">Mitigation</th>
                 </tr>
               </thead>
               <tbody>
                 {#each filteredThreatEvents as evt (evt.id)}
                   {@const meta = CATEGORY_META[evt.category] ?? { label: evt.category, tone: "mute" }}
                   <tr>
-                    <td class="small muted nowrap" title={evt.timestamp}>
+                    <td class="col-time small muted nowrap" title={evt.timestamp}>
                       {relative(evt.timestamp)}
                     </td>
-                    <td>
-                      <span class="id strong nowrap" style="font-size: 12.5px;">{evt.client_ip}</span>
+                    <td class="col-ip">
+                      <span class="id strong nowrap" style="font-size: 12px;">{evt.client_ip}</span>
                     </td>
-                    <td>
+                    <td class="col-target">
                       <div class="feed-target-cell">
                         <span class="chip id xs cut" style="align-self: flex-start; max-width: 100%;" title={evt.site}>{evt.site}</span>
                         <span class="cut small feed-uri" title="{evt.method} {evt.uri}">
@@ -874,20 +866,20 @@
                         </span>
                       </div>
                     </td>
-                    <td>
+                    <td class="col-threat">
                       <div class="feed-threat-cell">
                         <span class="tag t-{meta.tone} cut" style="align-self: flex-start; max-width: 100%;">{meta.label}</span>
                         <span class="xs muted id cut" title="{evt.rule} ({evt.place})">{evt.rule} ({evt.place})</span>
                       </div>
                     </td>
-                    <td>
+                    <td class="col-action">
                       {#if evt.action === "block"}
                         <span class="tag t-bad">Blocked</span>
                       {:else}
                         <span class="tag t-mute">Logged</span>
                       {/if}
                     </td>
-                    <td style="text-align: right; padding-right: var(--pad);">
+                    <td class="col-mitigation">
                       <div class="acts" style="justify-content: flex-end; gap: 6px; flex-wrap: nowrap;">
                         {#if session.role === "admin" && evt.client_ip !== "-"}
                           <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
@@ -915,7 +907,7 @@
           <span class="xs muted">In-Memory DFA</span>
         </div>
         <div class="box-b" style="padding: 0;">
-          <div class="bars">
+          <div class="threat-bars">
             {#each (threatsData?.stats?.categories ?? []) as cat (cat.category)}
               {@const meta = CATEGORY_META[cat.category] ?? { label: cat.category, tone: "plain" }}
               <span class="id small" title={meta.label}>{meta.label}</span>
@@ -985,10 +977,26 @@
   @container cd (min-width: 1000px) {
     .threats-cols {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(260px, 280px);
+      grid-template-columns: minmax(0, 1fr) minmax(350px, 390px);
       gap: 20px;
       align-items: start;
     }
+  }
+  .threat-bars {
+    display: grid;
+    grid-template-columns: minmax(130px, auto) minmax(60px, 1fr) 28px;
+    align-items: center;
+    gap: 12px;
+    padding: var(--pad);
+  }
+  .threat-bars .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-family: var(--mono);
+  }
+  .threats-cols .kv {
+    grid-template-columns: 100px minmax(0, 1fr);
+    gap: 10px 14px;
   }
   .feed-toolbar {
     display: flex;
@@ -1081,25 +1089,44 @@
     table-layout: fixed;
   }
   .feed-tbl th {
-    padding: 10px 8px;
+    padding: 10px 6px;
     background: var(--sunk);
     border-bottom: 1px solid var(--line);
     font-size: 12px;
     font-weight: 600;
     color: var(--muted);
-  }
-  .feed-tbl th:first-child,
-  .feed-tbl td:first-child {
-    padding-left: var(--pad);
-  }
-  .feed-tbl th:last-child,
-  .feed-tbl td:last-child {
-    padding-right: var(--pad);
+    text-align: left;
   }
   .feed-tbl td {
-    padding: 10px 8px;
+    padding: 10px 6px;
     height: auto;
     min-height: var(--row);
+  }
+  .feed-tbl .col-time {
+    width: 64px;
+    padding-left: var(--pad) !important;
+  }
+  .feed-tbl .col-ip {
+    width: 96px;
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  .feed-tbl .col-target {
+    width: auto;
+  }
+  .feed-tbl .col-threat {
+    width: 170px;
+  }
+  .feed-tbl .col-action {
+    width: 58px;
+    text-align: center;
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  .feed-tbl .col-mitigation {
+    width: 120px;
+    text-align: right;
+    padding-right: var(--pad) !important;
   }
   .feed-target-cell,
   .feed-threat-cell {
