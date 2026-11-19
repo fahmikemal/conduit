@@ -3,6 +3,7 @@
   import Icon from "../components/Icon.svelte";
   import Loadable from "../components/Loadable.svelte";
   import Meter from "../components/Meter.svelte";
+  import Select, { type SelectOption } from "../components/Select.svelte";
   import Spark from "../components/Spark.svelte";
   import StateWord from "../components/StateWord.svelte";
   import { failure } from "../lib/actions";
@@ -46,6 +47,23 @@
     scanners: { label: "Security Scanners", tone: "mute" },
     spam: { label: "Spam Bot", tone: "mute" },
   };
+
+  const categoryOptions = $derived.by<SelectOption[]>(() => {
+    const stats = threatsData?.stats?.categories ?? [];
+    const totalEvents = threatsData?.events?.length ?? 0;
+    return [
+      { value: "all", label: "All Categories", count: totalEvents },
+      ...Object.entries(CATEGORY_META).map(([key, meta]) => {
+        const catStat = stats.find((c) => c.category === key);
+        return {
+          value: key,
+          label: meta.label,
+          tone: meta.tone,
+          count: catStat?.total,
+        };
+      }),
+    ];
+  });
 
   async function loadThreats(): Promise<void> {
     threatsLoading = true;
@@ -748,7 +766,7 @@
   </section>
 
   <!-- TWO-COLUMN WORKSPACE: THREAT EVENT LOG (LEFT) & THREAT BREAKDOWN (RIGHT) -->
-  <div class="cols wide">
+  <div class="cols threats-cols">
     <!-- PRIMARY: LIVE THREAT EVENTS -->
     <section class="box" aria-labelledby="h-threats">
       <div class="box-h">
@@ -763,38 +781,79 @@
         </div>
       </div>
 
-      <div class="box-b" style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 0.5rem;">
-        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1;">
-          <input
-            type="search"
-            class="in"
-            bind:value={threatSearch}
-            placeholder="Search IP, URI, rule, or site..."
-            style="width: 100%; max-width: 240px;" />
-          <select class="in" bind:value={threatCategoryFilter} style="width: auto; min-width: 140px;">
-            <option value="all">All Categories</option>
-            {#each Object.entries(CATEGORY_META) as [key, meta]}
-              <option value={key}>{meta.label}</option>
-            {/each}
-          </select>
+      <!-- FEED TOOLBAR: SEARCH & CUSTOM CATEGORY FILTER -->
+      <div class="feed-toolbar">
+        <div class="feed-filters">
+          <div class="feed-search-wrap">
+            <svg class="feed-search-ico" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.75" fill="none"></circle>
+              <path d="M16 16l4.5 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"></path>
+            </svg>
+            <input
+              type="search"
+              class="feed-search-in"
+              bind:value={threatSearch}
+              placeholder="Search IP, URI, rule, or site..."
+              aria-label="Search threat events" />
+            {#if threatSearch}
+              <button
+                type="button"
+                class="feed-search-clear"
+                onclick={() => (threatSearch = "")}
+                aria-label="Clear search">
+                <Icon name="close" cls="ico" />
+              </button>
+            {/if}
+          </div>
+
+          <Select
+            bind:value={threatCategoryFilter}
+            options={categoryOptions}
+            placeholder="All Categories"
+            ariaLabel="Filter threats by category"
+            minWidth="175px" />
+
+          {#if threatSearch || threatCategoryFilter !== "all"}
+            <button
+              type="button"
+              class="btn quiet sm"
+              onclick={() => {
+                threatSearch = "";
+                threatCategoryFilter = "all";
+              }}
+              title="Reset search and category filter">
+              Clear
+            </button>
+          {/if}
         </div>
-        <span class="xs muted nowrap">
-          {filteredThreatEvents.length} {filteredThreatEvents.length === 1 ? "event" : "events"} recorded
-        </span>
+
+        <div class="feed-counter">
+          <span class="xs muted nowrap">
+            <b class="feed-count-num">{filteredThreatEvents.length}</b> {filteredThreatEvents.length === 1 ? "event" : "events"} recorded
+          </span>
+        </div>
       </div>
 
       <Loadable data={threatsData} error={threatsError} loading={threatsLoading} retry={loadThreats} empty={filteredThreatEvents.length === 0} emptyText="No threat events recorded in buffer">
         {#snippet children()}
-          <div style="overflow-x: auto; width: 100%;">
-            <table class="tbl">
+          <div class="feed-table-wrap">
+            <table class="tbl feed-tbl">
+              <colgroup>
+                <col style="width: 75px;" />
+                <col style="width: 120px;" />
+                <col style="min-width: 140px;" />
+                <col style="width: 145px;" />
+                <col style="width: 85px;" />
+                <col style="width: 175px;" />
+              </colgroup>
               <thead>
                 <tr>
-                  <th scope="col" style="width: 65px;">Time</th>
-                  <th scope="col" style="width: 115px;">Attacker IP</th>
+                  <th scope="col">Time</th>
+                  <th scope="col">Attacker IP</th>
                   <th scope="col">Target & URI</th>
-                  <th scope="col" style="width: 130px;">Threat & Rule</th>
-                  <th scope="col" style="width: 65px;">Action</th>
-                  <th scope="col" style="width: 110px; text-align: right;">Mitigation</th>
+                  <th scope="col">Threat & Rule</th>
+                  <th scope="col">Action</th>
+                  <th scope="col" style="text-align: right; padding-right: 16px;">Mitigation</th>
                 </tr>
               </thead>
               <tbody>
@@ -805,18 +864,18 @@
                       {relative(evt.timestamp)}
                     </td>
                     <td>
-                      <span class="id strong nowrap" style="font-size: 13px;">{evt.client_ip}</span>
+                      <span class="id strong nowrap" style="font-size: 13.5px;">{evt.client_ip}</span>
                     </td>
-                    <td style="max-width: 160px;">
-                      <div style="display: flex; flex-direction: column; gap: 2px;">
+                    <td style="max-width: 220px;">
+                      <div class="feed-target-cell">
                         <span class="chip id xs cut" style="align-self: flex-start; max-width: 100%;" title={evt.site}>{evt.site}</span>
-                        <span class="cut small" style="font-family: var(--mono); color: var(--ink);" title="{evt.method} {evt.uri}">
-                          <b style="color: var(--muted);">{evt.method}</b> {evt.uri}
+                        <span class="cut small feed-uri" title="{evt.method} {evt.uri}">
+                          <b class="feed-method">{evt.method}</b> {evt.uri}
                         </span>
                       </div>
                     </td>
-                    <td style="max-width: 130px;">
-                      <div style="display: flex; flex-direction: column; gap: 2px;">
+                    <td style="max-width: 170px;">
+                      <div class="feed-threat-cell">
                         <span class="tag t-{meta.tone} cut" style="align-self: flex-start; max-width: 100%;">{meta.label}</span>
                         <span class="xs muted id cut" title="{evt.rule} ({evt.place})">{evt.rule} ({evt.place})</span>
                       </div>
@@ -828,8 +887,8 @@
                         <span class="tag t-mute">Logged</span>
                       {/if}
                     </td>
-                    <td style="text-align: right;">
-                      <div class="acts" style="justify-content: flex-end; gap: 4px; flex-wrap: nowrap;">
+                    <td style="text-align: right; padding-right: 18px;">
+                      <div class="acts" style="justify-content: flex-end; gap: 6px; flex-wrap: nowrap;">
                         {#if session.role === "admin" && evt.client_ip !== "-"}
                           <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
                           <Confirm sm label="Whitelist" confirm="Whitelist {evt.client_ip}?" run={() => whitelistThreatIp(evt.client_ip)} />
@@ -921,3 +980,133 @@
     </div>
   </section>
 {/if}
+
+<style>
+  @container cd (min-width: 1000px) {
+    .threats-cols {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
+      gap: 20px;
+      align-items: start;
+    }
+  }
+  .feed-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px var(--pad);
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+    flex-wrap: wrap;
+  }
+  .feed-filters {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 300px;
+    flex-wrap: wrap;
+  }
+  .feed-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 1 1 200px;
+    max-width: 320px;
+  }
+  .feed-search-ico {
+    position: absolute;
+    left: 10px;
+    width: 15px;
+    height: 15px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+  .feed-search-in {
+    width: 100%;
+    height: 38px;
+    padding: 0 30px 0 34px;
+    border: 1px solid var(--line-2);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: 13.5px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .feed-search-in::placeholder {
+    color: var(--muted);
+  }
+  .feed-search-in:focus {
+    outline: none;
+    border-color: var(--ember);
+    box-shadow: 0 0 0 2px var(--ember-soft);
+  }
+  .feed-search-clear {
+    position: absolute;
+    right: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .feed-search-clear:hover {
+    color: var(--ink);
+  }
+  .feed-search-clear :global(.ico) {
+    width: 14px;
+    height: 14px;
+  }
+  .feed-counter {
+    display: flex;
+    align-items: center;
+  }
+  .feed-count-num {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .feed-table-wrap {
+    overflow-x: auto;
+    width: 100%;
+  }
+  .feed-tbl {
+    width: 100%;
+    table-layout: fixed;
+  }
+  .feed-tbl th {
+    padding: 10px var(--pad);
+    background: var(--sunk);
+    border-bottom: 1px solid var(--line);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .feed-tbl td {
+    padding: 10px var(--pad);
+    height: auto;
+    min-height: var(--row);
+  }
+  .feed-target-cell,
+  .feed-threat-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .feed-uri {
+    font-family: var(--mono);
+    color: var(--ink);
+    font-size: 13px;
+  }
+  .feed-method {
+    color: var(--muted);
+    font-weight: 600;
+  }
+</style>
