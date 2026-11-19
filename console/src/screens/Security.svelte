@@ -839,12 +839,12 @@
           <div class="feed-table-wrap">
             <table class="tbl feed-tbl">
               <colgroup>
-                <col style="width: 75px;" />
-                <col style="width: 120px;" />
-                <col style="min-width: 140px;" />
-                <col style="width: 145px;" />
-                <col style="width: 85px;" />
-                <col style="width: 175px;" />
+                <col style="width: 68px;" />
+                <col style="width: 106px;" />
+                <col style="width: 68%;" />
+                <col style="width: 32%;" />
+                <col style="width: 68px;" />
+                <col style="width: 125px;" />
               </colgroup>
               <thead>
                 <tr>
@@ -853,7 +853,7 @@
                   <th scope="col">Target & URI</th>
                   <th scope="col">Threat & Rule</th>
                   <th scope="col">Action</th>
-                  <th scope="col" style="text-align: right; padding-right: 16px;">Mitigation</th>
+                  <th scope="col" style="text-align: right; padding-right: var(--pad);">Mitigation</th>
                 </tr>
               </thead>
               <tbody>
@@ -864,9 +864,9 @@
                       {relative(evt.timestamp)}
                     </td>
                     <td>
-                      <span class="id strong nowrap" style="font-size: 13.5px;">{evt.client_ip}</span>
+                      <span class="id strong nowrap" style="font-size: 12.5px;">{evt.client_ip}</span>
                     </td>
-                    <td style="max-width: 220px;">
+                    <td>
                       <div class="feed-target-cell">
                         <span class="chip id xs cut" style="align-self: flex-start; max-width: 100%;" title={evt.site}>{evt.site}</span>
                         <span class="cut small feed-uri" title="{evt.method} {evt.uri}">
@@ -874,7 +874,7 @@
                         </span>
                       </div>
                     </td>
-                    <td style="max-width: 170px;">
+                    <td>
                       <div class="feed-threat-cell">
                         <span class="tag t-{meta.tone} cut" style="align-self: flex-start; max-width: 100%;">{meta.label}</span>
                         <span class="xs muted id cut" title="{evt.rule} ({evt.place})">{evt.rule} ({evt.place})</span>
@@ -887,7 +887,7 @@
                         <span class="tag t-mute">Logged</span>
                       {/if}
                     </td>
-                    <td style="text-align: right; padding-right: 18px;">
+                    <td style="text-align: right; padding-right: var(--pad);">
                       <div class="acts" style="justify-content: flex-end; gap: 6px; flex-wrap: nowrap;">
                         {#if session.role === "admin" && evt.client_ip !== "-"}
                           <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
@@ -985,7 +985,7 @@
   @container cd (min-width: 1000px) {
     .threats-cols {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
+      grid-template-columns: minmax(0, 1fr) minmax(260px, 280px);
       gap: 20px;
       align-items: start;
     }
@@ -1081,15 +1081,23 @@
     table-layout: fixed;
   }
   .feed-tbl th {
-    padding: 10px var(--pad);
+    padding: 10px 8px;
     background: var(--sunk);
     border-bottom: 1px solid var(--line);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--muted);
   }
+  .feed-tbl th:first-child,
+  .feed-tbl td:first-child {
+    padding-left: var(--pad);
+  }
+  .feed-tbl th:last-child,
+  .feed-tbl td:last-child {
+    padding-right: var(--pad);
+  }
   .feed-tbl td {
-    padding: 10px var(--pad);
+    padding: 10px 8px;
     height: auto;
     min-height: var(--row);
   }
