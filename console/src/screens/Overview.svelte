@@ -104,7 +104,7 @@
   <div class="box-h">
     <h2 id="h-map">Route map</h2>
     {#if health.total}
-      <div class="chips"><Segbar backends={allBackends} label={healthLabel(health)} /><span class="xs muted">{healthCount(health)}</span></div>
+      <div class="chips"><Segbar backends={allBackends} label={healthLabel(health)} mode="meter" /><span class="xs muted nowrap">{healthCount(health)}</span></div>
     {/if}
   </div>
   <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} empty={!s.data?.sites.length} emptyText="No sites configured">
