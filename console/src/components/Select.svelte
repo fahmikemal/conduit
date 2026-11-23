@@ -33,6 +33,9 @@
   let focusedIndex = $state(-1);
 
   const selected = $derived(options.find((o) => o.value === value));
+  // The accessible name starts with what the button shows (WCAG 2.5.3, label in name), so
+  // a voice user can say "All Categories" and land on it; the purpose follows.
+  const accessibleName = $derived(`${selected?.label ?? placeholder}, ${ariaLabel}`);
 
   function toggle(): void {
     if (disabled) return;
@@ -115,7 +118,7 @@
     class:open
     aria-haspopup="listbox"
     aria-expanded={open}
-    aria-label={ariaLabel}
+    aria-label={accessibleName}
     disabled={disabled}
     onclick={toggle}
     onkeydown={onKeyDown}>

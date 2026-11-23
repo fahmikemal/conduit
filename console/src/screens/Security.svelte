@@ -837,58 +837,53 @@
       <Loadable data={threatsData} error={threatsError} loading={threatsLoading} retry={loadThreats} empty={filteredThreatEvents.length === 0} emptyText="No threat events recorded in buffer">
         {#snippet children()}
           <div class="feed-table-wrap">
-            <table class="tbl feed-tbl">
+            <!-- Wide boxes: five flexible columns; narrow boxes: one card per event (see the
+                 styles below). Long IPv6 addresses and URIs wrap instead of running into the
+                 next column. -->
+            <table class="tbl feed-tbl" class:with-acts={session.role === "admin"}>
               <thead>
                 <tr>
-                  <th class="col-time" scope="col">Time</th>
-                  <th class="col-ip" scope="col">Attacker IP</th>
-                  <th class="col-target" scope="col">Target & URI</th>
-                  <th class="col-threat" scope="col">Threat & Rule</th>
-                  <th class="col-action" scope="col">Action</th>
-                  <th class="col-mitigation" scope="col">Mitigation</th>
+                  <th class="col-who" scope="col">Attacker</th>
+                  <th class="col-req" scope="col">Request</th>
+                  <th class="col-threat" scope="col">Threat</th>
+                  <th class="col-result" scope="col">Result</th>
+                  {#if session.role === "admin"}<th class="col-acts" scope="col"><span class="sr">Mitigation</span></th>{/if}
                 </tr>
               </thead>
               <tbody>
                 {#each filteredThreatEvents as evt (evt.id)}
                   {@const meta = CATEGORY_META[evt.category] ?? { label: evt.category, tone: "mute" }}
                   <tr>
-                    <td class="col-time small muted nowrap" title={evt.timestamp}>
-                      {relative(evt.timestamp)}
+                    <td class="col-who">
+                      <span class="feed-ip id strong">{evt.client_ip}</span>
+                      <span class="feed-when xs muted" title={evt.timestamp}>{relative(evt.timestamp)}</span>
                     </td>
-                    <td class="col-ip" data-l="Attacker">
-                      <span class="id strong nowrap" style="font-size: 12px;">{evt.client_ip}</span>
+                    <td class="col-req">
+                      <span class="feed-uri" title="{evt.method} {evt.uri}"><b class="feed-method">{evt.method}</b> {evt.uri}</span>
+                      <span class="feed-site xs muted" title={evt.site}>{evt.site}</span>
                     </td>
-                    <td class="col-target" data-l="Target">
-                      <div class="feed-target-cell">
-                        <span class="chip id xs cut" style="align-self: flex-start; max-width: 100%;" title={evt.site}>{evt.site}</span>
-                        <span class="cut small feed-uri" title="{evt.method} {evt.uri}">
-                          <b class="feed-method">{evt.method}</b> {evt.uri}
-                        </span>
-                      </div>
+                    <td class="col-threat">
+                      <span class="feed-site-s xs muted" title={evt.site}>{evt.site}</span>
+                      <span class="tag t-{meta.tone}">{meta.label}</span>
+                      <span class="feed-rule xs muted" title="{evt.rule} ({evt.place})">{evt.rule} · {evt.place}</span>
                     </td>
-                    <td class="col-threat" data-l="Threat">
-                      <div class="feed-threat-cell">
-                        <span class="tag t-{meta.tone} cut" style="align-self: flex-start; max-width: 100%;">{meta.label}</span>
-                        <span class="xs muted id cut" title="{evt.rule} ({evt.place})">{evt.rule} ({evt.place})</span>
-                      </div>
-                    </td>
-                    <td class="col-action st" data-l="Action">
+                    <td class="col-result">
                       {#if evt.action === "block"}
                         <span class="tag t-bad">Blocked</span>
                       {:else}
                         <span class="tag t-mute">Logged</span>
                       {/if}
                     </td>
-                    <td class="col-mitigation" data-l="Mitigation">
-                      <div class="acts feed-mitigation-acts">
-                        {#if session.role === "admin" && evt.client_ip !== "-"}
-                          <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
-                          <Confirm sm label="Whitelist" confirm="Whitelist {evt.client_ip}?" run={() => whitelistThreatIp(evt.client_ip)} />
-                        {:else}
-                          <span class="xs muted">—</span>
+                    {#if session.role === "admin"}
+                      <td class="col-acts">
+                        {#if evt.client_ip !== "-"}
+                          <div class="acts feed-acts">
+                            <Confirm sm label="Ban" confirm="Ban {evt.client_ip} for 24h?" run={() => banThreatIp(evt.client_ip, evt.category, evt.rule)} />
+                            <Confirm sm label="Whitelist" confirm="Whitelist {evt.client_ip}?" run={() => whitelistThreatIp(evt.client_ip)} />
+                          </div>
                         {/if}
-                      </div>
-                    </td>
+                      </td>
+                    {/if}
                   </tr>
                 {/each}
               </tbody>
@@ -1081,110 +1076,210 @@
     font-weight: 600;
   }
   .feed-table-wrap {
-    overflow-x: auto;
     width: 100%;
   }
+  /* Wide: five columns that share the room; nothing is clipped or overlaps. */
   .feed-tbl {
     width: 100%;
-    table-layout: fixed;
+    table-layout: auto;
   }
   .feed-tbl th {
-    padding: 10px 6px;
-    background: var(--sunk);
-    border-bottom: 1px solid var(--line);
+    padding: 10px 10px;
     font-size: 12px;
     font-weight: 600;
     color: var(--muted);
     text-align: left;
-  }
-  .feed-tbl td {
-    padding: 10px 6px;
-    height: auto;
-    min-height: var(--row);
-  }
-  .feed-tbl .col-time {
-    width: 72px;
-    padding-left: var(--pad) !important;
-  }
-  .feed-tbl .col-ip {
-    width: 148px;
-    padding-left: 8px;
-    padding-right: 8px;
-  }
-  .feed-tbl .col-ip .id {
-    display: block;
-  }
-  .feed-tbl .col-target {
-    width: auto;
-    min-width: 220px;
-  }
-  .feed-tbl .col-threat {
-    width: 200px;
-  }
-  .feed-tbl .col-action {
-    width: 92px;
-    text-align: center;
-    padding-left: 8px;
-    padding-right: 8px;
-  }
-  .feed-tbl .col-mitigation {
-    min-width: 180px;
-    width: 180px;
-    text-align: right;
-    padding-right: var(--pad) !important;
-    white-space: normal;
-  }
-  .feed-mitigation-acts {
-    justify-content: flex-end;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  /* Mobile/tablet: follow the global stacked-table pattern so the feed never
-     forces horizontal scrolling. Wide table only on larger boxes. Label comes
-     from data-l, same as the other console tables. */
-  @container box (max-width: 760px) {
-    .feed-tbl .col-mitigation {
-      width: auto;
-      min-width: 0;
-      text-align: left;
-      padding-right: 0 !important;
-    }
-    .feed-mitigation-acts {
-      justify-content: flex-start;
-      width: 100%;
-    }
-  }
-  .feed-mitigation-acts :global(.confirm) {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .feed-mitigation-acts :global(.btn.sm) {
     white-space: nowrap;
   }
-  .feed-threat-cell .tag {
-    max-width: 100%;
+  .feed-tbl td {
+    height: auto;
+    padding: 10px 10px;
+    vertical-align: top;
   }
-  .feed-target-cell {
-    overflow-wrap: anywhere;
+  .feed-tbl th:first-child,
+  .feed-tbl td:first-child {
+    padding-left: var(--pad);
   }
-  .feed-target-cell,
-  .feed-threat-cell {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
+  .feed-tbl th:last-child,
+  .feed-tbl td:last-child {
+    padding-right: var(--pad);
+  }
+  .feed-tbl .col-who {
+    width: 24%;
+  }
+  .feed-tbl .col-threat {
+    width: 22%;
+  }
+  .feed-tbl .col-result {
+    width: 1%;
+    white-space: nowrap;
+  }
+  .feed-tbl .col-acts {
+    width: 1%;
+    white-space: nowrap;
+    text-align: right;
+  }
+  .feed-tbl td.col-who,
+  .feed-tbl td.col-req,
+  .feed-tbl td.col-threat {
     min-width: 0;
+  }
+  .feed-tbl td.col-who > *,
+  .feed-tbl td.col-req > *,
+  .feed-tbl td.col-threat > * {
+    display: block;
+  }
+  .feed-ip {
+    font-size: 13px;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+  .feed-when,
+  .feed-site,
+  .feed-rule {
+    margin-top: 3px;
+    overflow-wrap: anywhere;
   }
   .feed-uri {
     font-family: var(--mono);
-    color: var(--ink);
     font-size: 13px;
-    white-space: normal;
+    line-height: 1.35;
+    color: var(--ink);
     overflow-wrap: anywhere;
   }
   .feed-method {
     color: var(--muted);
     font-weight: 600;
+  }
+  /* The site moves next to the threat on a card; in the table it sits under the URI. */
+  .feed-tbl td.col-threat > .feed-site-s {
+    display: none;
+  }
+  .feed-tbl td.col-threat > .tag {
+    display: inline-flex;
+    max-width: 100%;
+  }
+  .feed-acts {
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  /* Narrow: one card per event.
+       IP · time                       Blocked
+       GET /path
+       site · Threat tag · rule
+       [Ban] [Whitelist]                         */
+  @container box (max-width: 899px) {
+    .feed-tbl thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .feed-tbl,
+    .feed-tbl tbody {
+      display: block;
+    }
+    .feed-tbl tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: 12px;
+      row-gap: 6px;
+      padding: 12px var(--pad);
+      border-bottom: 1px solid var(--line);
+    }
+    .feed-tbl tbody tr:last-child {
+      border-bottom: 0;
+    }
+    /* The table's column widths (24%, 22%, 1%) do not apply to a card. */
+    .feed-tbl td,
+    .feed-tbl td:first-child,
+    .feed-tbl td:last-child,
+    .feed-tbl .col-who,
+    .feed-tbl .col-threat,
+    .feed-tbl .col-result,
+    .feed-tbl .col-acts {
+      display: block;
+      width: auto;
+      white-space: normal;
+      height: auto;
+      padding: 0;
+      border: 0;
+      text-align: left;
+    }
+    .feed-tbl td::before {
+      content: none;
+    }
+    .feed-tbl td.col-who {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      column-gap: 8px;
+    }
+    .feed-tbl td.col-who > * {
+      display: inline;
+    }
+    .feed-tbl .feed-when {
+      margin-top: 0;
+    }
+    .feed-tbl td.col-result {
+      grid-column: 2;
+      grid-row: 1;
+      align-self: start;
+    }
+    .feed-tbl td.col-req {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      display: contents;
+    }
+    .feed-tbl td.col-req .feed-uri {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+    .feed-tbl td.col-req .feed-site {
+      display: none;
+    }
+    .feed-tbl td.col-threat {
+      grid-column: 1 / -1;
+      grid-row: 3;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 8px;
+    }
+    .feed-tbl td.col-threat::after {
+      content: none;
+    }
+    .feed-tbl td.col-threat > * {
+      display: inline-flex;
+      margin-top: 0;
+    }
+    .feed-tbl td.col-threat > .feed-site-s {
+      display: inline;
+      font-family: var(--mono);
+    }
+    .feed-tbl td.col-acts {
+      grid-column: 1 / -1;
+      grid-row: 4;
+    }
+    .feed-tbl td.col-acts:empty {
+      display: none;
+    }
+    .feed-acts {
+      justify-content: flex-start;
+      flex-wrap: wrap;
+    }
   }
 </style>
