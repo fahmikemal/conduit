@@ -27,8 +27,8 @@ use log::{info, warn};
 use pingora::http::RequestHeader;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
-use serde::{Deserialize, Serialize};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{CrowdSecSection, FailureAction};
 use crate::httpc;
@@ -827,8 +827,10 @@ impl Plan {
                 watched.push(f.into());
                 let text = std::fs::read_to_string(f)
                     .map_err(|e| format!("crowdsec.admin_credentials_file {f}: {e}"))?;
-                Some(crate::config::yaml::<AdminCredentials>(&text)
-                    .map_err(|e| format!("crowdsec.admin_credentials_file {f}: {e}"))?)
+                Some(
+                    crate::config::yaml::<AdminCredentials>(&text)
+                        .map_err(|e| format!("crowdsec.admin_credentials_file {f}: {e}"))?,
+                )
             }
             None => {
                 let p = std::path::Path::new("/etc/conduit/crowdsec-admin.yaml");
@@ -879,17 +881,19 @@ impl Plan {
 
     /// Obtain a cached or fresh watcher JWT token for LAPI management calls.
     pub async fn admin_token(&self) -> Result<String, String> {
-        let creds = self
-            .admin_credentials
-            .as_ref()
-            .ok_or_else(|| "CrowdSec admin credentials not configured (crowdsec-admin.yaml)".to_string())?;
+        let creds = self.admin_credentials.as_ref().ok_or_else(|| {
+            "CrowdSec admin credentials not configured (crowdsec-admin.yaml)".to_string()
+        })?;
 
         {
-            let guard = self.admin_token.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(cached) = &*guard {
-                if cached.expires_at > Instant::now() + Duration::from_secs(60) {
-                    return Ok(cached.token.clone());
-                }
+            let guard = self
+                .admin_token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = &*guard
+                && cached.expires_at > Instant::now() + Duration::from_secs(60)
+            {
+                return Ok(cached.token.clone());
             }
         }
 
@@ -908,7 +912,10 @@ impl Plan {
                 header::USER_AGENT,
                 HeaderValue::from_static(concat!("conduit/", env!("CARGO_PKG_VERSION"))),
             ),
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
             (header::ACCEPT, HeaderValue::from_static("application/json")),
         ];
 
@@ -920,7 +927,10 @@ impl Plan {
 
         if reply.status != StatusCode::OK {
             let msg = String::from_utf8_lossy(&reply.body);
-            return Err(format!("CrowdSec login failed (HTTP {}): {msg}", reply.status));
+            return Err(format!(
+                "CrowdSec login failed (HTTP {}): {msg}",
+                reply.status
+            ));
         }
 
         #[derive(Deserialize)]
@@ -932,7 +942,10 @@ impl Plan {
             .map_err(|e| format!("Failed to parse CrowdSec login reply: {e}"))?;
 
         let ttl = Duration::from_secs(12 * 3600);
-        let mut guard = self.admin_token.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .admin_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *guard = Some(CachedToken {
             token: parsed.token.clone(),
             expires_at: Instant::now() + ttl,
@@ -950,7 +963,9 @@ impl Plan {
             format!("{base}?{query_string}")
         };
 
-        let uri: Uri = url_str.parse().map_err(|e| format!("invalid decisions URI: {e}"))?;
+        let uri: Uri = url_str
+            .parse()
+            .map_err(|e| format!("invalid decisions URI: {e}"))?;
         let headers = vec![
             (
                 header::USER_AGENT,
@@ -968,7 +983,10 @@ impl Plan {
 
         if reply.status != StatusCode::OK {
             let msg = String::from_utf8_lossy(&reply.body);
-            return Err(format!("CrowdSec GET decisions HTTP {}: {msg}", reply.status));
+            return Err(format!(
+                "CrowdSec GET decisions HTTP {}: {msg}",
+                reply.status
+            ));
         }
 
         let body_ref = reply.body.as_ref();
@@ -976,8 +994,7 @@ impl Plan {
             return Ok(Vec::new());
         }
 
-        serde_json::from_slice(&reply.body)
-            .map_err(|e| format!("Failed to parse decisions: {e}"))
+        serde_json::from_slice(&reply.body).map_err(|e| format!("Failed to parse decisions: {e}"))
     }
 
     /// Unban an IP address or range by deleting its active decisions.
@@ -1012,7 +1029,10 @@ impl Plan {
 
         if reply.status != StatusCode::OK {
             let msg = String::from_utf8_lossy(&reply.body);
-            return Err(format!("CrowdSec unban failed (HTTP {}): {msg}", reply.status));
+            return Err(format!(
+                "CrowdSec unban failed (HTTP {}): {msg}",
+                reply.status
+            ));
         }
 
         #[derive(Deserialize)]
@@ -1024,7 +1044,10 @@ impl Plan {
 
         let parsed: DelResponse =
             serde_json::from_slice(&reply.body).unwrap_or(DelResponse { nb_deleted: None });
-        let count = parsed.nb_deleted.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let count = parsed
+            .nb_deleted
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         Ok(count)
     }
 
@@ -1079,8 +1102,8 @@ impl Plan {
             .map_err(|e| format!("invalid alerts URI: {e}"))?;
 
         let auth_val = format!("Bearer {token}");
-        let auth_header = HeaderValue::try_from(auth_val)
-            .map_err(|e| format!("invalid auth header: {e}"))?;
+        let auth_header =
+            HeaderValue::try_from(auth_val).map_err(|e| format!("invalid auth header: {e}"))?;
 
         let headers = vec![
             (
@@ -1088,7 +1111,10 @@ impl Plan {
                 HeaderValue::from_static(concat!("conduit/", env!("CARGO_PKG_VERSION"))),
             ),
             (header::AUTHORIZATION, auth_header),
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
             (header::ACCEPT, HeaderValue::from_static("application/json")),
         ];
 
@@ -1100,7 +1126,10 @@ impl Plan {
 
         if reply.status != StatusCode::CREATED && reply.status != StatusCode::OK {
             let msg = String::from_utf8_lossy(&reply.body);
-            return Err(format!("CrowdSec manual ban failed (HTTP {}): {msg}", reply.status));
+            return Err(format!(
+                "CrowdSec manual ban failed (HTTP {}): {msg}",
+                reply.status
+            ));
         }
 
         let alert_ids: Vec<String> = serde_json::from_slice(&reply.body).unwrap_or_default();
@@ -1226,7 +1255,11 @@ impl Plan {
             ("remove", "cidr") => {
                 parsed.whitelist.cidr.retain(|x| x.trim() != val);
             }
-            _ => return Err(format!("invalid action '{action}', expected 'add' or 'remove'")),
+            _ => {
+                return Err(format!(
+                    "invalid action '{action}', expected 'add' or 'remove'"
+                ));
+            }
         }
 
         let mut out = String::new();
@@ -2052,11 +2085,15 @@ mod tests {
         assert_eq!(status.cidr, vec!["10.0.0.0/8"]);
 
         // Test update_whitelist add ip
-        let status = plan.update_whitelist("add", "ip", "182.10.131.205").unwrap();
+        let status = plan
+            .update_whitelist("add", "ip", "182.10.131.205")
+            .unwrap();
         assert_eq!(status.ip, vec!["127.0.0.1", "182.10.131.205"]);
 
         // Test update_whitelist add cidr
-        let status = plan.update_whitelist("add", "cidr", "100.64.0.0/10").unwrap();
+        let status = plan
+            .update_whitelist("add", "cidr", "100.64.0.0/10")
+            .unwrap();
         assert_eq!(status.cidr, vec!["10.0.0.0/8", "100.64.0.0/10"]);
 
         // Test update_whitelist remove ip
@@ -2066,7 +2103,10 @@ mod tests {
         // Test invalid IP
         assert!(plan.update_whitelist("add", "ip", "invalid-ip").is_err());
         // Test invalid CIDR
-        assert!(plan.update_whitelist("add", "cidr", "10.0.0.0/300").is_err());
+        assert!(
+            plan.update_whitelist("add", "cidr", "10.0.0.0/300")
+                .is_err()
+        );
 
         let _ = std::fs::remove_file(file);
     }

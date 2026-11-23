@@ -871,7 +871,11 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 .crowdsec
                 .clone()
                 .ok_or_else(|| {
-                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                    Refusal::new(
+                        404,
+                        "not_configured",
+                        "CrowdSec is not configured in conduit",
+                    )
                 })?;
             let decisions = plan
                 .fetch_decisions(&query)
@@ -883,11 +887,14 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             authorize(m, session, Role::Viewer).await?;
             let stats = crate::exploits::category_stats();
             let events = crate::exploits::recent_events(100);
-            Ok(json_reply(200, &json!({
-                "active": true,
-                "stats": stats,
-                "events": events
-            })))
+            Ok(json_reply(
+                200,
+                &json!({
+                    "active": true,
+                    "stats": stats,
+                    "events": events
+                }),
+            ))
         }
         (["security", "unban"], &Method::POST) => {
             let id = authorize(m, session, Role::Admin).await?;
@@ -909,7 +916,11 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 .crowdsec
                 .clone()
                 .ok_or_else(|| {
-                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                    Refusal::new(
+                        404,
+                        "not_configured",
+                        "CrowdSec is not configured in conduit",
+                    )
                 })?;
             let deleted = plan
                 .unban_decision(&ip_target)
@@ -959,10 +970,18 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 .crowdsec
                 .clone()
                 .ok_or_else(|| {
-                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                    Refusal::new(
+                        404,
+                        "not_configured",
+                        "CrowdSec is not configured in conduit",
+                    )
                 })?;
             let alert_ids = plan
-                .ban_decision(&val_target, body.duration.as_deref(), body.reason.as_deref())
+                .ban_decision(
+                    &val_target,
+                    body.duration.as_deref(),
+                    body.reason.as_deref(),
+                )
                 .await
                 .map_err(|e| Refusal::new(502, "bad_gateway", e))?;
 
@@ -972,7 +991,9 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             let target = format!("target:{val_target}");
             let client_ip = ip.clone();
             let dur = body.duration.unwrap_or_else(|| "4h".into());
-            let rsn = body.reason.unwrap_or_else(|| "manual ban from conduit".into());
+            let rsn = body
+                .reason
+                .unwrap_or_else(|| "manual ban from conduit".into());
             let _ = blocking(move || {
                 lock(&c)
                     .audit(&Audit {
@@ -999,7 +1020,11 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 .crowdsec
                 .clone()
                 .ok_or_else(|| {
-                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                    Refusal::new(
+                        404,
+                        "not_configured",
+                        "CrowdSec is not configured in conduit",
+                    )
                 })?;
             let status = plan
                 .get_whitelist()
@@ -1024,7 +1049,11 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 .crowdsec
                 .clone()
                 .ok_or_else(|| {
-                    Refusal::new(404, "not_configured", "CrowdSec is not configured in conduit")
+                    Refusal::new(
+                        404,
+                        "not_configured",
+                        "CrowdSec is not configured in conduit",
+                    )
                 })?;
             let status = plan
                 .update_whitelist(&body.action, &body.kind, &body.value)
@@ -1061,7 +1090,10 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
             | ["auth", "oidc", "start" | "callback"]
             | ["metrics", "summary"]
             | ["audit", "actors"]
-            | ["security", "decisions" | "unban" | "ban" | "whitelist" | "threats"]
+            | [
+                "security",
+                "decisions" | "unban" | "ban" | "whitelist" | "threats",
+            ]
             | ["status"]
             | ["config"]
             | [
