@@ -34,7 +34,25 @@ export interface Schema {
 export type Op = { op: "set"; path: string; value: unknown } | { op: "remove"; path: string } | { op: "append"; path: string; value: unknown };
 
 export function itemPath(s: Section, id: string): string {
+  if (s.map) return /^[A-Za-z0-9_-]+$/.test(id) ? `${s.map}.${id}` : `${s.map}[${JSON.stringify(id)}]`;
   return s.item.replace("{id}", id);
+}
+
+export interface UpstreamTarget {
+  kind: "named" | "site" | "rule";
+  path: string;
+  value: unknown;
+  site_id: string | null;
+  removable: boolean;
+}
+
+/** URL shorthand represents a pool with one backend. Keep the raw value until edited. */
+export function poolValue(value: unknown): unknown {
+  return typeof value === "string" ? { backends: [value] } : value;
+}
+
+export function namedPoolNames(names: string[]): string[] {
+  return names.filter((name) => /^[A-Za-z0-9_.-]+$/.test(name));
 }
 
 /** `a.b` of a nested value. */
@@ -84,6 +102,18 @@ export function fromInput(f: Field, text: string): { value?: unknown; error?: st
       }
       return out.length ? { value: out } : { error: `${f.label} needs at least one backend` };
     }
+    case "upstream":
+      if (t.startsWith("{") || t.startsWith("[")) {
+        try {
+          const value: unknown = JSON.parse(t);
+          return value && typeof value === "object" && !Array.isArray(value)
+            ? { value }
+            : { error: `${f.label} must be a pool object, a pool name or a backend URL` };
+        } catch {
+          return { error: `${f.label} contains invalid JSON; use a pool object, a pool name or a backend URL` };
+        }
+      }
+      return { value: t };
     case "int":
       return /^\d+$/.test(t) ? { value: Number(t) } : { error: `${f.label} is a whole number` };
     case "bool":
@@ -118,7 +148,7 @@ export interface Plan {
  * The edits from `original` (the stored item, or null for a new one) to the form's inputs.
  * A new item in a map section needs `name`, its key.
  */
-export function plan(s: Section, original: unknown, inputs: Record<string, string>, name = ""): Plan {
+export function plan(s: Section, original: unknown, inputs: Record<string, string>, name = "", targetPath = ""): Plan {
   const errors: Record<string, string> = {};
   const values: Record<string, unknown> = {};
   for (const f of s.fields) {
@@ -132,12 +162,14 @@ export function plan(s: Section, original: unknown, inputs: Record<string, strin
     for (const f of s.fields) if (f.key in values) setIn(obj, f.key, values[f.key]);
     if (s.map) {
       if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return { ops: [], errors: { name: "Name: letters, digits, '.', '_' and '-'" } };
-      return { ops: [{ op: "set", path: `${s.map}.${name}`, value: obj }], errors };
+      return { ops: [{ op: "set", path: itemPath(s, name), value: obj }], errors };
     }
     return { ops: [{ op: "append", path: s.list ?? "", value: obj }], errors };
   }
+  const scalarPool = s.id === "upstream" && typeof original === "string";
+  if (scalarPool) original = poolValue(original);
   const id = s.map ? name : String(getIn(original, s.id === "certificate" ? "name" : "id") ?? "");
-  const base = itemPath(s, id);
+  const base = targetPath || itemPath(s, id);
   const ops: Op[] = [];
   for (const f of s.fields) {
     const before = getIn(original, f.key);
@@ -150,6 +182,11 @@ export function plan(s: Section, original: unknown, inputs: Record<string, strin
     } else {
       ops.push({ op: "set", path: `${base}.${f.key}`, value: after });
     }
+  }
+  if (scalarPool && ops.length) {
+    const obj: Record<string, unknown> = {};
+    for (const f of s.fields) if (f.key in values) setIn(obj, f.key, values[f.key]);
+    return { ops: [{ op: "set", path: base, value: obj }], errors };
   }
   return { ops, errors };
 }

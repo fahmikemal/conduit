@@ -10,7 +10,7 @@
   import { failure } from "../lib/actions";
   import { ApiError, get, newKey, send } from "../lib/api";
   import { parse } from "../lib/diff";
-  import { getIn, itemPath, plan, toInput, type Op, type Schema, type Section } from "../lib/form";
+  import { getIn, itemPath, namedPoolNames, plan, poolValue, toInput, type Op, type Schema, type Section, type UpstreamTarget } from "../lib/form";
   import { plural } from "../lib/format";
   import { config, status } from "../lib/live.svelte";
   import { href, navigate, route } from "../lib/router.svelte";
@@ -31,20 +31,41 @@
   let loading = $state(true);
   let inputs = $state<Record<string, string>>({});
   let name = $state(id);
+  let target = $state<UpstreamTarget | null>(null);
+  let loadedRevision = $state<number | null>(null);
+  let reloadRequired = $state(false);
 
   async function load(): Promise<void> {
     loading = true;
     loadError = null;
+    preview = null;
+    problem = null;
+    errors = {};
+    reloadRequired = false;
+    target = null;
+    original = null;
+    loadedRevision = null;
+    applyKey = "";
+    applyDoc = "";
     try {
       const schema = await get<Schema>("/api/v1/config/schema");
       const s = schema.sections.find((x) => x.id === sectionId);
       if (!s) throw new ApiError(404, "not_found", "No such kind of item");
       if (!creating) {
-        const v = await get<{ value: unknown }>(`/api/v1/config/value?path=${encodeURIComponent(itemPath(s, id))}`);
-        if (v.value === null) throw new ApiError(404, "not_found", `${s.title} ${id} is not in the configuration (it may come from a URL or have been removed)`);
-        original = v.value;
+        if (s.id === "upstream") {
+          const v = await get<{ revision: number; target: UpstreamTarget }>(`/api/v1/config/upstream?name=${encodeURIComponent(id)}`);
+          target = v.target;
+          original = target.value;
+          loadedRevision = v.revision;
+        } else {
+          const v = await get<{ revision: number; value: unknown }>(`/api/v1/config/value?path=${encodeURIComponent(itemPath(s, id))}`);
+          if (v.value === null) throw new ApiError(404, "not_found", `${s.title} ${id} is not in the configuration`);
+          original = v.value;
+          loadedRevision = v.revision;
+        }
       }
-      inputs = Object.fromEntries(s.fields.map((f) => [f.key, creating ? (f.key === "enabled" ? "" : "") : toInput(f, getIn(original, f.key))]));
+      const value = s.id === "upstream" ? poolValue(original) : original;
+      inputs = Object.fromEntries(s.fields.map((f) => [f.key, creating ? "" : toInput(f, getIn(value, f.key))]));
       section = s;
     } catch (e) {
       loadError = e instanceof ApiError ? e : new ApiError(0, "network", String(e));
@@ -52,10 +73,10 @@
       loading = false;
     }
   }
-  void load();
 
   const title = $derived(section ? (creating ? `New ${section.title.toLowerCase()}` : `${section.title} ${id}`) : "Edit");
-  const pools = $derived((st.data?.upstreams ?? []).map((p) => p.name));
+  const pools = $derived(namedPoolNames((st.data?.upstreams ?? []).map((p) => p.name)));
+  const strictTarget = $derived(target?.kind === "rule" || (!!target && typeof original === "string"));
   const certs = $derived((st.data?.certificates ?? []).map((x) => x.name));
 
   // Review and apply.
@@ -71,16 +92,27 @@
   function edited(): void {
     // Any change to the form makes the preview stale.
     preview = null;
-    problem = null;
+    if (!reloadRequired) problem = null;
+  }
+
+  function requireReload(): void {
+    reloadRequired = true;
+    preview = null;
+    problem = { title: "Configuration changed", detail: "Reload this upstream before editing again. Its owning site or rule may have changed; re-enter your changes after reloading." };
   }
 
   async function check(ops: Op[], retried = false): Promise<void> {
-    const base = c.data?.revision ?? (await get<{ revision: number }>("/api/v1/config")).revision;
     try {
+      const base = target && !retried ? loadedRevision : c.data?.revision ?? (await get<{ revision: number }>("/api/v1/config")).revision;
       const r = await send<{ base_revision: number; document: string; validation: Validation }>("POST", "/api/v1/config/patch", { base_revision: base, ops }, { timeoutMs: 60000 });
       preview = { ...r, ops };
     } catch (e) {
-      // Field edits carry over to a newer revision: read it and check again, once.
+      // Rule indexes can move, and replacing URL shorthand overwrites the whole pool.
+      // Both require a fresh target before editing a different revision.
+      if (e instanceof ApiError && e.code === "conflict" && strictTarget) {
+        requireReload();
+        return;
+      }
       if (e instanceof ApiError && e.code === "conflict" && !retried) {
         await c.refresh();
         return check(ops, true);
@@ -92,9 +124,9 @@
 
   async function reviewChanges(e?: SubmitEvent): Promise<void> {
     e?.preventDefault();
-    if (!section || busy) return;
+    if (!section || busy || reloadRequired) return;
     problem = null;
-    const p = plan(section, creating ? null : original, inputs, name.trim());
+    const p = plan(section, creating ? null : original, inputs, name.trim(), target?.path);
     errors = p.errors;
     if (Object.keys(p.errors).length) {
       queueMicrotask(() => document.querySelector<HTMLElement>("[aria-invalid='true']")?.focus());
@@ -110,10 +142,10 @@
   }
 
   async function removeItem(): Promise<void> {
-    if (!section) return;
+    if (!section || busy || reloadRequired || (target && !target.removable)) return;
     busy = true;
     problem = null;
-    await check([{ op: "remove", path: itemPath(section, id) }]);
+    await check([{ op: "remove", path: target?.path ?? itemPath(section, id) }]);
     busy = false;
   }
 
@@ -132,7 +164,7 @@
         toast("ok", `Applied as revision ${op.result_revision}`, `${title} · operation ${op.id}`);
         void c.refresh();
         void st.refresh();
-        const removed = preview.ops.some((o) => o.op === "remove" && section && o.path === itemPath(section, id));
+        const removed = preview.ops.some((o) => o.op === "remove" && section && o.path === (target?.path ?? itemPath(section, id)));
         navigate(href(back[section!.id], { [section!.id === "certificate" ? "cert" : section!.id === "site" ? "site" : "pool"]: removed ? undefined : name || id }));
         return;
       }
@@ -142,9 +174,12 @@
         problem = { title: "conduit did not answer", detail: "Apply again: the same request is recognised and never applied twice" };
       } else if (e instanceof ApiError && e.code === "conflict") {
         applyKey = "";
-        problem = { title: "Another change landed first", detail: "Review again: your fields are carried over to the newest revision" };
-        preview = null;
-        await c.refresh();
+        if (strictTarget) requireReload();
+        else {
+          problem = { title: "Another change landed first", detail: "Review again: your fields are carried over to the newest revision" };
+          preview = null;
+          await c.refresh();
+        }
       } else {
         applyKey = "";
         problem = { title: "The change was refused", detail: failure(e) };
@@ -153,6 +188,8 @@
       busy = false;
     }
   }
+
+  void load();
 
   const steps = ["Edit", "Review", "Apply"];
   const inputId = (k: string) => "f-" + k.replace(/\W/g, "-");
@@ -181,6 +218,9 @@
     <div class="cols wide">
       <section class="box" aria-labelledby="h-fields">
         <div class="box-h"><h2 id="h-fields">{s.title}</h2>{#if !creating}<span class="chip id">{id}</span>{/if}</div>
+        {#if target && target.kind !== "named"}
+          <div class="box-b small muted">This upstream belongs to site <span class="id">{target.site_id}</span>{target.kind === "rule" ? " in a proxy rule" : ""}. Changes update <span class="id wrap-any">{target.path}</span>. Remove the site or edit its rules to remove this upstream.</div>
+        {/if}
         <form class="box-b form" onsubmit={reviewChanges} oninput={edited} onchange={edited} novalidate>
           <div class="fields">
           {#if creating && s.map}
@@ -234,8 +274,8 @@
             <span class="xs muted">Not in this form: <span class="id">{s.elsewhere.join(", ")}</span>. They stay as written; change them in the <a href={href("configuration/edit")}>document editor</a>.</span>
           {/if}
           <div class="acts">
-            <button class="btn pri" type="submit" disabled={busy} aria-busy={busy && !preview}>{#if busy && !preview}<span class="spin" aria-hidden="true"></span>Checking{:else}Review changes{/if}</button>
-            {#if !creating && isAdmin()}
+            <button class="btn pri" type="submit" disabled={busy || reloadRequired} aria-busy={busy && !preview}>{#if busy && !preview}<span class="spin" aria-hidden="true"></span>Checking{:else}Review changes{/if}</button>
+            {#if !creating && isAdmin() && (!target || target.removable)}
               <Confirm label="Remove" confirm="Review removing {id}" run={removeItem} />
             {/if}
           </div>
@@ -247,6 +287,9 @@
         <div class="box-b">
           {#if problem}
             <div class="notice n-bad" role="alert"><div><span class="strong c-bad">{problem.title}</span>{#if problem.detail}<span class="small id wrap-any">{problem.detail}</span>{/if}</div></div>
+          {/if}
+          {#if reloadRequired}
+            <button class="btn" type="button" onclick={load} disabled={busy}>Reload upstream</button>
           {/if}
           {#if preview}
             <div class="chips">

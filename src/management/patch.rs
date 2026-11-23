@@ -30,33 +30,49 @@ pub fn parse_path(path: &str) -> Result<Vec<Seg>, String> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'[' {
-            let close = path[i..].find(']').ok_or_else(bad)? + i;
-            let inner = &path[i + 1..close];
-            if let Some((k, v)) = inner.split_once('=') {
-                if k.is_empty() || v.is_empty() {
+            if b.get(i + 1) == Some(&b'"') {
+                // JSON quoting keeps literal map keys (including dots and brackets) intact.
+                let mut strings =
+                    serde_json::Deserializer::from_str(&path[i + 1..]).into_iter::<String>();
+                let key = strings.next().ok_or_else(bad)?.map_err(|_| bad())?;
+                i += 1 + strings.byte_offset();
+                if b.get(i) != Some(&b']') {
                     return Err(bad());
                 }
-                out.push(Seg::Find(k.to_string(), v.to_string()));
-            } else {
-                out.push(Seg::Index(inner.parse().map_err(|_| bad())?));
-            }
-            i = close + 1;
-            if i < b.len() && b[i] == b'.' {
+                out.push(Seg::Key(key));
                 i += 1;
+            } else {
+                let close = path[i..].find(']').ok_or_else(bad)? + i;
+                let inner = &path[i + 1..close];
+                if let Some((k, v)) = inner.split_once('=') {
+                    if k.is_empty() || v.is_empty() {
+                        return Err(bad());
+                    }
+                    out.push(Seg::Find(k.to_string(), v.to_string()));
+                } else {
+                    out.push(Seg::Index(inner.parse().map_err(|_| bad())?));
+                }
+                i = close + 1;
             }
-            continue;
-        }
-        let end = path[i..].find(['.', '[']).map_or(b.len(), |e| e + i);
-        let key = &path[i..end];
-        if key.is_empty() {
-            return Err(bad());
-        }
-        out.push(Seg::Key(key.to_string()));
-        i = end;
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            if i == b.len() {
+        } else {
+            let end = path[i..].find(['.', '[', ']']).map_or(b.len(), |e| e + i);
+            let key = &path[i..end];
+            if key.is_empty() {
                 return Err(bad());
+            }
+            out.push(Seg::Key(key.to_string()));
+            i = end;
+        }
+        if i < b.len() {
+            match b[i] {
+                b'.' => {
+                    i += 1;
+                    if i == b.len() || matches!(b[i], b'.' | b'[' | b']') {
+                        return Err(bad());
+                    }
+                }
+                b'[' => {}
+                _ => return Err(bad()),
             }
         }
     }
@@ -71,10 +87,19 @@ pub fn path_string(segs: &[Seg]) -> String {
     for seg in segs {
         match seg {
             Seg::Key(k) => {
-                if !s.is_empty() {
-                    s.push('.');
+                if !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                {
+                    if !s.is_empty() {
+                        s.push('.');
+                    }
+                    s.push_str(k);
+                } else {
+                    s.push('[');
+                    s.push_str(&serde_json::to_string(k).expect("string is JSON"));
+                    s.push(']');
                 }
-                s.push_str(k);
             }
             Seg::Index(i) => s.push_str(&format!("[{i}]")),
             Seg::Find(k, v) => s.push_str(&format!("[{k}={v}]")),
@@ -734,6 +759,99 @@ pub fn get(text: &str, path: &str) -> Result<Value, String> {
     }
 }
 
+/// Locate the configuration that owns a runtime pool. Runtime-generated names are not
+/// keys in `upstreams`: site and rule pools live inside their owning site.
+/// Resolve against the same document/revision that supplies the editor's values.
+pub fn upstream_target(text: &str, name: &str) -> Result<Option<Value>, String> {
+    fn at<'a>(mut node: &'a Node, segs: &[Seg]) -> Result<Option<&'a Node>, String> {
+        for seg in segs {
+            let next = match (&node.kind, seg) {
+                (Kind::Alias, _) => return Err("This upstream uses a YAML alias; edit its anchor in the document editor".into()),
+                (Kind::Map(es), Seg::Key(k)) => es.iter().find(|e| &e.key == k).map(|e| &e.value),
+                (Kind::Seq(items), Seg::Index(i)) => items.get(*i),
+                (Kind::Seq(items), Seg::Find(k, v)) => items.iter().find(|n| {
+                    matches!(&n.kind, Kind::Map(es) if es.iter().any(|e| &e.key == k && matches!(&e.value.kind, Kind::Scalar { value, .. } if value == v)))
+                }),
+                _ => None,
+            };
+            let Some(next) = next else { return Ok(None) };
+            node = next;
+        }
+        Ok(Some(node))
+    }
+    fn has_alias(n: &Node) -> bool {
+        match &n.kind {
+            Kind::Alias => true,
+            Kind::Map(es) => es.iter().any(|e| has_alias(&e.value)),
+            Kind::Seq(items) => items.iter().any(has_alias),
+            _ => false,
+        }
+    }
+    let root = read(text)?;
+    let named = vec![Seg::Key("upstreams".into()), Seg::Key(name.into())];
+    let (kind, segs, site_id) = if at(&root, &named)?.is_some() {
+        ("named", named, None)
+    } else {
+        let Some(rest) = name.strip_prefix("site:") else {
+            return Ok(None);
+        };
+        let (site, rule) = rest
+            .split_once(':')
+            .map_or((rest, None), |(s, r)| (s, Some(r)));
+        if site.is_empty()
+            || !site
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            return Ok(None);
+        }
+        let mut segs = vec![
+            Seg::Key("sites".into()),
+            Seg::Find("id".into(), site.into()),
+        ];
+        let kind = if let Some(rule) = rule {
+            let Some((i, j)) = rule.strip_prefix("rule").and_then(|r| r.split_once('.')) else {
+                return Ok(None);
+            };
+            let index = |s: &str| s.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let (Some(i), Some(j)) = (index(i), index(j)) else {
+                return Ok(None);
+            };
+            segs.extend([
+                Seg::Key("plugins".into()),
+                Seg::Index(i),
+                Seg::Key("rules".into()),
+                Seg::Index(j),
+                Seg::Key("action".into()),
+                Seg::Key("proxy".into()),
+            ]);
+            "rule"
+        } else {
+            "site"
+        };
+        segs.push(Seg::Key("upstream".into()));
+        (kind, segs, Some(site))
+    };
+    let Some(node) = at(&root, &segs)? else {
+        return Ok(None);
+    };
+    if has_alias(node) {
+        return Err(
+            "This upstream uses a YAML alias; edit its anchor in the document editor".into(),
+        );
+    }
+    let value = json(node);
+    // A named reference does not create a site-owned runtime pool.
+    if !value.is_object() && !(kind != "named" && value.as_str().is_some_and(|s| s.contains("://")))
+    {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::json!({
+        "kind": kind, "path": path_string(&segs), "value": value,
+        "site_id": site_id, "removable": kind == "named"
+    })))
+}
+
 fn json(n: &Node) -> Value {
     match &n.kind {
         Kind::Scalar { value, plain: true } => match value.as_str() {
@@ -792,6 +910,108 @@ sites:
             path: path.into(),
             value,
         }
+    }
+
+    #[test]
+    fn literal_map_keys() {
+        for key in ["api.v1", "a]b", "quote\"slash\\", "", "日本語", "a=b"] {
+            let segs = vec![Seg::Key("upstreams".into()), Seg::Key(key.into())];
+            assert_eq!(parse_path(&path_string(&segs)).unwrap(), segs);
+        }
+        for bad in [
+            r#"a["x"#,
+            r#"a["x"]tail"#,
+            r#"a["x" ].b"#,
+            "a[0].",
+            "a[0]b",
+            "a]",
+        ] {
+            assert!(parse_path(bad).is_err(), "{bad}");
+        }
+        let doc = "# pools\nupstreams:\n  api.v1: { backends: [http://a:1], retries: 1 } # keep\n  api: { retries: 9 }\n";
+        let path = r#"upstreams["api.v1"].retries"#;
+        let edited = apply(doc, &[set(path, json!(2))]).unwrap();
+        assert_eq!(get(&edited, path).unwrap(), 2);
+        assert_eq!(get(&edited, "upstreams.api.retries").unwrap(), 9);
+        assert!(edited.contains("# keep"));
+        let removed = apply(
+            &edited,
+            &[Op::Remove {
+                path: r#"upstreams["api.v1"]"#.into(),
+            }],
+        )
+        .unwrap();
+        assert!(get(&removed, r#"upstreams["api.v1"]"#).unwrap().is_null());
+        assert_eq!(get(&removed, "upstreams.api.retries").unwrap(), 9);
+    }
+
+    #[test]
+    fn runtime_upstream_targets() {
+        let doc = r#"upstreams:
+  api.v1: { backends: [http://a:1] }
+sites:
+  - id: app.test
+    upstream: { backends: [http://b:2], health_check: { type: tcp } }
+    plugins:
+      - headers: {}
+      - rules:
+          - action:
+              proxy:
+                upstream: h2c://c:3
+  - id: url
+    upstream: https://d:443
+  - id: named
+    upstream: api.v1
+"#;
+        for (name, kind, path, removable) in [
+            ("api.v1", "named", r#"upstreams["api.v1"]"#, true),
+            (
+                "site:app.test",
+                "site",
+                "sites[id=app.test].upstream",
+                false,
+            ),
+            (
+                "site:app.test:rule2.1",
+                "rule",
+                "sites[id=app.test].plugins[1].rules[0].action.proxy.upstream",
+                false,
+            ),
+            ("site:url", "site", "sites[id=url].upstream", false),
+        ] {
+            let target = upstream_target(doc, name).unwrap().unwrap();
+            assert_eq!(target["kind"], kind);
+            assert_eq!(target["path"], path);
+            assert_eq!(target["removable"], removable);
+            assert_eq!(target["value"], get(doc, path).unwrap());
+        }
+        for name in [
+            "missing",
+            "site:missing",
+            "site:named",
+            "site:app.test:rule0.1",
+            "site:app.test:rule2.0",
+            "site:app.test:rule2.2",
+            "site:app.test:rule1.1",
+            "site:app.test:rule2.1.extra",
+            "site:app.test:other",
+            "site:bad[id]",
+        ] {
+            assert!(upstream_target(doc, name).unwrap().is_none(), "{name}");
+        }
+        // An alias must give an actionable error, never a misleading missing-pool response.
+        let alias = "upstreams:\n  base: &pool { backends: [http://a:1] }\nsites:\n  - id: app\n    upstream: *pool\n";
+        assert!(
+            upstream_target(alias, "site:app")
+                .unwrap_err()
+                .contains("anchor")
+        );
+        let nested_alias = "list: &b [http://a:1]\nupstreams:\n  api: { backends: *b }\n";
+        assert!(
+            upstream_target(nested_alias, "api")
+                .unwrap_err()
+                .contains("anchor")
+        );
     }
 
     #[test]

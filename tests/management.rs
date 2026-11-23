@@ -2663,6 +2663,127 @@ fn single_sign_on_outage_assurance_and_key_rotation() {
 // Structured edits: the forms' schema, field values, patches through the API and the CLI.
 
 #[test]
+fn structured_upstream_targets_patch_the_owning_configuration() {
+    let mut env = Env::new("upstream-target", "");
+    let sites = r#"  - id: app.test
+    hosts: [app.test]
+    upstream:
+      backends: [http://127.0.0.1:1]
+      health_check: { type: tcp, interval: 20s }
+    plugins:
+      - headers: { response: { set: { X-Test: kept } } }
+      - rules:
+          - match: { path: { prefix: /api } }
+            action:
+              proxy:
+                upstream: http://127.0.0.1:2
+  - id: url
+    hosts: [url.test]
+    upstream: http://127.0.0.1:3
+  - id: named
+    hosts: [named.test]
+    upstream: api.v1
+"#;
+    let document = format!(
+        "{}upstreams:\n  api.v1: {{ backends: [http://127.0.0.1:4] }}\n",
+        env.config("", sites)
+    );
+    std::fs::write(&env.cfg, &document).unwrap();
+    env.add_user("root", "admin", ADMIN_PW);
+    env.add_user("bob", "viewer", VIEWER_PW);
+    env.start();
+    let b = Browser::login(env.admin, "root", ADMIN_PW);
+    let viewer = Browser::login(env.admin, "bob", VIEWER_PW);
+    assert_eq!(
+        request(
+            env.admin,
+            "GET",
+            "/api/v1/config/upstream?name=api.v1",
+            &[],
+            None
+        )
+        .status,
+        401
+    );
+    assert_eq!(b.get("/api/v1/config/upstream").status, 400);
+    assert_eq!(
+        b.get("/api/v1/config/upstream?name=site%3Anamed").status,
+        404
+    );
+    assert_eq!(
+        b.get("/api/v1/config/upstream?name=site%3Aapp.test%3Arule0.1")
+            .status,
+        404
+    );
+    for (name, kind, expected, value) in [
+        (
+            "api.v1",
+            "named",
+            r#"upstreams["api.v1"]"#,
+            json!({"backends": ["http://127.0.0.1:14"]}),
+        ),
+        (
+            "site%3Aapp.test",
+            "site",
+            "sites[id=app.test].upstream",
+            json!({"backends": ["http://127.0.0.1:11"]}),
+        ),
+        (
+            "site%3Aapp.test%3Arule2.1",
+            "rule",
+            "sites[id=app.test].plugins[1].rules[0].action.proxy.upstream",
+            json!({"backends": ["http://127.0.0.1:12"]}),
+        ),
+        (
+            "site%3Aurl",
+            "site",
+            "sites[id=url].upstream",
+            json!({"backends": ["http://127.0.0.1:13"]}),
+        ),
+    ] {
+        let response = viewer.get(&format!("/api/v1/config/upstream?name={name}"));
+        assert_eq!(response.status, 200, "{:?}", response);
+        let target = response.json();
+        let rev = target["revision"].as_i64().unwrap();
+        assert_eq!(target["target"]["kind"], kind);
+        assert_eq!(target["target"]["path"], expected);
+        assert_eq!(target["target"]["removable"], kind == "named");
+        // Object pools receive field edits; URL shorthand is replaced as a complete pool.
+        let op = if target["target"]["value"].is_object() {
+            json!({"op": "set", "path": format!("{expected}.backends"), "value": value["backends"]})
+        } else {
+            json!({"op": "set", "path": expected, "value": value})
+        };
+        let preview = viewer.send(
+            "POST",
+            "/api/v1/config/patch",
+            &json!({"base_revision": rev, "ops": [op]}),
+            &[],
+        );
+        assert_eq!(preview.status, 200, "{:?}", preview);
+        let result = b.apply(
+            rev,
+            preview.json()["document"].as_str().unwrap(),
+            &format!("target-{kind}-{name}"),
+        );
+        assert_eq!(result.status, 200, "{:?}", result);
+        assert_eq!(result.json()["operation"]["state"], "active");
+        let file = env.file();
+        assert!(file.contains("health_check: { type: tcp, interval: 20s }"));
+        assert!(file.contains("X-Test: kept"));
+        assert!(file.contains(ops_hash()) && file.contains("upstream-secret-value"));
+        let stale = viewer.send(
+            "POST",
+            "/api/v1/config/patch",
+            &json!({"base_revision": rev, "ops": [op]}),
+            &[],
+        );
+        assert_eq!(stale.status, 409);
+        assert_eq!(env.file(), file);
+    }
+}
+
+#[test]
 fn structured_edits_keep_comments_unknown_keys_and_secrets() {
     let (env, b) = started("patch", "");
     env.add_user("bob", "viewer", VIEWER_PW);
