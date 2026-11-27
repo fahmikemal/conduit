@@ -1,0 +1,69 @@
+# The proxy itself: formatting, clippy with and without the default features, and the whole
+# default test suite (unit, end-to-end against the real binary, management integration).
+# The ignored tests (ACME, CrowdSec, slowloris, the H2 soak) need Docker or minutes and run by
+# hand; the console has its own workflow (console.yml).
+name: rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "fuzz/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "vendor/**"
+      - "scripts/prepare-vendor.sh"
+      - ".github/workflows/rust.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - name: Prepare vendored Pingora
+        run: bash scripts/prepare-vendor.sh
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: clippy (no default features)
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Prepare vendored Pingora
+        run: bash scripts/prepare-vendor.sh
+      - name: Tests
+        run: cargo test --locked --all-targets

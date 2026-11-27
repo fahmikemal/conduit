@@ -206,6 +206,10 @@ The end-to-end tests run the real binary. They cover reloads under load, certifi
 graceful upgrades with open WebSockets, upstream flapping, slow and malformed clients, file
 containment, cache variants, concurrent admission, HTTP/2 multiplexing and gRPC streams.
 
+GitHub Actions runs `rustfmt`, clippy (with and without the default features) and the default
+suite on every push to `main` and on pull requests (`.github/workflows/rust.yml`), and the
+console's build, browser flows and visual comparison (`.github/workflows/console.yml`).
+
 `mise run test` runs the default suite. ACME, CrowdSec, slowloris and the 120-second H2 soak
 are ignored by default and must be selected explicitly. For a native Cargo checkout, prepare
 the vendor patch first, including after resetting the submodule:
