@@ -28,6 +28,57 @@ fn chatty(record: &Record<'_>) -> bool {
             .is_some_and(|m| m.starts_with("no header compression dictionary loaded"))
 }
 
+/// Pingora logs every failed client TLS handshake as an error ("Downstream handshake error
+/// from ADDR: ..." and "Downstream handshake timeout"). On a public address most come from
+/// scanners and clients that give up, thousands an hour at times, and drown the errors that
+/// matter. They are counted by reason (conduit_tls_handshake_failures_total) and logged at
+/// debug instead. `None` for any other record.
+fn handshake_failure(record: &Record<'_>) -> Option<&'static str> {
+    if record.level() != Level::Error || record.target() != "pingora_core::services::listening" {
+        return None;
+    }
+    let msg = record.args().to_string();
+    if msg == "Downstream handshake timeout" {
+        return Some("timeout");
+    }
+    msg.starts_with("Downstream handshake error")
+        .then(|| handshake_reason(&msg))
+}
+
+/// The reason label for a handshake error, from OpenSSL's or the system's wording.
+fn handshake_reason(msg: &str) -> &'static str {
+    const CLOSED: [&str; 4] = [
+        "unexpected EOF",
+        "Connection reset by peer",
+        "Broken pipe",
+        "Connection closed",
+    ];
+    const NOT_TLS: [&str; 3] = [
+        ":http request:",
+        ":https proxy request:",
+        ":wrong version number:",
+    ];
+    const INCOMPATIBLE: [&str; 7] = [
+        ":no suitable signature algorithm:",
+        ":no shared cipher:",
+        ":unsupported protocol:",
+        ":version too low:",
+        ":unknown protocol:",
+        ":bad key share:",
+        ":no shared signature algorithms:",
+    ];
+    let has = |words: &[&str]| words.iter().any(|w| msg.contains(w));
+    if has(&NOT_TLS) {
+        "not_tls"
+    } else if has(&INCOMPATIBLE) {
+        "incompatible"
+    } else if has(&CLOSED) {
+        "closed"
+    } else {
+        "other"
+    }
+}
+
 struct Logger {
     level: LevelFilter,
 }
@@ -46,7 +97,13 @@ impl Log for Logger {
         if race {
             crate::metrics::UPSTREAM_REUSE_LOST.inc();
         }
-        if race || chatty(record) {
+        let handshake = handshake_failure(record);
+        if let Some(reason) = handshake {
+            crate::metrics::TLS_HANDSHAKE_FAILED
+                .with_label_values(&[reason])
+                .inc();
+        }
+        if race || handshake.is_some() || chatty(record) {
             if self.level < LevelFilter::Debug {
                 return;
             }
@@ -124,5 +181,101 @@ mod tests {
         };
         assert!(dict("pingora_cache::meta"));
         assert!(!dict("conduit::cache"));
+    }
+
+    #[test]
+    fn failed_handshakes_are_counted_by_reason() {
+        let check = |level, target, args: std::fmt::Arguments<'_>| {
+            handshake_failure(
+                &Record::builder()
+                    .level(level)
+                    .target(target)
+                    .args(args)
+                    .build(),
+            )
+        };
+        let l = "pingora_core::services::listening";
+        let from = |e: &str| {
+            format!(
+                "Downstream handshake error from 192.0.2.7:51234:  TLSHandshakeFailure context: TLS accept() failed: {e}"
+            )
+        };
+        // As they appear in production (OpenSSL 3 wording).
+        for (cause, reason) in [
+            ("unexpected EOF", "closed"),
+            ("Connection reset by peer (os error 104)", "closed"),
+            (
+                "error:0A000076:SSL routines:tls_choose_sigalg:no suitable signature algorithm:ssl/t1_lib.c:4686:",
+                "incompatible",
+            ),
+            (
+                "error:0A0000C1:SSL routines:tls_post_process_client_hello:no shared cipher:ssl/statem/statem_srvr.c:2509:",
+                "incompatible",
+            ),
+            (
+                "error:0A000102:SSL routines:tls_early_post_process_client_hello:unsupported protocol:ssl/statem/statem_srvr.c:1924:",
+                "incompatible",
+            ),
+            (
+                "error:0A00018C:SSL routines:tls_early_post_process_client_hello:version too low:ssl/statem/statem_srvr.c:1924:",
+                "incompatible",
+            ),
+            (
+                "error:0A00009C:SSL routines:tls_validate_record_header:http request:ssl/record/methods/tlsany_meth.c:68:",
+                "not_tls",
+            ),
+            (
+                "error:0A00009B:SSL routines:tls_validate_record_header:https proxy request:ssl/record/methods/tlsany_meth.c:71:",
+                "not_tls",
+            ),
+            (
+                "error:0A00010B:SSL routines:tls_validate_record_header:wrong version number:ssl/record/methods/tlsany_meth.c:77:",
+                "not_tls",
+            ),
+            ("something new", "other"),
+        ] {
+            assert_eq!(
+                check(Level::Error, l, format_args!("{}", from(cause))),
+                Some(reason),
+                "{cause}"
+            );
+        }
+        assert_eq!(
+            check(
+                Level::Error,
+                l,
+                format_args!("Downstream handshake error: unexpected EOF")
+            ),
+            Some("closed")
+        );
+        assert_eq!(
+            check(
+                Level::Error,
+                l,
+                format_args!("Downstream handshake timeout")
+            ),
+            Some("timeout")
+        );
+        // Anything else from that module, or the same words elsewhere, is left alone.
+        assert_eq!(
+            check(
+                Level::Error,
+                l,
+                format_args!("Accept() failed Too many open files")
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                Level::Error,
+                "conduit::tls",
+                format_args!("{}", from("unexpected EOF"))
+            ),
+            None
+        );
+        assert_eq!(
+            check(Level::Warn, l, format_args!("{}", from("unexpected EOF"))),
+            None
+        );
     }
 }

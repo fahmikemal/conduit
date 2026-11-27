@@ -217,6 +217,13 @@ lazy!(UPSTREAM_REUSE_LOST: IntCounter = register_int_counter!(
     "Idle upstream connections Pingora could not hand over to a request because its idle \
      watcher on another thread had not let go yet; a new connection was opened instead"
 ));
+lazy!(TLS_HANDSHAKE_FAILED: IntCounterVec = register_int_counter_vec!(
+    "conduit_tls_handshake_failures_total",
+    "Client TLS handshakes that failed, by reason: closed (the client left or reset), \
+     incompatible (no protocol version, cipher or signature algorithm in common), not_tls \
+     (plain HTTP or another protocol on a TLS port), timeout, other",
+    &["reason"]
+));
 lazy!(BUILD_INFO: IntGaugeVec = register_int_gauge_vec!(
     "conduit_build_info",
     "Always 1; the version label tells which build runs",

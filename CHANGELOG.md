@@ -13,6 +13,12 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   an ERROR line in the journal. Seen in production with banned scanners that reset the
   connection; they inflated the 5xx count.
 
+### Changed
+- A failed client TLS handshake is no longer an ERROR line in the journal (thousands an
+  hour from scanners on a public address); it is counted in
+  `conduit_tls_handshake_failures_total{reason}` (`closed`, `incompatible`, `not_tls`,
+  `timeout`, `other`) and logged at debug.
+
 ## 0.2.0 (27 November 2026)
 
 ### Management and web console

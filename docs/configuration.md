@@ -2243,6 +2243,7 @@ Metrics:
 | `conduit_cache_requests_total` | `site`, `result` | as the log's `cache` field |
 | `conduit_cache_size_bytes`, `conduit_cache_objects`, `conduit_cache_evicted_objects` | | |
 | `conduit_tls_certificate_expiry_timestamp_seconds` | `name` | |
+| `conduit_tls_handshake_failures_total` | `reason` | client TLS handshakes that failed: `closed` (the client left or reset), `incompatible` (no protocol version, cipher or signature algorithm in common), `not_tls` (plain HTTP or another protocol on a TLS port), `timeout`, `other`. Logged at debug only: on a public address they come mostly from scanners, in thousands an hour, and would hide the errors that matter |
 | `conduit_acme_orders_total` | `result` | |
 | `conduit_config_reloads_total` | `result` | `success`, `failure` |
 | `conduit_config_last_reload_success_timestamp_seconds` | | |

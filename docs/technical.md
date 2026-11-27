@@ -344,7 +344,8 @@ bouncer
   (`conduit_cache_requests_total{result=hit|stale|revalidated|miss|uncacheable|bypass}`), cache
   contents (`conduit_cache_objects`, `conduit_cache_size_bytes`, `conduit_cache_evicted_objects`),
   idle upstream connections that could not be reused (`conduit_upstream_reuse_lost_total`, see
-  [Threads and runtime](#threads-and-runtime)), dropped log lines, and process metrics
+  [Threads and runtime](#threads-and-runtime)), failed client TLS handshakes by reason
+  (`conduit_tls_handshake_failures_total`, logged at debug only), dropped log lines, and process metrics
   (`process_*`, CPU, RSS, file descriptors of the running process).
 - `/status` JSON: config, time and error of the last reload, sites (upstream, `files` root,
   cache, plugins, mTLS mode), pools and the state of each backend, certificates, ACME per site,
@@ -1113,7 +1114,7 @@ are implemented: see the [management guide](management.md), its
   in production since 22 November.
 - **Open:** a 24-hour soak host again (the last 24-hour result is `a0e31c4`; production has
   since run one process for 84 hours, see [the production observation](audit/PRODUCTION_OBSERVATION_20261127.md)),
-  failed TLS handshakes logged at ERROR, Safari and a screen-reader pass for the console, request buffering (not in
+  Safari and a screen-reader pass for the console, request buffering (not in
   Pingora 0.9.1; upstream has it unreleased as `early_body_buffer`).
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,
   CrowdSec captcha, DNS-01. CrowdSec and AppSec are not developed

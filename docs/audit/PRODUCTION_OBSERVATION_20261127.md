@@ -98,8 +98,13 @@ From its installation (26 November 18:24 UTC) to 27 November 15:28 UTC, about 21
    that period were answered by the upstreams themselves (503, 500, 502, 501).
 2. **Failed TLS handshakes are logged at ERROR.** About 8,700 in 21 hours, from scanners and
    clients with no matching certificate, in bursts (over 4,000 in one hour). They are not
-   faults of conduit, but at that level they hide real errors in the journal. Open: log them
-   at a lower level and count them in a metric instead.
+   faults of conduit, but at that level they hide real errors in the journal. Changed: they
+   are counted in `conduit_tls_handshake_failures_total{reason}` (closed, incompatible,
+   not_tls, timeout, other) and logged at debug; checked against a local TLS listener with
+   plain HTTP, an RSA-only client against an ECDSA certificate and handshakes cut short
+   (3, 2 and 4 counted, no ERROR line). Of the 8,836 on the gateway, 46 % were clients
+   closing mid-handshake, 45 % had no signature algorithm, cipher or version in common, 8 %
+   were not TLS.
 
 ## Limits
 
