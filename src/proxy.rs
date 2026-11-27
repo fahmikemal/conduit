@@ -818,6 +818,21 @@ fn decorate(resp: &mut ResponseHeader, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// A local answer (a refusal, a redirect, a file) that the client hung up on while it was
+/// written: Pingora reports the failed write without saying whose it was, so it would be
+/// logged as a 500, counted as a server error and written to the journal as an ERROR. It is
+/// the client's doing; marked as such it is logged as 499 (or the status already sent).
+fn client_gone(mut e: Box<Error>) -> Box<Error> {
+    if matches!(
+        e.etype(),
+        ErrorType::WriteError | ErrorType::ConnectionClosed
+    ) && matches!(e.esource(), ErrorSource::Unset | ErrorSource::Internal)
+    {
+        e.as_down();
+    }
+    e
+}
+
 async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Result<()> {
     if local.status == 444 {
         // nginx's 444: no answer at all. HTTP/1 closes the connection; HTTP/2 resets the
@@ -1089,13 +1104,13 @@ impl ProxyHttp for Conduit {
         };
         if let Some(local) = local {
             ctx.blocked_by = local.blocked_by;
-            respond(session, local, ctx).await?;
+            respond(session, local, ctx).await.map_err(client_gone)?;
             return Ok(true);
         }
         match next {
             Next::Proxy => {}
             Next::Answer(local) => {
-                respond(session, local, ctx).await?;
+                respond(session, local, ctx).await.map_err(client_gone)?;
                 return Ok(true);
             }
             Next::Files(lookup) => {
@@ -1103,13 +1118,15 @@ impl ProxyHttp for Conduit {
                 let files = site.files.as_ref().expect("site serves files");
                 match files.lookup(lookup).await {
                     Found::File(f) => {
-                        files::send(session, f, |r| decorate(r, ctx), site.compression).await?;
+                        files::send(session, f, |r| decorate(r, ctx), site.compression)
+                            .await
+                            .map_err(client_gone)?;
                         return Ok(true);
                     }
                     Found::Missing if files.pass_thru => {}
                     found => {
                         let local = found.into_local().unwrap_or_else(|| Local::status(404));
-                        respond(session, local, ctx).await?;
+                        respond(session, local, ctx).await.map_err(client_gone)?;
                         return Ok(true);
                     }
                 }
@@ -1775,6 +1792,23 @@ mod tests {
         assert_ne!(there, here);
         // 0 is HttpPeer's default group, used by peers built elsewhere (health checks).
         assert_ne!(here, 0);
+    }
+
+    #[test]
+    fn a_client_hanging_up_on_a_local_answer_is_its_own_doing() {
+        // As Pingora reports a failed write to the client: no source.
+        for t in [ErrorType::WriteError, ErrorType::ConnectionClosed] {
+            let e = client_gone(Error::explain(t.clone(), "flushing body"));
+            assert_eq!(*e.esource(), ErrorSource::Downstream, "{t:?}");
+        }
+        let e = client_gone(Error::explain(ErrorType::WriteError, "x").into_in());
+        assert_eq!(*e.esource(), ErrorSource::Downstream);
+        // Anything else keeps what it was: a file that cannot be read is our fault, and an
+        // upstream failure stays the upstream's.
+        let e = client_gone(Error::explain(ErrorType::InternalError, "reading file"));
+        assert_eq!(*e.esource(), ErrorSource::Unset);
+        let e = client_gone(Error::explain(ErrorType::WriteError, "x").into_up());
+        assert_eq!(*e.esource(), ErrorSource::Upstream);
     }
 
     fn req(method: &str, target: &str, headers: &[(&str, &str)]) -> RequestHeader {

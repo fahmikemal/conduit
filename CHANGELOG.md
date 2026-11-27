@@ -5,6 +5,14 @@ change the configuration. Details of each change are in the
 [configuration reference](docs/configuration.md), the [management guide](docs/management.md)
 and the validation records in [docs/audit/](docs/audit/README.md).
 
+## Unreleased
+
+### Fixed
+- A client that hangs up while conduit writes a local answer (a block page, a redirect, a
+  file) is logged as its own doing: 499, or the status already sent, instead of a 500 and
+  an ERROR line in the journal. Seen in production with banned scanners that reset the
+  connection; they inflated the 5xx count.
+
 ## 0.2.0 (27 November 2026)
 
 ### Management and web console
