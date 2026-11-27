@@ -22,3 +22,10 @@ docs/audit/fix-stability/
 docs/audit/*_snapshot.rs
 docs/audit/recheck_fallback.rs
 docs/audit/recheck_native.rs
+# Screenshots kept as evidence next to validation records, and the console's favicon:
+# images with nothing to extract.
+docs/audit/**/*.png
+console/public/*.svg
+# Local, never committed: design drafts and assistant output.
+block-page-minimal/
+Claude outputs/
