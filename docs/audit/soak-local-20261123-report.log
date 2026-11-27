@@ -1,0 +1,82 @@
+Run: Mon Nov 23 06:21:38 2026 → Mon Nov 23 06:29:03 2026 (0.1 h)
+   start target_seconds=420 pid=41 hours=24 upgrade_at=1,3 retention=10 sha256=0d69c60e1b5156aa
+Events: access 9, certificate 5, end 1, flap 54, reload 60, start 1, upgrade 2
+   upgrade old=41 new=1971 served_by=1971 old_gone=yes quit=1795414997 exit_s=15.1
+   upgrade old=1971 new=5322 served_by=5322 old_gone=yes quit=1795415178 exit_s=15.1
+
+Samples: 15 (dead process seen in 0)
+hour         rss_kb            fds        threads upstream_conns       ws_conns   client_conns      time_wait  cpu%
+   0          56692            220             17             15             40            108           1940   17.5  (partial)
+Per process:
+  pid 41: 1.5 min, RSS 26.4 MB at 0 min, 55.5 MB at the end, peak 55.6 MB, trend unavailable (<2 samples after 15 min); fds 64–223
+  pid 1971: 2.5 min, RSS 51.0 MB at 0 min, 57.2 MB at the end, peak 57.2 MB, trend unavailable (<2 samples after 15 min); fds 216–224
+  pid 5322: 1.5 min, RSS 56.0 MB at 0 min, 55.4 MB at the end, peak 56.5 MB, trend unavailable (<2 samples after 15 min); fds 157–223
+max RSS 57.2 MB, max fds 224
+access log lines dropped: 0, idle upstream reuse lost: 0
+
+Load (oha):
+  big          7,896 requests,      0 failed (0.0000%), p99 median 4.36 ms, worst 11.30 ms
+  churn       11,816 requests,      0 failed (0.0000%), p99 median 2.16 ms, worst 8.12 ms
+  h1          98,056 requests,      0 failed (0.0000%), p99 median 2.53 ms, worst 4.26 ms
+  h2          58,856 requests,     24 failed (0.0408%), p99 median 2.99 ms, worst 5.30 ms
+         plus 634 cancelled by oha at the end of its windows
+  h2c         58,856 requests,      0 failed (0.0000%), p99 median 2.67 ms, worst 4.29 ms
+  h2tls       58,856 requests,      1 failed (0.0017%), p99 median 2.91 ms, worst 4.91 ms
+  post        19,656 requests,      5 failed (0.0254%), p99 median 0.85 ms, worst 3.83 ms
+  tls         58,856 requests,      0 failed (0.0000%), p99 median 2.55 ms, worst 4.83 ms
+  total 372,848 requests
+
+Failed requests by the disruption in their window:
+  h2     flap+upgrade       24  {'operation was canceled': 24}
+  h2tls  flap+upgrade        1  {'operation was canceled': 1}
+  post   flap                2  {'502': 2}
+  post   flap+upgrade        3  {'502': 3}
+Windows with failures and no disruption: 0
+
+WebSocket: 16,720 echoes on long-lived connections, 80 errors (80 reconnects); short-lived 837 ok, 0 failed
+  WebSocket errors outside an upgrade (SIGQUIT until 30 s after the old process left): 0
+
+Access log: 373,832 lines over all rotations
+  89 with an error or a 4xx/5xx status (cause, site, status, error):
+       80 flap+upgrade   ws     101  Cancelled
+        3 flap           web    502  WriteError
+        2 flap+upgrade   web    502  WriteError
+        2 flap+upgrade   grpctls 200  ReadError
+        2 flap+upgrade   grpc   200  ReadError
+
+conduit log: {'INFO': 339, 'WARN': 464, 'ERROR': 7}; panics: 0
+       74 WARN pingora_proxy: Fail to proxy: Upstream ReadError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP cause:
+       70 WARN pingora_proxy: Fail to proxy: Upstream ConnectRefused context: Fail to connect to addr: 127.0.0.1:9002, s
+       59 WARN conduit::upstream: pool h2c: backend 127.0.0.1:9003 failed its health checks
+
+       59 WARN pingora_load_balancing: Backend { addr: Inet(127.0.0.1:9003), weight: 1, ext: {} } becomes unhealthy,  un
+       59 WARN conduit::upstream: pool h2tls: backend 127.0.0.1:9443 failed its health checks
+
+       59 WARN pingora_load_balancing: Backend { addr: Inet(127.0.0.1:9443), weight: 1, ext: {} } becomes unhealthy,  un
+       27 WARN conduit::upstream: pool web: backend 127.0.0.1:9002 failed its health checks
+
+       27 WARN pingora_load_balancing: Backend { addr: Inet(127.0.0.1:9002), weight: 1, ext: {} } becomes unhealthy,  Co
+       25 WARN conduit::upstream: pool web: backend 127.0.0.1:9002 ejected for 10s after 3 consecutive errors
+
+        5 WARN pingora_proxy::proxy_h1: send error, draining read buf: Upstream WriteError context: while writing body c
+        5 ERROR pingora_proxy: Fail to proxy: Upstream WriteError context: Peer: addr: 127.0.0.1:9002, scheme: HTTP caus
+        2 ERROR pingora_core::server::transfer_fd: No incoming socket transfer, sleep 1s and try again
+
+
+gRPC: {'bytes': 22659072, 'completed': True, 'connections': 6, 'early_responses': 16, 'errors': 4, 'large_messages': 10, 'messages': 1658, 'rpcs': 16, 'sampled_at': 1795415317.0721788, 'status_7': 0}
+gRPC unexpected errors outside allowed shutdown failures: 0
+Protocol probes: 15, unexpected failures 0, certificate fingerprints 6
+
+Management changes: 60; api active 15, cli active 15, file recorded 15, rollback active 15
+  seconds until running: median 0.03, worst 0.23
+  database after the run: 92 KiB, WAL 2941 KiB, integrity ok
+  operations by kind and state: [['apply', 'active', 30], ['rollback', 'active', 15]]
+  revisions 61 (30 keep their YAML), by source [['api', 15], ['cli', 15], ['external', 15], ['rollback', 15], ['startup', 1]]
+  audit records: 64; sessions: 1
+  retention 10; samples over the bound: 0 []; max database 92 KiB, max WAL 2937 KiB; samples without a database reading: 0
+  hour   db_kb  wal_kb  revisions  kept   audit  sessions
+     0      92    2937         61    30      64         1
+  console polling: 195 answered, 0 failed (0 outside an upgrade), 1 sign-ins, 0 ended sessions; {'asset 200': 4, 'audit 200': 7, 'config 200': 42, 'console 200': 2, 'logins': 1, 'revisions 200': 7, 'session 200': 7, 'status 200': 84, 'summary 200': 42}
+  file edits 15, external revisions 15
+
+Strict checks: {'end marker': True, 'no abort': True, 'no panic/dead process': True, 'log dropped/reuse lost counters': True, 'all eight load streams': True, 'readable load results': True, 'load failures attributed to disruptions': True, 'WebSocket behavior': True, 'gRPC completed and framed replies verified': True, 'gRPC failures restricted to upgrade shutdown': True, 'gRPC origin protocol integrity': True, 'HTTP2 protocol probes': True, 'certificate rotation observed': True, 'every change applied': True, 'every operation active': True, 'every file edit recorded': True, 'management storage bounded': True, 'console polling': True}

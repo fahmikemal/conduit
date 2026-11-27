@@ -95,7 +95,9 @@ Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fm
 
 Release `8d3444b8` (PGO, default and console, built from `3614292` with a clean tree) passed
 the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 16 November
-04:23 WIB. The harness's WebSocket and gRPC clients now land in the stream metrics; its
+04:23 WIB. Krynox was retired before that run was read back, so it has no result; later
+releases carry these changes and passed the local runs in
+[SOAK_LOCAL_20261127.md](SOAK_LOCAL_20261127.md). The harness's WebSocket and gRPC clients now land in the stream metrics; its
 checks do not read them.
 
 ## Not covered

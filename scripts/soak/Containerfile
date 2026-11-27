@@ -1,0 +1,9 @@
+# The host soak.sh expects, as a container: nginx with `http2` (1.25.1+), Python 3.12+,
+# OpenSSL, nftables and sudo for nft only. Build: podman build -t conduit-soak-host:trixie -f
+# scripts/soak/Containerfile scripts/soak
+FROM docker.io/library/debian:trixie
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      nginx nftables sudo openssl python3 procps iproute2 curl ca-certificates gawk coreutils gzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -s /bin/bash soak \
+    && echo 'soak ALL=(root) NOPASSWD: /usr/sbin/nft' > /etc/sudoers.d/soak && chmod 0440 /etc/sudoers.d/soak

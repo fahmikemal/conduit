@@ -1,6 +1,7 @@
 # Audit dan validasi Conduit
 
-Diperbarui 10 November 2026 untuk implementasi commit `03cae2b`.
+Diperbarui 27 November 2026 (release `c692f473`); bagian "Status saat ini" di bawah tetap
+mencatat putaran audit 10 November untuk commit `03cae2b`.
 [README proyek](../../README.md), [referensi konfigurasi](../configuration.md) dan
 [dokumentasi teknis](../technical.md) menjelaskan penggunaan saat ini.
 
@@ -28,7 +29,8 @@ Pingora yang diuji. Putaran pembaruan Markdown tidak mengubah implementasi aplik
 
 | Dokumen | Cakupan |
 |---|---|
-| [OBSERVABILITY_VALIDATION.md](OBSERVABILITY_VALIDATION.md) | Lima temuan dari pemakaian console di produksi, semuanya benar dan diperbaiki: WebSocket/SSE keluar dari histogram latency (metrik `conduit_streams_*` sendiri) dan dari in flight, p99 di atas 60 s tampil "> 60 s", `no-transform` di halaman blokir dan halaman status (Email Obfuscation Cloudflare), backend tanpa health check tampil "Not checked" (`checked` di `/status`). Test unit/e2e/console, 13 mutation check. Release `8d3444b8` lulus smoke 18/18; soak 24 jam sejak 16 November 04:23 WIB. |
+| [SOAK_LOCAL_20261127.md](SOAK_LOCAL_20261127.md) | Krynox sudah tidak ada sejak 23 November; soak 24 jam `8d3444b8` tidak pernah dibaca hasilnya dan **bukan hasil**. Kini release lulus soak tujuh menit dengan harness yang sama di mesin build, dalam container ([`scripts/soak/local.sh`](../../scripts/soak/local.sh)), sebelum naik ke gateway produksi. `0d69c60e` (`5da4b90`) dan `c692f473` (halaman Security: rate limit `mode`/`block_for`, plugin `bots`) masing-masing 372.848 request, 0 kegagalan di luar gangguan, 18 dari 18 check lulus. Harness tidak menguji plugin. |
+| [OBSERVABILITY_VALIDATION.md](OBSERVABILITY_VALIDATION.md) | Lima temuan dari pemakaian console di produksi, semuanya benar dan diperbaiki: WebSocket/SSE keluar dari histogram latency (metrik `conduit_streams_*` sendiri) dan dari in flight, p99 di atas 60 s tampil "> 60 s", `no-transform` di halaman blokir dan halaman status (Email Obfuscation Cloudflare), backend tanpa health check tampil "Not checked" (`checked` di `/status`). Test unit/e2e/console, 13 mutation check. Release `8d3444b8` lulus smoke 18/18; soak 24 jam-nya dimulai 16 November 04:23 WIB tetapi hasilnya tidak pernah terbaca (Krynox mati), jadi bukan hasil. |
 | [SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md) | Soak 24 jam Krynox dari release `df9ed56` (`201c84a8`: nginx parity, `resolve_interval`, halaman blokir desain minimal): 82.069.304 request, 70 kegagalan semuanya di jendela gangguan (0 di luar), peak RSS 65,9 MiB, proses terakhir +0,07 MiB/jam, 18 dari 18 check lulus. Harness tidak menguji fitur-fitur baru itu sendiri. |
 | [BLOCK_PAGE_VALIDATION.md](BLOCK_PAGE_VALIDATION.md) | Halaman blokir untuk klien yang ditolak (403 plugin keamanan, 429/503 limit): alasan, URL, waktu, request ID, kontak, Indonesia/Inggris, JSON untuk API, template sendiri; tanpa nama produk/aturan, semua di-escape, CSP tanpa script. Test unit/e2e, 12 mutation check, screenshot terang/gelap dan desktop/HP. Desain minimal (`docs/design/block-page/`). Release `201c84a8` lulus smoke 18/18; soak 24 jam lulus 18/18 ([SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md)). |
 | [RESOLVE_INTERVAL_VALIDATION.md](RESOLVE_INTERVAL_VALIDATION.md) | Resolusi ulang DNS backend per pool (`resolve_interval`) dan `resolver` stub opsional: Pingora belum punya DNS discovery, desain, test unit/e2e, 10 mutation check, uji nyata podman aardvark-dns (container dibuat ulang dengan IP baru, 1 request gagal di jeda, IP baru dilayani 1,7 detik sesudah start). Release `69c7514e` lulus smoke 18/18; soak-nya diganti release `535c0b51` (memuat perubahan ini), smoke 18/18, soak sejak 14 November 23:01 WIB. |

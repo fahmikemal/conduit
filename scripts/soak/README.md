@@ -32,6 +32,26 @@ scripts/soak/deploy.sh HOST 24
 uses self-signed, disposable fixture certificates; verification is disabled only for those
 loopback fixture connections. Do not reuse those TLS settings as production configuration.
 
+## Run it on this machine
+
+`scripts/soak/local.sh` runs the same harness here, in a podman container built from
+[`Containerfile`](Containerfile) (Debian trixie: nginx 1.26, Python 3.13, nftables, sudo for
+`nft` only). The container has its own network namespace, so the fixture ports and the
+`inet soak` table never touch the machine's. It needs rootless podman and `NET_ADMIN` in the
+container, nothing else. The run directory must be new and an absolute path:
+
+```sh
+podman build -t conduit-soak-host:trixie -f scripts/soak/Containerfile scripts/soak
+SOAK_SCALE=40 SOAK_SECONDS=420 SOAK_UPGRADE_AT='1 3' \
+OHA_BIN=/absolute/path/to/oha SOAK_PYTHON_LIB="$PWD/local/soak-python" \
+scripts/soak/local.sh "$PWD/local/soak-$(date +%Y%m%d-%H%M)"
+```
+
+`SOAK_BIN` defaults to `dist/conduit`. The results are in `RUNDIR/out` (`report.txt`,
+`checks.json`), as on a host. Since the 24-hour host (Krynox) was retired on 23 November
+2026, a release passes this seven-minute run before it goes to production; there is no
+24-hour run any more. Records: [`docs/audit/SOAK_LOCAL_20261127.md`](../../docs/audit/SOAK_LOCAL_20261127.md).
+
 ## Smoke before the full run
 
 Use the same binaries/dependencies with the following settings for a seven-minute smoke:
