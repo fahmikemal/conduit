@@ -15,10 +15,12 @@ validation described below. Routing, auth, ACME, CrowdSec, static files, respons
 WebSocket upgrades, per-path proxy routing and streaming body replacement remain supported.
 Configuration and API details can change before 1.0.
 
-Implementation reference: `03cae2b`, 10 November 2026. The completed HTTP/2 upstream work
-and audit fixes are summarized in [current local validation](#current-local-validation).
+Since then: management, the web console and OIDC (milestones 4–6, 11–12 November), network
+features, nginx parity, `resolve_interval`, the block page, observability fixes and the
+console's Security page with `bots` and log-only/penalty rate limits; see
+[since 10 November](#since-10-november). Release `c692f473` (27 November) runs in production.
 The older phase, fuzzing, parity and 24-hour soak results below retain their original build
-scope. They do not validate the separate Krynox run or imply this revision was deployed.
+scope.
 
 ## Features
 
@@ -510,9 +512,34 @@ RSS targets above, and phase 1 was closed. The reasons:
 
 That fast path stays open as optional work in case parity with nginx is ever needed.
 
+## Since 10 November
+
+Each change has its own validation record in the [audit index](audit/README.md): tests,
+mutation checks and, where it applies, interop and gateway evidence.
+
+| Change | Record |
+|---|---|
+| Management foundation (milestone 4) | [MANAGEMENT_M4_VALIDATION.md](audit/MANAGEMENT_M4_VALIDATION.md) |
+| Web console, OIDC, structured editing (milestones 5–6) | [web-console.md](design/web-console.md#implementation-status) |
+| Management behind a reverse proxy, admin mTLS and HSTS, audit export | [ENTERPRISE_P1_P3_VALIDATION.md](audit/ENTERPRISE_P1_P3_VALIDATION.md) |
+| PROXY protocol, upstream mTLS, h2c, TCP keepalive, CrowdSec connection drops | [ENTERPRISE_NETWORK_VALIDATION.md](audit/ENTERPRISE_NETWORK_VALIDATION.md) |
+| SSE under compression, `forwarded_for`, `client_header_timeout`, 444 | [NGINX_PARITY_VALIDATION.md](audit/NGINX_PARITY_VALIDATION.md) |
+| `resolve_interval` and the stub `resolver` | [RESOLVE_INTERVAL_VALIDATION.md](audit/RESOLVE_INTERVAL_VALIDATION.md) |
+| Block page | [BLOCK_PAGE_VALIDATION.md](audit/BLOCK_PAGE_VALIDATION.md) |
+| Streams out of p99 and in flight, `no-transform`, unchecked backends | [OBSERVABILITY_VALIDATION.md](audit/OBSERVABILITY_VALIDATION.md) |
+| 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`6aa3fc8`](audit/SOAK_RELEASE_20261113.md), [`df9ed56`](audit/SOAK_RELEASE_20261115.md) |
+| Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
+
+On 27 November the source passed 231 unit tests (2 measurements ignored), 45 end-to-end
+tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
+integration tests; clippy `-D warnings` and rustfmt clean. The console passes `bun test`
+(69), `svelte-check` with no warnings, its browser flows and the screen captures (axe-core,
+CSP, overflow). The 24-hour soak host was retired on 23 November; releases now pass the
+seven-minute run of the same harness locally ([`scripts/soak/local.sh`](../scripts/soak/local.sh)).
+
 ## Current local validation
 
-The final implementation in `03cae2b` passed **111 application unit tests and 34 E2E tests**:
+This section records the 10 November round. The final implementation in `03cae2b` passed **111 application unit tests and 34 E2E tests**:
 109 default unit tests plus two explicit measurement tests; 30 default E2E tests plus ACME,
 CrowdSec, slowloris and HTTP/2 soak run explicitly. The HTTP/2 cases cover h2c, TLS ALPN,
 strict fallback refusal, concurrent streams, stream-limit reloads, health probes, cache,
@@ -1028,9 +1055,9 @@ headless by default, an optional Hallmark-designed UI, SQLite-backed management 
 local authentication and generic OIDC (including tested Authentik/ZITADEL integrations),
 and one revision-controlled change coordinator for UI/API/CLI and YAML imports. It specifies
 conflict rejection, durable apply/recovery, audit, and E2E/stability/performance release gates.
-Milestone 4 (the management foundation) is implemented: see the
-[management guide](management.md) and its [design](design/management-foundation.md).
-Milestones 5–6 (OIDC, the Web UI) remain planned requirements.
+Milestones 4–6 (the management foundation, the web console, OIDC and structured editing)
+are implemented: see the [management guide](management.md), its
+[design](design/management-foundation.md) and the [console record](design/web-console.md).
 
 - **Phase 1 (done 2026-11-08):** the HTTP/1.1 and HTTPS throughput target was changed to ≥0.75×
   tuned nginx or CPU per request ≤1.4×. Ten Pingora patches (three rounds and stage A) plus the new
@@ -1077,9 +1104,16 @@ Milestones 5–6 (OIDC, the Web UI) remain planned requirements.
   retention, backups and `conduit manage`. All reloads now pass one gate (`ReloadCore`).
   See the [management guide](management.md) and the
   [validation record](audit/MANAGEMENT_M4_VALIDATION.md).
-- **Next, planned:** milestones 5–6 in the [management roadmap](roadmap.md#milestones): OIDC
-  and the monitoring UI, then configuration editing in the UI. UI design and implementation
-  must use Hallmark.
+- **Milestones 5–6 (done 2026-11-12):** the web console, OIDC sign-in (tested with Authentik
+  and ZITADEL) and structured editing; see [web-console.md](design/web-console.md).
+- **After the milestones (12–27 November):** see [since 10 November](#since-10-november):
+  enterprise network and management features, nginx parity, `resolve_interval`, the block
+  page, observability, and the Security page (CrowdSec decisions and allowlist, exploit
+  detections, rate limits with log mode and `block_for`, the `bots` plugin). conduit has run
+  in production since 22 November.
+- **Open:** a 24-hour soak host again (the last 24-hour result is `df9ed56`), Safari and a
+  screen-reader pass for the console, CI for the console workflow, request buffering (not in
+  Pingora 0.9.1; upstream has it unreleased as `early_body_buffer`).
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,
   CrowdSec captcha, DNS-01. CrowdSec and AppSec are not developed
   further; what exists stays, and is optional during migration. Distribution packages

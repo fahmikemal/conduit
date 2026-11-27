@@ -12,11 +12,12 @@ rules, from one YAML file and one static binary, with hot reload and zero-downti
 The design follows Pingora's own model (`ProxyHttp` hooks, load balancer, background services)
 rather than imitating nginx.
 
-> **Status:** pre-1.0. The 10 November 2026 validation passed 111 unit tests and all 34
-> end-to-end tests, including HTTP/2 upstream and the audit regressions. See the
-> [validation evidence](docs/audit/HTTP2_UPSTREAM_VALIDATION.md). Earlier fuzzing, parity and
-> 24-hour soak results apply to their documented builds; the current Krynox run is separate.
-> Expect configuration changes before 1.0.
+> **Status:** pre-1.0, used in production since November 2026.
+> The current source passes 231 unit, 45 end-to-end and 32 management integration tests
+> (plus the ignored ACME, CrowdSec, slowloris and H2 soak runs), and its release passed the
+> seven-minute soak, 18 of 18 checks ([record](docs/audit/SOAK_LOCAL_20261127.md)). The last
+> 24-hour soak is for the 15 November release; fuzzing and parity results apply to their
+> documented builds. Expect configuration changes before 1.0.
 
 ## Features
 
@@ -58,12 +59,18 @@ rather than imitating nginx.
   through. Replayed against 1.1 million requests from a production access log, it blocks no
   legitimate request (one false positive found that way was fixed). One
   Aho-Corasick pass plus linear-time regexes, ~0.2–0.7 µs per request.
-- `rate_limit` and `concurrency`, keyed by the real client IP, host or header.
+- `rate_limit` and `concurrency`, keyed by the real client IP, host or header, with a log-only
+  mode to try a limit first and an optional penalty (`block_for`) once a client goes over.
+- `bots`: allow, log or refuse known bots by kind (AI training crawlers, AI assistants, search
+  engines, SEO tools, HTTP libraries); clients that claim to be Googlebot, Bingbot and others
+  are checked by reverse and forward DNS.
 - `basic_auth` (bcrypt, htpasswd files) and `forward_auth` (Authelia, Authentik,
   oauth2-proxy).
 - `ip_filter`, `headers`, `body_replace` (streaming `sub_filter`).
 - `crowdsec`: a CrowdSec bouncer (Local API stream) and optional AppSec checks, built in;
   optionally banned clients' connections are closed before TLS (`drop_connections`).
+- A refused client gets a block page that says why, with the URL, time and request ID (JSON
+  for API clients, Indonesian or English, or your own template).
 
 **Serving and caching**
 - Static file server with ranges, conditional requests, precompressed files, SPA fallback, and
@@ -80,6 +87,11 @@ rather than imitating nginx.
   conflict rejection, idempotent retries, crash recovery and rollback, secret redaction, an
   audit log and online backups in a bundled SQLite. Headless by default; see the
   [management guide](docs/management.md).
+- An optional web console (cargo feature `console`, built into the release binary): traffic,
+  sites, upstreams, certificates, cache purge, the Security page (CrowdSec decisions, ban and
+  unban, allowlist, exploit detections, rate limits, bots), revisions with diff and rollback,
+  a YAML editor and forms, audit and access. Single sign-on with any OIDC provider (tested
+  with Authentik and ZITADEL), next to local accounts.
 - A JSON access log, one line per request, with upstream timings and request IDs, plus a
   CrowdSec parser for it.
 - `conduit check` validates a config. Unknown keys are errors.
@@ -218,11 +230,14 @@ in [`vendor/pingora`](vendor/README.md) (branch `conduit`, one commit per patch)
 through `[patch.crates-io]`. Together with conduit-side work, the patches cut CPU per HTTP/1.1
 request by about a quarter. One bounds the time for a whole request header (slowloris), one
 makes the `Server` header of Pingora's own error responses configurable, and one backports an
-unreleased upstream fix that ends brotli streams properly. HTTP/2 additionally requires the
-checked-in [`vendor/pingora-h2-reuse.patch`](vendor/pingora-h2-reuse.patch), applied by
-`scripts/prepare-vendor.sh` over the pinned submodule. It prevents duplicate H2 pool entries
-that retain idle sockets. A modified submodule after preparation is expected. Each patch, its measured effect, and
-how each one stands against upstream are listed in [`vendor/README.md`](vendor/README.md).
+unreleased upstream fix that ends brotli streams properly. Four more are checked-in patch files
+that `scripts/prepare-vendor.sh` applies over the pinned submodule: the HTTP/2 pool fix
+([`pingora-h2-reuse.patch`](vendor/pingora-h2-reuse.patch), no duplicate pool entries holding
+idle sockets), the PROXY protocol callback on plaintext listeners, a flush after every
+compressed chunk (so Server-Sent Events are not held back), and a separate HTTP/1 header
+timeout (`server.client_header_timeout`). A modified submodule after preparation is expected.
+Each patch, its measured effect, and how each one stands against upstream are listed in
+[`vendor/README.md`](vendor/README.md).
 
 ## Documentation
 
@@ -233,13 +248,16 @@ how each one stands against upstream are listed in [`vendor/README.md`](vendor/R
   results, benchmarks and their method, profiling notes, and the roadmap.
 - [Management guide](docs/management.md): turning management on, the first administrator,
   roles, API tokens, revisioned configuration changes, recovery, backups and the HTTP API.
-- [Management and Web UI roadmap](docs/roadmap.md): milestone 4 (management foundation) is
-  implemented; the Hallmark-designed UI and Authentik/ZITADEL OIDC (milestones 5–6) are
-  planned, with their production release criteria.
+- [Management and Web UI roadmap](docs/roadmap.md): the agreed requirements for management,
+  the web console and OIDC (milestones 4–6, implemented 11–12 November) and their release
+  criteria; the console's own record is in [web-console.md](docs/design/web-console.md).
 - [`conduit.example.yaml`](conduit.example.yaml): every configuration option.
 - [`vendor/README.md`](vendor/README.md): the pinned Pingora fork, required local H2 pool
   backport, build preparation and historical upstream survey.
-- [Audit index](docs/audit/README.md): current closure status and the historical investigation.
+- [Audit index](docs/audit/README.md): validation records per feature and release, soaks,
+  and the historical investigation.
+- [Soak harness](scripts/soak/README.md): the mixed-load stability run, on a host or locally
+  in a container.
 - [HTTP/2 validation](docs/audit/HTTP2_UPSTREAM_VALIDATION.md): the final 111 unit / 34 E2E
   results, release benchmark, local H2 soak and source/binary hashes.
 - [Graphify report](graphify-out/GRAPH_REPORT.md): the shared code/documentation map;

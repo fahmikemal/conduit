@@ -6,9 +6,9 @@ on 11 November 2026: see the [management guide](management.md), the
 [validation record](audit/MANAGEMENT_M4_VALIDATION.md). Milestones 5 and 6 (console, OIDC,
 revisions and structured editing) were implemented on 12 November 2026 (see the
 [console plan](design/web-console.md#implementation-status) for evidence and open items);
-this document keeps the agreed requirements. The current implementation is the proxy revision `03cae2b`, with the documentation
-refresh in `543a5d5`. See the [technical guide](technical.md#roadmap) for completed work and
-the [configuration reference](configuration.md) for options that exist today.
+this document keeps the agreed requirements as they were agreed. See the
+[technical guide](technical.md#roadmap) for completed and later work and the
+[configuration reference](configuration.md) for options that exist today.
 
 ## Product decisions
 
