@@ -110,6 +110,7 @@ pub fn status_json(s: &Shared) -> serde_json::Value {
     let now = SystemTime::now();
     let reload = s.last_reload.lock().unwrap();
     let cache = crate::cache::stats();
+    let cache_use = crate::cache::usage_by_site();
     let upstreams: Vec<_> = rt
         .pools
         .values()
@@ -189,6 +190,11 @@ pub fn status_json(s: &Shared) -> serde_json::Value {
                         "stale_if_error_seconds": c.stale_if_error().as_secs(),
                         "match": c.has_match(),
                     })),
+                    // What the site has in the shared cache now (entries and their weight).
+                    "cache_usage": site.cache.as_ref().map(|_| {
+                        let u = cache_use.get(&*site.id).copied().unwrap_or_default();
+                        json!({ "objects": u.objects, "bytes": u.bytes })
+                    }),
                     "plugins": site.plugins.names(),
                     "mtls": site.mtls.as_ref().map(|m| if m.optional { "optional" } else { "required" }),
                     "certificate": certificate,

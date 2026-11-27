@@ -626,8 +626,12 @@ curl -s -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
 ## Limits and scope
 
 - Single node. Sharing or copying the SQLite file between hosts is not high availability.
-- The forms cover sites, upstream pools and certificate files; plugins, file serving, mTLS
-  and the global sections are edited in the document editor or with `config edit`.
+- The forms cover sites (with their plugins, rules, file serving, mTLS, cache and client
+  address), upstream pools (backends as rows, health check on or off) and certificate files;
+  the global sections (server, listeners, defaults, crowdsec, cache size) are edited in the
+  document editor or with `config edit`. A value the forms write replaces a block map or
+  list in block style, and a long new value gets lines of its own, so a file written by hand
+  keeps its shape.
 - One OIDC provider per instance. Roles are read at sign-in; a role removed at the provider
   lasts until the session ends (`oidc.session_lifetime`), or ends at once when the account is
   disabled here. Back-channel logout is not supported.

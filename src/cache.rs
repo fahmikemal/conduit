@@ -290,6 +290,18 @@ pub fn stats() -> Stats {
     }
 }
 
+/// What one site has in the cache.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub objects: usize,
+    pub bytes: usize,
+}
+
+/// Each site's share of the cache, for sites with at least one entry.
+pub fn usage_by_site() -> HashMap<Arc<str>, Usage> {
+    lock_usage(&STORE.by_site).clone()
+}
+
 // ---- storage ----
 
 struct Object {
@@ -314,6 +326,15 @@ pub struct Store {
     next_id: AtomicU64,
     bytes: AtomicUsize,
     objects: AtomicUsize,
+    /// The same counts per site. Changed only where entries are stored, rewritten or
+    /// dropped, never on a hit.
+    by_site: Mutex<HashMap<Arc<str>, Usage>>,
+}
+
+fn lock_usage(
+    m: &Mutex<HashMap<Arc<str>, Usage>>,
+) -> std::sync::MutexGuard<'_, HashMap<Arc<str>, Usage>> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn lock_shard(s: &Shard) -> std::sync::MutexGuard<'_, HashMap<HashBinary, Arc<Object>>> {
@@ -327,6 +348,19 @@ impl Store {
             next_id: AtomicU64::new(1),
             bytes: AtomicUsize::new(0),
             objects: AtomicUsize::new(0),
+            by_site: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Move a site's counts: `objects` entries more or fewer, `added` bytes in, `removed` out.
+    fn account(&self, tag: Option<&Tag>, objects: isize, added: usize, removed: usize) {
+        let Some(t) = tag else { return };
+        let mut m = lock_usage(&self.by_site);
+        let u = m.entry(t.site.clone()).or_default();
+        u.objects = u.objects.saturating_add_signed(objects);
+        u.bytes = (u.bytes + added).saturating_sub(removed);
+        if u.objects == 0 {
+            m.remove(&t.site);
         }
     }
 
@@ -341,6 +375,7 @@ impl Store {
     fn forget(&self, obj: &Object, tell_eviction: bool) {
         self.bytes.fetch_sub(obj.weight, Relaxed);
         self.objects.fetch_sub(1, Relaxed);
+        self.account(obj.tag.as_ref(), -1, 0, obj.weight);
         if tell_eviction {
             EVICTION.remove(obj.entry());
         }
@@ -349,6 +384,7 @@ impl Store {
     fn insert(&self, k: HashBinary, obj: Arc<Object>) {
         self.bytes.fetch_add(obj.weight, Relaxed);
         self.objects.fetch_add(1, Relaxed);
+        self.account(obj.tag.as_ref(), 1, obj.weight, 0);
         let old = lock_shard(self.shard(&k)).insert(k, obj);
         if let Some(old) = old {
             self.forget(&old, true);
@@ -377,6 +413,7 @@ impl Store {
         });
         self.bytes.fetch_add(weight, Relaxed);
         self.bytes.fetch_sub(old.weight, Relaxed);
+        self.account(old.tag.as_ref(), 0, weight, old.weight);
         shard.insert(*k, new);
         Ok(true)
     }
@@ -842,6 +879,13 @@ mod tests {
         };
         assert!(weight > 11);
         assert_eq!(stats().objects, before.objects + 1);
+        assert_eq!(
+            usage_by_site().get("storage-test").copied(),
+            Some(Usage {
+                objects: 1,
+                bytes: weight
+            })
+        );
         let (meta, mut hit) = store.lookup(&k, trace).await.unwrap().unwrap();
         assert!(meta.is_fresh(SystemTime::now()));
         assert_eq!(hit.entry_id(), Some(id));
@@ -873,5 +917,6 @@ mod tests {
         assert_eq!(purge("storage-test", Some(b"/ob")), 1);
         assert!(store.lookup(&k, trace).await.unwrap().is_none());
         assert_eq!(stats().objects, before.objects);
+        assert!(!usage_by_site().contains_key("storage-test"));
     }
 }

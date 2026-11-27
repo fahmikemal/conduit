@@ -361,21 +361,64 @@ fn flow(v: &Value) -> Result<String, String> {
     })
 }
 
-/// A map as the lines of a block list item: `- k: v` then `  k: v` at `indent`.
+/// How wide a `key: value` line may get before a map or list value goes on lines of its own.
+const WIDTH: usize = 100;
+
+fn container(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if !o.is_empty()) || matches!(v, Value::Array(a) if !a.is_empty())
+}
+
+/// A map or list in block style, each line at `indent` (list items as `- `), nested values
+/// that fit on one line in flow style. Ends with a newline.
+fn block(v: &Value, indent: usize) -> Result<String, String> {
+    let pad = " ".repeat(indent);
+    let mut out = String::new();
+    match v {
+        Value::Object(o) if !o.is_empty() => {
+            for (k, val) in o {
+                out.push_str(&key_lines(indent, &key_text(k), val, false)?);
+            }
+        }
+        Value::Array(a) if !a.is_empty() => {
+            for item in a {
+                // A map of several keys that fits stays one flow item (`- { url: …, weight: 2 }`);
+                // a map of one key reads as `- name: value` (plugins), any other gets lines.
+                let several = matches!(item, Value::Object(o) if o.len() > 1);
+                if several && indent + 2 + flow(item)?.len() <= WIDTH {
+                    out.push_str(&format!("{pad}- {}\n", flow(item)?));
+                } else if matches!(item, Value::Object(o) if !o.is_empty()) {
+                    // The item's first key on the dash's line, the others under it.
+                    let inner = block(item, indent + 2)?;
+                    out.push_str(&format!("{pad}- {}", &inner[indent + 2..]));
+                } else {
+                    out.push_str(&format!("{pad}- {}\n", flow(item)?));
+                }
+            }
+        }
+        _ => return Err("not a map or a list".into()),
+    }
+    Ok(out)
+}
+
+/// `key: value` at `indent`: on one line when it fits (and `keep_block` is false), otherwise
+/// `key:` and the value's lines indented under it. Ends with a newline.
+fn key_lines(indent: usize, key: &str, v: &Value, keep_block: bool) -> Result<String, String> {
+    let pad = " ".repeat(indent);
+    let f = flow(v)?;
+    if !container(v) || (!keep_block && indent + key.len() + 2 + f.len() <= WIDTH) {
+        return Ok(format!("{pad}{key}: {f}\n"));
+    }
+    Ok(format!("{pad}{key}:\n{}", block(v, indent + 2)?))
+}
+
+/// A map as the lines of a block list item: `- k: v` then `  k: v` at `indent`; values that
+/// do not fit on their key's line get lines of their own.
 fn block_item(v: &Value, indent: usize) -> Result<String, String> {
     let pad = " ".repeat(indent);
     match v {
         Value::Object(o) if !o.is_empty() => {
-            let mut out = String::new();
-            for (i, (k, val)) in o.iter().enumerate() {
-                let lead = if i == 0 {
-                    format!("{pad}- ")
-                } else {
-                    format!("{pad}  ")
-                };
-                out.push_str(&format!("{lead}{}: {}\n", key_text(k), flow(val)?));
-            }
-            Ok(out)
+            let inner = block(v, indent + 2)?;
+            Ok(format!("{pad}- {}", &inner[indent + 2..]))
         }
         _ => Ok(format!("{pad}- {}\n", flow(v)?)),
     }
@@ -507,13 +550,40 @@ fn set_value(
     let flat = matches!(node.kind, Kind::Scalar { .. } | Kind::Alias) || node.flow;
     let empty = matches!(&node.kind, Kind::Scalar { value, plain: true } if value.is_empty());
     match entry {
+        // A value written in block style stays in block style; a long one gets lines of its
+        // own: from the key's colon to the end of the old value.
+        Some(e)
+            if container(value)
+                && (!flat || {
+                    let indent = column(text, e.key_start);
+                    let key = &text[e.key_start..e.key_end];
+                    indent + key.len() + 2 + flow(value)?.len() > WIDTH
+                }) =>
+        {
+            let colon = after_colon(text, e)?;
+            let indent = column(text, e.key_start);
+            let end = if empty {
+                let line_end = text[colon..].find('\n').map_or(text.len(), |i| colon + i);
+                text[colon..line_end]
+                    .find(" #")
+                    .map_or(line_end, |i| colon + i)
+            } else {
+                node.end
+            };
+            let lines = block(value, indent + 2)?;
+            Ok(Splice {
+                start: colon,
+                end,
+                with: format!("\n{}", lines.trim_end_matches('\n')),
+            })
+        }
         // A scalar or flow value: in place, keeping a comment after it.
         _ if flat && !empty => Ok(Splice {
             start: node.start,
             end: node.end,
             with: flow(value)?,
         }),
-        // A block value (or `key:` with nothing): `key: <flow>` on the key's line.
+        // `key:` with nothing: `key: <flow>` on the key's line.
         Some(e) => {
             let colon = after_colon(text, e)?;
             let end = if empty {
@@ -571,7 +641,7 @@ fn insert_key(text: &str, map: &Node, key: &str, value: &Value) -> Result<Splice
     Ok(Splice {
         start: at,
         end: at,
-        with: format!("{lead}{}{pair}\n", " ".repeat(indent)),
+        with: format!("{lead}{}", key_lines(indent, &key_text(key), value, false)?),
     })
 }
 
@@ -1072,7 +1142,8 @@ sites:
     }
 
     #[test]
-    fn block_values_become_flow_on_the_key_line() {
+    fn block_values_stay_block_and_long_values_get_lines() {
+        // A block map replaced: still block, under its key.
         let out = apply(
             DOC,
             &[set(
@@ -1082,9 +1153,10 @@ sites:
         )
         .unwrap();
         assert!(
-            out.contains("    health_check: { type: tcp, interval: 10s }\n  api:"),
+            out.contains("    health_check:\n      type: tcp\n      interval: 10s\n  api:"),
             "{out}"
         );
+        // A block list replaced: still a block list.
         let out = apply(
             DOC,
             &[set(
@@ -1094,9 +1166,66 @@ sites:
         )
         .unwrap();
         assert!(
-            out.contains("    hosts: [docs.example.com, \"*.docs.example.com\"]\n    files:"),
+            out.contains(
+                "    hosts:\n      - docs.example.com\n      - \"*.docs.example.com\"\n    files:"
+            ),
             "{out}"
         );
+        // A block list of backends: a weighted one stays a flow item.
+        let backends = json!(["http://10.0.0.1:3000", { "url": "http://10.0.0.2:3000", "weight": 2 }, "http://10.0.0.3:3000"]);
+        let out = apply(DOC, &[set("upstreams.web.backends", backends.clone())]).unwrap();
+        assert!(
+            out.contains("    backends:\n      - http://10.0.0.1:3000\n      - { url: http://10.0.0.2:3000, weight: 2 }\n      - http://10.0.0.3:3000\n    retries: 1"),
+            "{out}"
+        );
+        assert_eq!(get(&out, "upstreams.web.backends").unwrap(), backends);
+        // A short flow value stays on its line.
+        let out = apply(
+            DOC,
+            &[set("sites[id=app].hosts", json!(["a.test", "b.test"]))],
+        )
+        .unwrap();
+        assert!(out.contains("    hosts: [a.test, b.test]\n"), "{out}");
+        // A long new value: block, nested lists of maps under their dash.
+        let plugins = json!([
+            { "rate_limit": { "requests": 10, "per": "1s" } },
+            { "rules": [
+                { "match": { "path": { "prefix": "/old" } }, "action": { "redirect": { "status": 301, "to": "https://{host}{request_uri}" } } },
+                { "match": { "path": { "prefix": "/api" } }, "action": { "proxy": { "upstream": "api", "strip_prefix": "/api" } } }
+            ] }
+        ]);
+        let out = apply(DOC, &[set("sites[id=app].plugins", plugins.clone())]).unwrap();
+        assert!(
+            out.contains(
+                "    plugins:\n      - rate_limit: { requests: 10, per: 1s }\n      - rules:\n          - match: { path: { prefix: /old } }\n            action: { redirect: { status: 301, to: \"https://{host}{request_uri}\" } }\n          - match: { path: { prefix: /api } }\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(get(&out, "sites[id=app].plugins").unwrap(), plugins);
+        assert_eq!(get(&out, "sites[id=app].future_option").unwrap(), "kept");
+        // Replaced again with something short: back on one line.
+        let again = apply(
+            &out,
+            &[set("sites[id=app].plugins", json!([{ "crowdsec": null }]))],
+        )
+        .unwrap();
+        assert!(
+            again.contains("    plugins:\n      - crowdsec: null\n"),
+            "{again}"
+        );
+        // A new site appended with a long value.
+        let site =
+            json!({ "id": "new", "hosts": ["new.test"], "upstream": "web", "plugins": plugins });
+        let out = apply(
+            DOC,
+            &[Op::Append {
+                path: "sites".into(),
+                value: site.clone(),
+            }],
+        )
+        .unwrap();
+        assert!(out.ends_with("  - id: new\n    hosts: [new.test]\n    upstream: web\n    plugins:\n      - rate_limit: { requests: 10, per: 1s }\n      - rules:\n          - match: { path: { prefix: /old } }\n            action: { redirect: { status: 301, to: \"https://{host}{request_uri}\" } }\n          - match: { path: { prefix: /api } }\n            action: { proxy: { upstream: api, strip_prefix: /api } }\n"), "{out}");
+        assert_eq!(get(&out, "sites[id=new]").unwrap(), site);
     }
 
     #[test]
