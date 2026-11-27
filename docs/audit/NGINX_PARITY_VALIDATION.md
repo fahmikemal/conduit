@@ -90,8 +90,8 @@ e2e fails, and the `pingora-core` test fails either way.
 - HTTP/2 has no header timeout of its own (the h2 server bounds a stream's headers by its
   frame handling, not by time); `client_header_timeout` is HTTP/1.x only.
 - The soak of release `f68da75b` (these changes) was stopped after 35 minutes, without a
-  verdict, when release `69c7514e` (`d8ed1da`, which contains them) replaced it; that release
+  verdict, when release `69c7514e` (`10ba7be`, which contains them) replaced it; that release
   passed smoke 18 of 18 and is in its 24-hour soak. The harness does not exercise these four
   features.
-- The 24-hour soak of release `201c84a8` (`df9ed56`, which contains this change) passed 18
+- The 24-hour soak of release `201c84a8` (`a0e31c4`, which contains this change) passed 18
   of 18 checks on 15–16 November: [SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md).

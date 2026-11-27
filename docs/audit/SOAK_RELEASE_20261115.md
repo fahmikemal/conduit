@@ -1,18 +1,18 @@
 # Krynox release soak: 15–16 November 2026
 
-The 24-hour run of the release built from `df9ed56`: on top of the `6aa3fc8` release
+The 24-hour run of the release built from `a0e31c4`: on top of the `3f487e4` release
 ([SOAK_RELEASE_20261113.md](SOAK_RELEASE_20261113.md)) it carries the nginx parity changes
 ([NGINX_PARITY_VALIDATION.md](NGINX_PARITY_VALIDATION.md)), `resolve_interval` and the stub
 resolver ([RESOLVE_INTERVAL_VALIDATION.md](RESOLVE_INTERVAL_VALIDATION.md)) and the block
 page in its minimal design ([BLOCK_PAGE_VALIDATION.md](BLOCK_PAGE_VALIDATION.md)). Same
-harness (`10f482a`, described in [`scripts/soak/README.md`](../../scripts/soak/README.md)).
+harness (`5ed39bf`, described in [`scripts/soak/README.md`](../../scripts/soak/README.md)).
 **All 18 strict checks passed.**
 
 ## Run
 
 - 15 November 01:10:51 → 16 November 01:11:16 WIB (24.0 h), on Krynox.
 - Binary SHA-256 `201c84a8e03729401834a381ff3cad1c52942a61b43e966ed16f425e32273fc7`: PGO
-  release, default + console features, built by `scripts/build-release.sh` from `df9ed56`
+  release, default + console features, built by `scripts/build-release.sh` from `a0e31c4`
   with a clean tree (`git_dirty: false`); the deployer checked its provenance before staging.
 - A seven-minute smoke of the same binary passed 18 of 18 checks first (372,848 requests,
   60 management changes, two upgrades).
@@ -20,13 +20,13 @@ harness (`10f482a`, described in [`scripts/soak/README.md`](../../scripts/soak/R
   CLI `config edit`, API rollback), 143 backend down/up cycles, 24 certificate rotations,
   48 log rotations, two graceful upgrades (both: old process gone, exit after 15.1 s).
 - Three earlier runs were stopped, each when a newer release was ready, and are not results:
-  `f68da75b` (`90d2c9b`) after 35 minutes, `69c7514e` (`d8ed1da`) after 4 h 31 min, past its
-  first upgrade, and `535c0b51` (`fdc4b78`) after about 2 h. Their partial output is archived
+  `f68da75b` (`b35e64a`) after 35 minutes, `69c7514e` (`10ba7be`) after 4 h 31 min, past its
+  first upgrade, and `535c0b51` (`62d9de1`) after about 2 h. Their partial output is archived
   on Krynox under `~/soak/archive/run-*-stopped`.
 
 ## Results
 
-| | 12–13 Nov (management) | 13–14 Nov (`6aa3fc8`) | **15–16 Nov (this release)** |
+| | 12–13 Nov (management) | 13–14 Nov (`3f487e4`) | **15–16 Nov (this release)** |
 |---|---|---|---|
 | Requests (oha) | 82,070,124 | 82,070,084 | **82,069,304** |
 | Failed requests | 71 | 79 | **70** |

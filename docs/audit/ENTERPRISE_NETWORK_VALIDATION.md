@@ -13,7 +13,7 @@ Date: 13 November 2026. Scope: five additions, in this order, described in the
 
 Machine: the development laptop (12 threads, Fedora 45, SELinux enforcing), shared with other
 workloads; Rust 1.99.1; the Pingora fork at `5c765c6` with `pingora-h2-reuse.patch` and the new
-`pingora-pre-handshake-plaintext.patch` applied by `scripts/prepare-vendor.sh`. Tree: `6a9e067`
+`pingora-pre-handshake-plaintext.patch` applied by `scripts/prepare-vendor.sh`. Tree: `b99eb69`
 plus the uncommitted changes under review.
 
 ## Result

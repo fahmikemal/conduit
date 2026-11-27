@@ -14,7 +14,7 @@ described in the [management guide](../management.md) and the
 
 Machine: the development laptop (12 threads, Fedora 45, SELinux enforcing), shared with other
 workloads; Rust 1.99.1; the Pingora fork at `5c765c6` with the local H2 pool backport applied
-by `scripts/prepare-vendor.sh`. Tree: `10f482a` plus the uncommitted changes under review.
+by `scripts/prepare-vendor.sh`. Tree: `5ed39bf` plus the uncommitted changes under review.
 
 ## Result
 
@@ -223,7 +223,7 @@ proxies to append the address to every request, as the listed proxies do.
 
 Deferred at the user's request or not yet possible, for these changes:
 
-- the 24-hour Krynox soak: the run of 12–13 November uses build `978c117` (without P1–P3);
+- the 24-hour Krynox soak: the run of 12–13 November uses build `ed05258` (without P1–P3);
 - benchmarks, the ignored E2E suites (ACME/Pebble, CrowdSec, slowloris, H2 soak) and mixed
   proxy and management load;
 - the CI workflow (`.github/workflows/console.yml`) has never run;

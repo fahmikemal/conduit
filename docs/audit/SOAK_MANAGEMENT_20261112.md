@@ -1,7 +1,7 @@
 # Krynox management soak: 12–13 November 2026
 
 The first 24-hour run with management on: SQLite store, web console, an admin account and
-token, and every configuration change made through management (harness `10f482a`, described
+token, and every configuration change made through management (harness `5ed39bf`, described
 in [`scripts/soak/README.md`](../../scripts/soak/README.md)). **17 of 18 strict checks
 passed. "management storage bounded" failed**, and that failure was a real defect in revision
 retention, fixed afterwards (below). Everything else matched or beat the previous runs.
@@ -10,9 +10,9 @@ retention, fixed afterwards (below). Everything else matched or beat the previou
 
 - 12 November 12:23:43 → 13 November 12:24:08 WIB (24.0 h), on Krynox.
 - Binary SHA-256 `2a76cb8a2511c90a38f81cfdfbf0c6f4ba8a3da90e4237a2a9eef556cbf7c51e`: PGO
-  release with the console, built by `scripts/build-release.sh` (commit `dff5ea1`). It
-  predates the enterprise P1–P3 changes (`31d113d`), the console changes (`6a9e067`) and the
-  network features (`712e40a`); this run is evidence for that build only.
+  release with the console, built by `scripts/build-release.sh` (commit `02ebbb9`). It
+  predates the enterprise P1–P3 changes (`ee73e66`), the console changes (`b99eb69`) and the
+  network features (`39d64c3`); this run is evidence for that build only.
 - Disruptions: 288 configuration changes (72 each of file edit + SIGHUP, API patch + apply,
   CLI `config edit`, API rollback), 143 backend down/up cycles, 24 certificate rotations,
   48 log rotations, two graceful upgrades (both: old process gone, exit after 15.0–15.1 s).
@@ -88,6 +88,6 @@ with 18 of 18 checks and started its 24-hour run on Krynox on 13 November 2026 a
 "management storage bounded" has to pass there; this harness does not exercise P1–P3 or the
 network features.
 
-That run was stopped after 1 h 47 min in favour of the release of `6aa3fc8` (which adds
+That run was stopped after 1 h 47 min in favour of the release of `3f487e4` (which adds
 per-site `real_ip` and `headers` with `match`); its 24-hour run passed all 18 checks:
 [SOAK_RELEASE_20261113.md](SOAK_RELEASE_20261113.md).

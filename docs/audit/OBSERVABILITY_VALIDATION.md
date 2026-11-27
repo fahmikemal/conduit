@@ -93,7 +93,7 @@ Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fm
 
 ## Release
 
-Release `8d3444b8` (PGO, default and console, built from `3614292` with a clean tree) passed
+Release `8d3444b8` (PGO, default and console, built from `d3b8f68` with a clean tree) passed
 the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 16 November
 04:23 WIB. Krynox was retired before that run was read back, so it has no result; later
 releases carry these changes and passed the local runs in

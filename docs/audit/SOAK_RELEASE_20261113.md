@@ -1,8 +1,8 @@
 # Krynox release soak: 13–14 November 2026
 
-The 24-hour run of the release built from `6aa3fc8`: the enterprise P1–P3 changes, the
+The 24-hour run of the release built from `3f487e4`: the enterprise P1–P3 changes, the
 console changes, the network features, the revision retention fix, per-site `real_ip` and
-`headers` with `match`. Same harness as the management soak (`10f482a`, described in
+`headers` with `match`. Same harness as the management soak (`5ed39bf`, described in
 [`scripts/soak/README.md`](../../scripts/soak/README.md)). **All 18 strict checks passed**,
 including "management storage bounded", which failed in the previous run because of the
 retention defect described in [SOAK_MANAGEMENT_20261112.md](SOAK_MANAGEMENT_20261112.md).
@@ -11,7 +11,7 @@ retention defect described in [SOAK_MANAGEMENT_20261112.md](SOAK_MANAGEMENT_2026
 
 - 13 November 15:58:20 → 14 November 15:58:46 WIB (24.0 h), on Krynox.
 - Binary SHA-256 `8ce9361f3d7942bd5d12c11d66a6155291437251b24bf9f24740101356ebba53`: PGO
-  release, default + console features, built by `scripts/build-release.sh` from `6aa3fc8`
+  release, default + console features, built by `scripts/build-release.sh` from `3f487e4`
   with a clean tree (`git_dirty: false`); its provenance matches all 66 source files of that
   commit, and the deployer checked it before staging.
 - A seven-minute smoke of the same binary passed 18 of 18 checks first (372,848 requests,

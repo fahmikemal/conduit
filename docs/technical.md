@@ -527,7 +527,7 @@ mutation checks and, where it applies, interop and gateway evidence.
 | `resolve_interval` and the stub `resolver` | [RESOLVE_INTERVAL_VALIDATION.md](audit/RESOLVE_INTERVAL_VALIDATION.md) |
 | Block page | [BLOCK_PAGE_VALIDATION.md](audit/BLOCK_PAGE_VALIDATION.md) |
 | Streams out of p99 and in flight, `no-transform`, unchecked backends | [OBSERVABILITY_VALIDATION.md](audit/OBSERVABILITY_VALIDATION.md) |
-| 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`6aa3fc8`](audit/SOAK_RELEASE_20261113.md), [`df9ed56`](audit/SOAK_RELEASE_20261115.md) |
+| 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
 On 27 November the source passed 231 unit tests (2 measurements ignored), 45 end-to-end
@@ -1111,7 +1111,7 @@ are implemented: see the [management guide](management.md), its
   page, observability, and the Security page (CrowdSec decisions and allowlist, exploit
   detections, rate limits with log mode and `block_for`, the `bots` plugin). conduit has run
   in production since 22 November.
-- **Open:** a 24-hour soak host again (the last 24-hour result is `df9ed56`), Safari and a
+- **Open:** a 24-hour soak host again (the last 24-hour result is `a0e31c4`), Safari and a
   screen-reader pass for the console, CI for the console workflow, request buffering (not in
   Pingora 0.9.1; upstream has it unreleased as `early_body_buffer`).
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,

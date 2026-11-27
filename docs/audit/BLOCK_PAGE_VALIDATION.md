@@ -128,7 +128,7 @@ the first page); the code was restored after each.
 Clippy `-D warnings`: 0 in the console, default and no-default builds; `cargo fmt` clean.
 
 The e2e suite has intermittent failures under full parallel runs that predate this change:
-20 runs of the no-default build at `d8ed1da` (before the block page) failed once
+20 runs of the no-default build at `10ba7be` (before the block page) failed once
 (`upstream_flapping`); 20 runs with the block page failed twice (`file_descriptors_run_out`),
 and two earlier runs failed in `block_exploits` (an ordinary request) and
 `compression_does_not_hold_a_stream` (connection refused). Each test passes alone (25 of 25
@@ -142,10 +142,10 @@ established here.
 - Time is UTC, to match the logs; the page has no script to show the visitor's local time.
 - The console's Security screen still counts only the plugins it counted before; `ip_filter`
   and `deny` refusals are in the access log, not in its "Blocked by" list.
-- Release `535c0b51` (PGO, default and console, built from `fdc4b78` with a clean tree) passed
+- Release `535c0b51` (PGO, default and console, built from `62d9de1` with a clean tree) passed
   the seven-minute Krynox smoke, 18 of 18 checks, and its 24-hour soak started on 14 November
-  23:01 WIB. It was replaced after 2 h by release `201c84a8` (`df9ed56`, the minimal design):
+  23:01 WIB. It was replaced after 2 h by release `201c84a8` (`a0e31c4`, the minimal design):
   smoke 18 of 18, 24-hour soak from 15 November 01:10 WIB. The harness does not refuse
   requests, so it shows the release holds up under load, not the page itself.
-- The 24-hour soak of release `201c84a8` (`df9ed56`, which contains this change) passed 18
+- The 24-hour soak of release `201c84a8` (`a0e31c4`, which contains this change) passed 18
   of 18 checks on 15–16 November: [SOAK_RELEASE_20261115.md](SOAK_RELEASE_20261115.md).
