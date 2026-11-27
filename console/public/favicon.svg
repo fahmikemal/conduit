@@ -1,5 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="6 6 88 88" width="32" height="32">
-  <!-- The Conduit mark (assets/brand/conduit-mark.svg), no tile. Its colours follow the
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 -8 116 116" width="32" height="32">
+  <!-- The viewBox leaves a margin around the mark (88 of 116 units) so it sits at the size
+       of other sites' icons in the tab strip instead of filling the whole square.
+       The Conduit mark (assets/brand/conduit-mark.svg), no tile. Its colours follow the
        browser's light or dark scheme, which is what the tab strip uses: Ink and Ember on
        light, Cream and Ember Bright on dark (conduit-mark-reverse.svg). -->
   <style>

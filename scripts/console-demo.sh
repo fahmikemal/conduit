@@ -94,6 +94,7 @@ sites:
     hsts: "max-age=63072000"
     plugins:
       - block_exploits: {}
+      - bots: { seo: log }
       - headers: { response: { set: { X-Frame-Options: SAMEORIGIN } } }
   - id: portal
     hosts: [portal.example.com]
@@ -107,6 +108,7 @@ sites:
     hosts: [api.example.com]
     upstream: api
     plugins:
+      - rate_limit: { requests: 20, per: 1m, block_for: 2m, match: { method: [POST] } }
       - rate_limit: { requests: 5, per: 1s }
   - id: registry
     hosts: [registry.example.org]
@@ -134,13 +136,20 @@ for _ in $(seq 1 80); do
   sleep 0.25
 done
 
-# Traffic for half an hour: normal requests, cache hits, blocked exploits, rate limits.
+# Traffic for half an hour: normal requests, cache hits, blocked exploits, rate limits, bots
+# (a training crawler, an SEO crawler, and a "Googlebot" from 127.0.0.1, which is not Google).
 (
   end=$((SECONDS + 1800))
   while [ $SECONDS -lt $end ]; do
     for h in app portal shop docs; do curl -s -o /dev/null -H "Host: $h.example.com" http://127.0.0.1:18480/; done
     curl -s -o /dev/null -H "Host: app.example.com" "http://127.0.0.1:18480/?q=%27%20OR%201=1--"
     for _ in 1 2 3 4 5 6 7 8; do curl -s -o /dev/null -H "Host: api.example.com" http://127.0.0.1:18480/; done
+    for ua in "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)" \
+      "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)" \
+      "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"; do
+      curl -s -o /dev/null -A "$ua" -H "Host: app.example.com" http://127.0.0.1:18480/
+    done
+    curl -s -o /dev/null -X POST -H "Host: api.example.com" http://127.0.0.1:18480/login
     sleep 0.2
   done
 ) </dev/null >/dev/null 2>&1 &

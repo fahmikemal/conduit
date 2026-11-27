@@ -1,7 +1,10 @@
 <script lang="ts">
+  import Pager from "../components/Pager.svelte";
+  import { paged, pageSize } from "../lib/paging.svelte";
   import Confirm from "../components/Confirm.svelte";
   import Icon from "../components/Icon.svelte";
   import Loadable from "../components/Loadable.svelte";
+  import Select from "../components/Select.svelte";
   import StateWord from "../components/StateWord.svelte";
   import { failure } from "../lib/actions";
   import { ApiError, get, send } from "../lib/api";
@@ -30,6 +33,8 @@
   }
   void load();
 
+  let usersPage = $state(1);
+  let tokensPage = $state(1);
   const enabledAdmins = $derived((users ?? []).filter((u) => u.role === "admin" && !u.disabled).length);
   const liveTokens = $derived((tokens ?? []).filter((t) => !t.revoked_at && !(t.expires_at && t.expires_at * 1000 <= Date.now())).length);
 
@@ -162,7 +167,7 @@
       <div class="field"><label for="nu-name">Username</label><input class="in" id="nu-name" bind:value={nu.username} autocomplete="off" autocapitalize="none" spellcheck="false" /></div>
       <div class="field narrow">
         <label for="nu-role">Role</label>
-        <select class="in" id="nu-role" bind:value={nu.role}><option value="viewer">Viewer</option><option value="admin">Admin</option></select>
+        <Select full id="nu-role" bind:value={nu.role} options={[{ value: "viewer", label: "Viewer" }, { value: "admin", label: "Admin" }]} />
       </div>
       <div class="field">
         <label for="nu-pass">Password</label><input class="in" id="nu-pass" type="password" bind:value={nu.password} autocomplete="new-password" aria-describedby="nu-hint" />
@@ -179,7 +184,7 @@
           <tr><th scope="col">User</th><th scope="col">Role</th><th scope="col" class="num">Sessions</th><th scope="col">Last sign-in</th><th scope="col">State</th><th scope="col">Actions</th></tr>
         </thead>
         <tbody>
-          {#each list as u (u.id)}
+          {#each paged(list, usersPage, pageSize.n).rows as u (u.id)}
             {@const me = u.username === session.name}
             {@const lastAdmin = u.role === "admin" && !u.disabled && enabledAdmins <= 1}
             <tr>
@@ -211,6 +216,7 @@
           {/each}
         </tbody>
       </table>
+      <Pager bind:page={usersPage} total={list.length} noun="users" />
     {/snippet}
   </Loadable>
 </section>
@@ -225,11 +231,11 @@
       <div class="field"><label for="nt-name">Name</label><input class="in" id="nt-name" bind:value={nt.name} placeholder="prometheus" autocomplete="off" spellcheck="false" /></div>
       <div class="field narrow">
         <label for="nt-role">Role</label>
-        <select class="in" id="nt-role" bind:value={nt.role}><option value="viewer">Viewer</option><option value="admin">Admin</option></select>
+        <Select full id="nt-role" bind:value={nt.role} options={[{ value: "viewer", label: "Viewer" }, { value: "admin", label: "Admin" }]} />
       </div>
       <div class="field narrow">
         <label for="nt-exp">Expires</label>
-        <select class="in" id="nt-exp" bind:value={nt.expires}><option value="30d">30 days</option><option value="90d">90 days</option><option value="365d">1 year</option><option value="">Never</option></select>
+        <Select full id="nt-exp" bind:value={nt.expires} options={[{ value: "30d", label: "30 days" }, { value: "90d", label: "90 days" }, { value: "365d", label: "1 year" }, { value: "", label: "Never" }]} />
       </div>
       <div class="acts"><button class="btn pri" type="submit" disabled={createBusy} aria-busy={createBusy}>{#if createBusy}<span class="spin" aria-hidden="true"></span>{/if}Create token</button></div>
       {#if createError}<span class="xs c-bad" role="alert">{createError}</span>{/if}
@@ -242,7 +248,7 @@
           <tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Last used</th><th scope="col">Expires</th><th scope="col">Actions</th></tr>
         </thead>
         <tbody>
-          {#each list as t (t.id)}
+          {#each paged(list, tokensPage, pageSize.n).rows as t (t.id)}
             {@const st = tokenState(t)}
             <tr class:sel={fresh?.id === t.id}>
               <td><span class="id strong" class:muted={!!t.revoked_at}>{t.name}</span></td>
@@ -254,6 +260,7 @@
           {/each}
         </tbody>
       </table>
+      <Pager bind:page={tokensPage} total={list.length} noun="tokens" />
     {/snippet}
   </Loadable>
 </section>

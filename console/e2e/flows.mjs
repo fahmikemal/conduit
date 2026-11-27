@@ -370,6 +370,7 @@ await step("a draft survives an expired session, for the same account only", asy
   if ((await docText(page)).includes(`max_object_size: ${kept}`)) throw new Error("draft shown to another account");
   await page.goto(base + "/console/account", { waitUntil: "networkidle0" });
   await clickText(page, "button", "Sign out");
+  await clickText(page, "dialog.ask[open] button", "Sign out");
   await page.waitForSelector("#si-user");
   await page.type("#si-user", "root");
   await page.type("#si-pass", "admin password 1");
@@ -391,6 +392,20 @@ async function fillField(page, label, value) {
     label,
     value,
   );
+}
+
+/** Pick an option of a form's dropdown by its label and the option's words. */
+async function chooseField(page, label, option) {
+  const id = await page.evaluate((l) => [...document.querySelectorAll("form label")].find((x) => x.textContent.replace("*", "").trim() === l)?.htmlFor, label);
+  if (!id) throw new Error("no field " + label);
+  await page.click(`#${id}`);
+  await page.waitForSelector('[role="listbox"]');
+  await page.evaluate((o) => {
+    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((x) => x.textContent.trim() === o);
+    if (!opt) throw new Error("no option " + o);
+    opt.click();
+  }, option);
+  await page.waitForFunction((i, o) => document.getElementById(i)?.textContent.includes(o), {}, id, option);
 }
 
 await step("a site's fields are edited through its form", async () => {
@@ -423,8 +438,15 @@ await step("a new pool is added through a form", async () => {
   await waitText(page, "New upstream pool");
   const name = "extra" + (Date.now() % 100000);
   await page.type("#f-name", name);
-  await fillField(page, "Backends", "http://127.0.0.1:18482\nhttp://127.0.0.1:18481 weight=2");
-  await fillField(page, "Balance", "least_conn");
+  // Backends are rows: a URL each, a weight beside it.
+  await page.type("#f-backends", "http://127.0.0.1:18482");
+  await clickText(page, "button", "Add backend");
+  await page.keyboard.type("http://127.0.0.1:18481");
+  await page.$eval('input[aria-label="Backend 2 weight"]', (el) => {
+    el.value = "2";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await chooseField(page, "Balance", "least_conn");
   await clickText(page, "button", "Review changes");
   await waitValid(page);
   await clickText(page, "button", "Apply as revision");
@@ -432,7 +454,8 @@ await step("a new pool is added through a form", async () => {
   await page.waitForFunction(() => location.pathname.endsWith("/upstreams"));
   await waitText(page, name);
   const doc = (await current(page)).document;
-  if (!doc.includes(`${name}: { backends: [http://127.0.0.1:18482, { url: http://127.0.0.1:18481, weight: 2 }], balance: least_conn }`)) throw new Error("pool not written as expected");
+  // Longer than a line: its keys on lines of their own, the backends list still fits on one.
+  if (!doc.includes(`  ${name}:\n    backends: [http://127.0.0.1:18482, { url: http://127.0.0.1:18481, weight: 2 }]\n    balance: least_conn\n`)) throw new Error("pool not written as expected:\n" + doc);
 });
 
 await step("a form carries its fields over a change made meanwhile", async () => {
@@ -605,9 +628,32 @@ await step("a viewer sees no admin screens and is refused them", async () => {
   await v.ctx.close();
 });
 
-await step("sign out", async () => {
+await step("security tabs read their data once, not in a loop", async () => {
+  await page.goto(base + "/console/security", { waitUntil: "networkidle0" });
+  for (const [tab, api] of [["Rate Limiting", "/security/limits"], ["Bot & Policy", "/security/bots"]]) {
+    let n = 0;
+    const count = (r) => r.url().includes(api) && n++;
+    page.on("request", count);
+    await page.evaluate((t) => [...document.querySelectorAll("[role=tab]")].find((b) => b.textContent.trim() === t).click(), tab);
+    await page.waitForSelector(".fig b");
+    await new Promise((r) => setTimeout(r, 3000));
+    page.off("request", count);
+    if (n !== 1) throw new Error(`${tab}: ${n} requests in 3 s, expected 1`);
+  }
+});
+
+await step("sign out asks first", async () => {
   await page.goto(base + "/console/account", { waitUntil: "networkidle0" });
+  await page.$$eval("button", (bs) => bs.find((b) => b.textContent.trim().startsWith("Sign out"))?.focus());
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("dialog.ask[open]");
+  if (!(await page.evaluate(() => document.activeElement?.classList.contains("ask-ok")))) throw new Error("dialog did not open on its confirm button");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.ask")?.children.length);
+  await page.waitForFunction(() => document.activeElement?.textContent.trim().startsWith("Sign out"));
+  if (!(await page.evaluate(() => !!document.querySelector(".shell")))) throw new Error("Escape signed out");
   await clickText(page, "button", "Sign out");
+  await clickText(page, "dialog.ask[open] button", "Sign out");
   await page.waitForSelector("#si-user");
 });
 

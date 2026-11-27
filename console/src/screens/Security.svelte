@@ -1,10 +1,14 @@
 <script lang="ts">
+  import Pager from "../components/Pager.svelte";
+  import BotsTab from "../components/security/BotsTab.svelte";
+  import LimitsTab from "../components/security/LimitsTab.svelte";
+  import { paged, pageSize } from "../lib/paging.svelte";
   import Confirm from "../components/Confirm.svelte";
   import Icon from "../components/Icon.svelte";
   import Loadable from "../components/Loadable.svelte";
   import Meter from "../components/Meter.svelte";
   import Select, { type SelectOption } from "../components/Select.svelte";
-  import Spark from "../components/Spark.svelte";
+  import Trend from "../components/Trend.svelte";
   import StateWord from "../components/StateWord.svelte";
   import { failure } from "../lib/actions";
   import { ApiError, get, send } from "../lib/api";
@@ -280,6 +284,23 @@
     return list;
   });
 
+  // Pages of the three long lists; a new search or filter starts again on the first page.
+  let decisionsPage = $state(1);
+  let whitelistPage = $state(1);
+  let threatsPage = $state(1);
+  $effect(() => {
+    void searchFilter;
+    decisionsPage = 1;
+  });
+  $effect(() => {
+    void [wlSearch, wlTypeFilter];
+    whitelistPage = 1;
+  });
+  $effect(() => {
+    void [threatSearch, threatCategoryFilter];
+    threatsPage = 1;
+  });
+
   // Unban action
   async function unban(val: string | null): Promise<void> {
     if (!val) return;
@@ -389,7 +410,7 @@
 </div>
 
 <!-- SUB-TABS NAVIGATION -->
-<div class="seg" role="tablist" aria-label="Security sections" style="align-self: flex-start; margin-bottom: 0.25rem;">
+<div class="seg sec-tabs" role="tablist" aria-label="Security sections">
   <button
     type="button"
     class="seg-btn"
@@ -397,7 +418,7 @@
     role="tab"
     aria-selected={activeTab === "access"}
     onclick={() => (activeTab = "access")}>
-    <Icon name="security" />Access Control
+    <Icon name="shield-check" />Access Control
   </button>
   <button
     type="button"
@@ -406,7 +427,7 @@
     role="tab"
     aria-selected={activeTab === "threats"}
     onclick={() => (activeTab = "threats")}>
-    <Icon name="overview" />Threat Monitor
+    <Icon name="radar" />Threat Monitor
   </button>
   <button
     type="button"
@@ -415,7 +436,7 @@
     role="tab"
     aria-selected={activeTab === "limits"}
     onclick={() => (activeTab = "limits")}>
-    <Icon name="configuration" />Rate Limiting
+    <Icon name="gauge" />Rate Limiting
   </button>
   <button
     type="button"
@@ -424,7 +445,7 @@
     role="tab"
     aria-selected={activeTab === "bots"}
     onclick={() => (activeTab = "bots")}>
-    <Icon name="audit" />Bot & Policy
+    <Icon name="bot" />Bot & Policy
   </button>
 </div>
 
@@ -447,7 +468,7 @@
           <div class="fig">
             <span class="xs muted">Blocked</span>
             <b>{m.data ? count(blockedTotal) : "—"} <small>/{span(covered || 60)}</small></b>
-            <Spark values={(m.data?.points ?? []).map((p) => p.blocked)} hot label="Blocked requests per minute over the last hour" />
+            <Trend values={(m.data?.points ?? []).map((p) => p.blocked)} times={(m.data?.points ?? []).map((p) => p.at)} bad={blockedTotal > 0} format={(v) => `${count(v)} blocked`} label="Blocked requests per minute, last hour" />
           </div>
           <div class="fig">
             <span class="xs muted">AppSec</span>
@@ -464,7 +485,7 @@
     <!-- PRIMARY: ACCESS MANAGEMENT (TABLE, FILTERS, SWITCHER) -->
     <section class="box" aria-labelledby="h-access">
       <div class="box-h">
-        <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
+        <div class="sec-row sec-row-14">
           <h2 id="h-access">Access Management</h2>
           <div class="seg" role="radiogroup" aria-label="Access view selector">
             <button
@@ -516,13 +537,7 @@
         </div>
         <div class="field narrow">
           <label for="ban-dur">Duration</label>
-          <select class="in" id="ban-dur" bind:value={banDuration}>
-            <option value="1h">1 hour</option>
-            <option value="4h">4 hours</option>
-            <option value="24h">24 hours</option>
-            <option value="7d">7 days</option>
-            <option value="30d">30 days</option>
-          </select>
+          <Select full id="ban-dur" bind:value={banDuration} options={[{ value: "1h", label: "1 hour" }, { value: "4h", label: "4 hours" }, { value: "24h", label: "24 hours" }, { value: "7d", label: "7 days" }, { value: "30d", label: "30 days" }]} />
         </div>
         <div class="field">
           <label for="ban-rsn">Reason / Scenario</label>
@@ -542,12 +557,9 @@
       <form class="inline-form" onsubmit={addWhitelistEntry} novalidate>
         <div class="field narrow">
           <label for="wl-kind">Type</label>
-          <select class="in" id="wl-kind" bind:value={wlKind}>
-            <option value="ip">Single IP</option>
-            <option value="cidr">CIDR Subnet</option>
-          </select>
+          <Select full id="wl-kind" bind:value={wlKind} options={[{ value: "ip", label: "Single IP" }, { value: "cidr", label: "CIDR Subnet" }]} />
         </div>
-        <div class="field" style="flex: 1;">
+        <div class="field sec-grow">
           <label for="wl-val">{wlKind === "ip" ? "IP Address" : "CIDR Subnet"}</label>
           <input class="in" id="wl-val" bind:value={wlValue} placeholder={wlKind === "ip" ? "e.g. 182.10.131.205" : "e.g. 10.122.95.0/24"} autocomplete="off" spellcheck="false" />
         </div>
@@ -562,13 +574,12 @@
 
     <!-- VIEW 1: BANNED IPS TABLE -->
     {#if accessView === "banned"}
-      <div class="box-b" style="padding-bottom: 0.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;">
+      <div class="box-b sec-bar">
         <input
           type="search"
-          class="in"
+          class="in sec-find"
           bind:value={searchFilter}
-          placeholder="Search banned IP, scenario, or reason..."
-          style="width: 100%; max-width: 380px;" />
+          placeholder="Search banned IP, scenario, or reason..." />
         <span class="xs muted">
           {visibleDecisions.length} active {visibleDecisions.length === 1 ? "ban" : "bans"} from local rules
         </span>
@@ -584,11 +595,11 @@
                 <th scope="col">Scenario / Reason</th>
                 <th scope="col">Origin</th>
                 <th scope="col">Duration</th>
-                <th scope="col" style="text-align: right;">Action</th>
+                <th scope="col" class="num">Action</th>
               </tr>
             </thead>
             <tbody>
-              {#each visibleDecisions as d (d.id ?? d.value)}
+              {#each paged(visibleDecisions, decisionsPage, pageSize.n).rows as d (d.id ?? d.value)}
                 <tr>
                   <td><span class="id strong">{d.value}</span></td>
                   <td><span class="tag t-mute">{d.scope ?? "Ip"}</span></td>
@@ -603,7 +614,7 @@
                     {/if}
                   </td>
                   <td class="small muted">{d.duration ?? "—"}</td>
-                  <td style="text-align: right;">
+                  <td class="num">
                     {#if session.role === "admin"}
                       <Confirm sm label="Unban" confirm="Unban {d.value}" run={() => unban(d.value)} />
                     {:else}
@@ -614,18 +625,18 @@
               {/each}
             </tbody>
           </table>
+            <Pager bind:page={decisionsPage} total={visibleDecisions.length} noun="decisions" />
         {/snippet}
       </Loadable>
 
     <!-- VIEW 2: WHITELIST TABLE -->
     {:else}
-      <div class="box-b" style="padding-bottom: 0.5rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem; align-items: center;">
+      <div class="box-b sec-bar">
         <input
           type="search"
-          class="in"
+          class="in sec-find"
           bind:value={wlSearch}
-          placeholder="Search whitelisted IP or subnet..."
-          style="width: 100%; max-width: 360px;" />
+          placeholder="Search whitelisted IP or subnet..." />
 
         <div class="seg" role="radiogroup" aria-label="Whitelist type filter">
           <button
@@ -654,11 +665,11 @@
                 <th scope="col">Entry / Target</th>
                 <th scope="col">Type</th>
                 <th scope="col">Category</th>
-                <th scope="col" style="text-align: right;">Action</th>
+                <th scope="col" class="num">Action</th>
               </tr>
             </thead>
             <tbody>
-              {#each visibleWhitelist as item (item.kind + ':' + item.value)}
+              {#each paged(visibleWhitelist, whitelistPage, pageSize.n).rows as item (item.kind + ':' + item.value)}
                 <tr>
                   <td><span class="id strong">{item.value}</span></td>
                   <td>
@@ -669,7 +680,7 @@
                     {/if}
                   </td>
                   <td class="small muted">{item.category}</td>
-                  <td style="text-align: right;">
+                  <td class="num">
                     {#if session.role === "admin"}
                       <Confirm sm label="Remove" confirm="Remove {item.value}" run={() => removeWhitelistEntry(item.kind, item.value)} />
                     {:else}
@@ -680,6 +691,7 @@
               {/each}
             </tbody>
           </table>
+            <Pager bind:page={whitelistPage} total={visibleWhitelist.length} noun="entries" />
         {/snippet}
       </Loadable>
     {/if}
@@ -770,7 +782,7 @@
     <!-- PRIMARY: LIVE THREAT EVENTS -->
     <section class="box" aria-labelledby="h-threats">
       <div class="box-h">
-        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <div class="sec-row">
           <h2 id="h-threats">Threat Activity Feed</h2>
           <span class="tag t-ok">Real-time DFA</span>
         </div>
@@ -851,7 +863,7 @@
                 </tr>
               </thead>
               <tbody>
-                {#each filteredThreatEvents as evt (evt.id)}
+                {#each paged(filteredThreatEvents, threatsPage, pageSize.n).rows as evt (evt.id)}
                   {@const meta = CATEGORY_META[evt.category] ?? { label: evt.category, tone: "mute" }}
                   <tr>
                     <td class="col-who">
@@ -868,11 +880,13 @@
                       <span class="feed-rule xs muted" title="{evt.rule} ({evt.place})">{evt.rule} · {evt.place}</span>
                     </td>
                     <td class="col-result">
-                      {#if evt.action === "block"}
-                        <span class="tag t-bad">Blocked</span>
-                      {:else}
-                        <span class="tag t-mute">Logged</span>
-                      {/if}
+                      <div class="feed-result">
+                        {#if evt.action === "block"}
+                          <span class="tag t-bad">Blocked</span>
+                        {:else}
+                          <span class="tag t-mute">Logged</span>
+                        {/if}
+                      </div>
                     </td>
                     {#if session.role === "admin"}
                       <td class="col-acts">
@@ -888,6 +902,7 @@
                 {/each}
               </tbody>
             </table>
+            <Pager bind:page={threatsPage} total={filteredThreatEvents.length} noun="events" />
           </div>
         {/snippet}
       </Loadable>
@@ -901,7 +916,7 @@
           <h2 id="h-cats">Attack Categories</h2>
           <span class="xs muted">In-Memory DFA</span>
         </div>
-        <div class="box-b" style="padding: 0;">
+        <div class="box-b sec-flush">
           <div class="threat-bars">
             {#each (threatsData?.stats?.categories ?? []) as cat (cat.category)}
               {@const meta = CATEGORY_META[cat.category] ?? { label: cat.category, tone: "plain" }}
@@ -933,42 +948,44 @@
   </div>
 
 {:else if activeTab === "limits"}
-  <!-- FASE 3: RATE LIMITING TAB -->
-  <section class="box">
-    <div class="box-h">
-      <div>
-        <h2>Rate Limiting & Traffic Protection</h2>
-        <span class="xs muted">Fase 3 Roadmap · Integrated with limits.rs</span>
-      </div>
-      <div class="chips">
-        <span class="chip">Under Attack Mode <b>Standby</b></span>
-      </div>
-    </div>
-    <div class="box-b">
-      <p class="small muted">
-        Proteksi DDoS dan pembatasan frekuensi request per-client menggunakan Count-Min Sketch memory-safe (64 KiB per plugin).
-      </p>
-    </div>
-  </section>
-
+  <LimitsTab />
 {:else if activeTab === "bots"}
-  <!-- FASE 4: BOT & POLICIES TAB -->
-  <section class="box">
-    <div class="box-h">
-      <div>
-        <h2>Bot & Crawler Policies</h2>
-        <span class="xs muted">Fase 4 & 5 Roadmap</span>
-      </div>
-    </div>
-    <div class="box-b">
-      <p class="small muted">
-        Manajemen pemblokiran crawler AI agresif (Bytespider, ClaudeBot, GPTBot) dan kebijakan Geo-IP per negara.
-      </p>
-    </div>
-  </section>
+  <BotsTab />
 {/if}
 
 <style>
+  /* Formerly inline styles, which the console's CSP (style-src 'self') refuses. */
+  .sec-tabs {
+    align-self: flex-start;
+    margin-bottom: 0.25rem;
+  }
+  .sec-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .sec-row-14 {
+    gap: 14px;
+  }
+  .sec-grow {
+    flex: 1;
+  }
+  .sec-bar {
+    padding-bottom: 0.5rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+  .sec-find {
+    width: 100%;
+    max-width: 380px;
+  }
+  .sec-flush {
+    padding: 0;
+  }
   @container cd (min-width: 1000px) {
     .threats-cols {
       display: grid;
@@ -1085,16 +1102,18 @@
   }
   .feed-tbl th {
     padding: 10px 10px;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
-    color: var(--muted);
+    color: var(--ink);
     text-align: left;
     white-space: nowrap;
   }
+  /* Every cell sits on the middle of its row, between the row lines: the result and the
+     buttons as well as the attacker, request and threat beside them. */
   .feed-tbl td {
     height: auto;
     padding: 10px 10px;
-    vertical-align: top;
+    vertical-align: middle;
   }
   .feed-tbl th:first-child,
   .feed-tbl td:first-child {
@@ -1163,6 +1182,14 @@
     justify-content: flex-end;
     flex-wrap: nowrap;
     gap: 6px;
+  }
+  /* The result sits on the middle of the Ban/Whitelist buttons beside it (.btn.sm is 34 px). */
+  .feed-result {
+    display: flex;
+    align-items: center;
+  }
+  .feed-tbl.with-acts .feed-result {
+    min-height: 34px;
   }
   .sr {
     position: absolute;
@@ -1238,6 +1265,9 @@
       grid-column: 2;
       grid-row: 1;
       align-self: start;
+    }
+    .feed-tbl.with-acts .feed-result {
+      min-height: 0;
     }
     .feed-tbl td.col-req {
       grid-column: 1 / -1;

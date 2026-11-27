@@ -1,11 +1,16 @@
 <script lang="ts">
+  import Pager from "../components/Pager.svelte";
+  import { paged, pageSize } from "../lib/paging.svelte";
   import Loadable from "../components/Loadable.svelte";
   import Meter from "../components/Meter.svelte";
   import StateWord from "../components/StateWord.svelte";
   import { clock, date, relative, when } from "../lib/format";
   import { certLabel, EXPIRING_DAYS, type Tone } from "../lib/health";
   import { status } from "../lib/live.svelte";
-  import { href, route, setQuery } from "../lib/router.svelte";
+  import Confirm from "../components/Confirm.svelte";
+  import Search from "../components/Search.svelte";
+  import Sheet from "../components/Sheet.svelte";
+  import { href, navigate, route, setQuery } from "../lib/router.svelte";
   import { isAdmin } from "../lib/session.svelte";
   import type { AcmeSite, Certificate } from "../lib/types";
   import { rowPick } from "../lib/rowpick";
@@ -62,9 +67,31 @@
     }
   }
 
+  const filter = $derived((route.query.get("q") ?? "").trim().toLowerCase());
+  const shown = $derived(filter ? rows.filter((r) => r.name.toLowerCase().includes(filter) || r.hosts.some((h) => h.toLowerCase().includes(filter))) : rows);
+  // A page of the list; a new search starts again on the first page.
+  let page = $state(1);
+  const pg = $derived(paged(shown, page, pageSize.n));
+  $effect(() => {
+    void filter;
+    page = 1;
+  });
   const expiring = $derived(rows.filter((r) => r.tone === "warn" || r.tone === "bad").length);
-  const selectedName = $derived(route.query.get("c") ?? rows[0]?.name ?? null);
+  // Nothing is open until a row is picked; ?c= keeps the open certificate in the address.
+  const selectedName = $derived(route.query.get("c"));
   const sel = $derived(rows.find((r) => r.name === selectedName) ?? null);
+  // Sites whose hosts this certificate serves (SNI picks it for them). Deleting it leaves
+  // them to another matching certificate or to none; a site that names it in `cert:` makes
+  // the removal fail validation in the review.
+  const serves = $derived(
+    sel?.cert ? (s.data?.sites ?? []).filter((x) => x.certificate === sel.cert!.name || (x.certificate && certLabel(x.certificate) === sel.name)).map((x) => x.id) : [],
+  );
+
+  async function remove(name: string): Promise<void> {
+    // The removal goes through the same review as any edit: the form opens on its diff and
+    // validation, and nothing changes until Apply there.
+    navigate(href("configuration/form", { section: "certificate", id: name, remove: "1" }));
+  }
 </script>
 
 <div class="head">
@@ -77,20 +104,20 @@
       </div>
     {/if}
   </div>
+  <div class="acts"><Search label="Search certificates" placeholder="Search certificates" /></div>
 </div>
 
-<div class="cols wide">
-  <section class="box" aria-label="All certificates">
-    <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} empty={rows.length === 0} emptyText="No certificates: every listener is plain HTTP">
+<section class="box" aria-label="All certificates">
+    <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} empty={shown.length === 0} emptyText={filter ? `No certificate matches “${filter}”` : "No certificates: every listener is plain HTTP"}>
       {#snippet children()}
         <table class="tbl">
           <thead>
             <tr><th scope="col">Name</th><th scope="col">Hosts</th><th scope="col">Source</th><th scope="col">Expires</th><th scope="col">State</th></tr>
           </thead>
           <tbody use:rowPick>
-            {#each rows as r (r.name)}
+            {#each pg.rows as r (r.name)}
               <tr class:sel={r.name === selectedName}>
-                <td><button type="button" class="rowbtn" aria-pressed={r.name === selectedName} onclick={() => setQuery("c", r.name)}>{r.name}</button></td>
+                <td><button type="button" class="rowbtn" data-name={r.name} aria-haspopup="dialog" onclick={() => setQuery("c", r.name)}>{r.name}</button></td>
                 <td class="id c1">{r.hosts[0] ?? ""}{#if r.hosts.length > 1}{" "}<span class="xs muted">+{r.hosts.length - 1}</span>{/if}</td>
                 <td class="small hide-s">{r.source}</td>
                 <td class="c2">
@@ -103,17 +130,20 @@
             {/each}
           </tbody>
         </table>
+      <Pager bind:page total={shown.length} noun="certificates" />
       {/snippet}
     </Loadable>
-  </section>
+</section>
 
-  {#if sel}
-    <section class="box" aria-labelledby="h-cert">
-      <div class="box-h">
-        <h2 id="h-cert" class="id">{sel.name}</h2>
-        <StateWord tone={sel.tone} word={sel.acme?.last_error ? "Renewal failing" : sel.word} color />
-      </div>
-      <div class="box-b">
+<Sheet name={sel?.name ?? null} headingId="h-cert" onclose={() => setQuery("c", "")}>
+  {#snippet head()}
+    {#if sel}
+      <h2 id="h-cert" class="id" tabindex="-1">{sel.name}</h2>
+      <StateWord tone={sel.tone} word={sel.acme?.last_error ? "Renewal failing" : sel.word} color />
+    {/if}
+  {/snippet}
+  {#snippet children()}
+    {#if sel}
         <dl class="kv">
           <dt>Hosts</dt>
           <dd class="id">{#each sel.hosts as h, i (h)}{#if i}<br />{/if}{h}{/each}</dd>
@@ -136,6 +166,10 @@
             <dt>Renewal</dt>
             <dd class="muted">Replace the file; conduit reloads it</dd>
           {/if}
+          {#if serves.length}
+            <dt>Serves</dt>
+            <dd>{#each serves as id, i (id)}{#if i}{", "}{/if}<a class="id" href={href("sites", { s: id })}>{id}</a>{/each}</dd>
+          {/if}
         </dl>
         {#if sel.acme?.last_error}
           <div class="notice n-bad" role="status">
@@ -150,10 +184,18 @@
             </ul>
           </div>
         {/if}
-      </div>
-      {#if isAdmin() && sel.source === "File"}
-        <div class="box-f"><a class="btn" href={href("configuration/form", { section: "certificate", id: sel.name })}>Edit</a></div>
+    {/if}
+  {/snippet}
+  {#snippet foot()}
+      {#if sel && isAdmin() && sel.source === "File"}
+          <a class="btn" href={href("configuration/form", { section: "certificate", id: sel.name })}>Edit</a>
+          <Confirm label="Delete" confirm="Review deleting {sel.name}" run={() => remove(sel.name)} />
+          {#if serves.length}
+            <span class="xs muted">HTTPS for {serves.length === 1 ? "this site" : `these ${serves.length} sites`} then needs another certificate.</span>
+          {/if}
+      {:else if sel && isAdmin() && sel.source === "ACME"}
+          <span class="xs muted">Issued for site <a class="id" href={href("sites", { s: sel.name })}>{sel.name}</a>; it goes away with the site or when the site stops using ACME.</span>
       {/if}
-    </section>
-  {/if}
-</div>
+  {/snippet}
+</Sheet>
+

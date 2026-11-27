@@ -33,6 +33,16 @@ export function poolSummary(pools: Pool[]): PoolSummary {
   return s;
 }
 
+/** One pool's state in a word, worst first: down, ejected, not checked, healthy. */
+export function poolHealth(p: Pool): { tone: Tone; word: string } {
+  const t = poolSummary([p]);
+  if (!t.total) return { tone: "off", word: "No backends" };
+  if (t.bad) return { tone: "bad", word: t.bad === t.total ? "Down" : `${t.bad} of ${t.total} down` };
+  if (t.warn) return { tone: "warn", word: t.warn === t.total ? "Ejected" : `${t.warn} of ${t.total} ejected` };
+  if (t.off) return { tone: "off", word: "Not checked" };
+  return { tone: "ok", word: "Healthy" };
+}
+
 /** "3 / 4 healthy", leaving out backends nothing checks; "5 not checked" when none is. */
 export function healthCount(h: PoolSummary): string {
   const checked = h.total - h.off;

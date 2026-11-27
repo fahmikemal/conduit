@@ -5,7 +5,7 @@
 export interface Field {
   key: string;
   label: string;
-  type: "text" | "list" | "bool" | "duration" | "size" | "int" | "enum" | "upstream" | "cert" | "path" | "backends";
+  type: "text" | "secret" | "list" | "bool" | "duration" | "size" | "int" | "enum" | "upstream" | "cert" | "path" | "backends" | "codes" | "switch" | Structured;
   help: string;
   default: string | null;
   choices: string[];
@@ -13,12 +13,21 @@ export interface Field {
   example: string;
 }
 
+/** Fields whose whole value (a map or a list of maps) is edited by its own control; the input
+ * holds the value as JSON. */
+export type Structured = "plugins" | "files" | "mtls" | "real_ip" | "match";
+export const STRUCTURED: readonly string[] = ["plugins", "files", "mtls", "real_ip", "match"];
+
 export interface Section {
-  id: "site" | "upstream" | "certificate";
+  /** `site`, `upstream`, `certificate`, or a section that exists once (`cache`, `tls`, ...). */
+  id: string;
   title: string;
-  /** Items live in a list (`sites`) or a map (`upstreams`). */
+  about?: string;
+  /** Items live in a list (`sites`) or a map (`upstreams`); a section that exists once has
+   * its path here instead. */
   list?: string;
   map?: string;
+  single?: string;
   /** The path of one item, `{id}` standing for its id. */
   item: string;
   fields: Field[];
@@ -28,6 +37,8 @@ export interface Section {
 
 export interface Schema {
   sections: Section[];
+  /** The sections that exist once, edited as a whole page each. */
+  settings?: Section[];
   notes: string;
 }
 
@@ -63,6 +74,12 @@ export function getIn(v: unknown, key: string): unknown {
 /** A stored value as the text of its input ("" when absent). */
 export function toInput(f: Field, v: unknown): string {
   if (v === undefined || v === null) return "";
+  // A secret never comes back: the input stays empty and empty keeps it.
+  if (f.type === "secret") return "";
+  if (STRUCTURED.includes(f.type)) return JSON.stringify(v);
+  // `cache: true` and `cache: { ... }` are both on.
+  if (f.type === "switch") return v === false ? "false" : "true";
+  if (f.type === "codes" && Array.isArray(v)) return v.map(String).join(", ");
   if (f.type === "list" && Array.isArray(v)) return v.map(String).join("\n");
   if (f.type === "backends" && Array.isArray(v)) {
     return v
@@ -86,7 +103,25 @@ const SIZE = /^\d+\s*[kmgKMG]?$/;
 export function fromInput(f: Field, text: string): { value?: unknown; error?: string } {
   const t = text.trim();
   if (!t) return f.required ? { error: `${f.label} is required` } : {};
+  if (STRUCTURED.includes(f.type)) {
+    let value: unknown;
+    try {
+      value = JSON.parse(t);
+    } catch {
+      return { error: `${f.label} could not be read` };
+    }
+    // Nothing set is the same as the key being absent.
+    if (value === null || (Array.isArray(value) && !value.length) || (typeof value === "object" && !Array.isArray(value) && !Object.keys(value as object).length)) return {};
+    return { value };
+  }
   switch (f.type) {
+    case "switch":
+      return t === "true" ? { value: true } : {};
+    case "codes": {
+      const codes = t.split(/[\s,]+/).filter(Boolean);
+      if (!codes.every((c) => /^[1-5]\d\d$/.test(c))) return { error: `${f.label} are HTTP statuses such as 200, 204` };
+      return { value: codes.map(Number) };
+    }
     case "list": {
       const items = t.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
       return items.length ? { value: items } : { error: `${f.label} needs at least one entry` };
@@ -129,7 +164,13 @@ export function fromInput(f: Field, text: string): { value?: unknown; error?: st
   }
 }
 
-const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+/** JSON with the keys of every map sorted, so two equal values read the same. */
+function canonical(v: unknown): string {
+  return JSON.stringify(v ?? null, (_, x: unknown) =>
+    x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x,
+  );
+}
+export const same = (a: unknown, b: unknown): boolean => canonical(a) === canonical(b);
 
 /** Put `value` at `a.b` of an object, creating the maps on the way. */
 function setIn(o: Record<string, unknown>, key: string, value: unknown): void {
@@ -151,15 +192,46 @@ export interface Plan {
 export function plan(s: Section, original: unknown, inputs: Record<string, string>, name = "", targetPath = ""): Plan {
   const errors: Record<string, string> = {};
   const values: Record<string, unknown> = {};
+  // A pool's health check switched off removes `health_check` as a whole: a pool without
+  // one is not checked, an empty one would be checked with the defaults.
+  const healthOff = (inputs["health_check.type"] ?? "") === "off";
+  const skipped = (key: string) => healthOff && key.startsWith("health_check.");
   for (const f of s.fields) {
+    if (skipped(f.key)) continue;
     const r = fromInput(f, inputs[f.key] ?? "");
     if (r.error) errors[f.key] = r.error;
     else if ("value" in r) values[f.key] = r.value;
   }
   if (Object.keys(errors).length) return { ops: [], errors };
-  if (original === null) {
+
+  // Cache: its switch and its settings are one value (`true`, or the settings).
+  const cacheSwitch = s.fields.some((f) => f.key === "cache" && f.type === "switch");
+  const inCache = (key: string) => cacheSwitch && (key === "cache" || key.startsWith("cache."));
+  const cacheValue = (before: unknown): unknown => {
+    if (values["cache"] !== true) return undefined;
+    const obj: Record<string, unknown> = before && typeof before === "object" ? { ...(before as Record<string, unknown>) } : {};
+    for (const f of s.fields)
+      if (f.key.startsWith("cache.")) {
+        const k = f.key.slice(6);
+        if (f.key in values) obj[k] = values[f.key];
+        else delete obj[k];
+      }
+    return Object.keys(obj).length ? obj : true;
+  };
+
+  const whole = (): Record<string, unknown> => {
     const obj: Record<string, unknown> = {};
-    for (const f of s.fields) if (f.key in values) setIn(obj, f.key, values[f.key]);
+    for (const f of s.fields) if (f.key in values && !inCache(f.key)) setIn(obj, f.key, values[f.key]);
+    if (cacheSwitch) {
+      const c = cacheValue(undefined);
+      if (c !== undefined) obj["cache"] = c;
+    }
+    return obj;
+  };
+
+  if (s.single) original ??= {};
+  if (original === null) {
+    const obj = whole();
     if (s.map) {
       if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return { ops: [], errors: { name: "Name: letters, digits, '.', '_' and '-'" } };
       return { ops: [{ op: "set", path: itemPath(s, name), value: obj }], errors };
@@ -169,10 +241,13 @@ export function plan(s: Section, original: unknown, inputs: Record<string, strin
   const scalarPool = s.id === "upstream" && typeof original === "string";
   if (scalarPool) original = poolValue(original);
   const id = s.map ? name : String(getIn(original, s.id === "certificate" ? "name" : "id") ?? "");
-  const base = targetPath || itemPath(s, id);
+  const base = targetPath || s.single || itemPath(s, id);
   const ops: Op[] = [];
   for (const f of s.fields) {
+    if (skipped(f.key) || inCache(f.key)) continue;
     const before = getIn(original, f.key);
+    // An empty secret input keeps the stored secret.
+    if (f.type === "secret" && !(inputs[f.key] ?? "").trim()) continue;
     const after = values[f.key];
     // A value equal to what the input showed is no change (e.g. a backend written as a map
     // with weight 1 reads back as plain text).
@@ -183,10 +258,52 @@ export function plan(s: Section, original: unknown, inputs: Record<string, strin
       ops.push({ op: "set", path: `${base}.${f.key}`, value: after });
     }
   }
-  if (scalarPool && ops.length) {
-    const obj: Record<string, unknown> = {};
-    for (const f of s.fields) if (f.key in values) setIn(obj, f.key, values[f.key]);
-    return { ops: [{ op: "set", path: base, value: obj }], errors };
+  if (healthOff && getIn(original, "health_check") != null) ops.push({ op: "remove", path: `${base}.health_check` });
+  if (cacheSwitch) {
+    const before = getIn(original, "cache");
+    const after = cacheValue(before);
+    if (!same(before, after)) ops.push(after === undefined ? { op: "remove", path: `${base}.cache` } : { op: "set", path: `${base}.cache`, value: after });
   }
-  return { ops, errors };
+  if (scalarPool && ops.length) return { ops: [{ op: "set", path: base, value: whole() }], errors };
+  return { ops: tidy(ops, original, base, !!s.single), errors };
+}
+
+/**
+ * Sets before removes, and a remove that would leave its map empty removes the map instead
+ * (a map left empty would still turn its feature on; the file editor refuses to empty a
+ * block map key by key). A section that exists once and is left with nothing is removed.
+ */
+function tidy(ops: Op[], original: unknown, base: string, single: boolean): Op[] {
+  // A plain copy: the original may be a reactive proxy, which structuredClone refuses.
+  const after = JSON.parse(JSON.stringify(original ?? {})) as Record<string, unknown>;
+  const rel = (path: string) => path.slice(base.length + 1);
+  for (const op of ops) {
+    if (op.op === "set") setIn(after, rel(op.path), op.value);
+    else if (op.op === "remove") delIn(after, rel(op.path));
+  }
+  const empty = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length;
+  const sets = ops.filter((o) => o.op !== "remove");
+  const removes = new Set<string>();
+  for (const op of ops.filter((o) => o.op === "remove")) {
+    let key = rel(op.path);
+    while (key.includes(".") && empty(getIn(after, key.slice(0, key.lastIndexOf("."))))) key = key.slice(0, key.lastIndexOf("."));
+    if (single && !Object.keys(after).length) {
+      // Nothing left: the whole section goes.
+      return [{ op: "remove", path: base }];
+    }
+    removes.add(key);
+  }
+  // A remove inside a map that is itself removed is part of that remove.
+  const keys = [...removes].filter((k) => ![...removes].some((o) => o !== k && k.startsWith(o + ".")));
+  return [...sets, ...keys.map((k) => ({ op: "remove" as const, path: `${base}.${k}` }))];
+}
+
+function delIn(o: Record<string, unknown>, key: string): void {
+  const parts = key.split(".");
+  let cur: unknown = o;
+  for (const p of parts.slice(0, -1)) {
+    if (!cur || typeof cur !== "object") return;
+    cur = (cur as Record<string, unknown>)[p];
+  }
+  if (cur && typeof cur === "object") delete (cur as Record<string, unknown>)[parts[parts.length - 1] as string];
 }

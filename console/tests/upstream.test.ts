@@ -45,3 +45,34 @@ describe("upstream configuration targets", () => {
     expect(namedPoolNames(["api", "api.v1", "site:app", "site:app:rule1.1"])).toEqual(["api", "api.v1"]);
   });
 });
+
+import { actionOf, describeMatch, describePlugin, empty, headerMatch, pluginOf, put, strMatch, toHeaderMatch, toStrMatch } from "../src/lib/struct";
+
+describe("structured editors", () => {
+  test("put leaves out what is empty and keeps the other keys", () => {
+    expect(put({ a: 1, keep: "x" }, "a", "")).toEqual({ keep: "x" });
+    expect(put({ keep: "x" }, "list", [])).toEqual({ keep: "x" });
+    expect(put({}, "m", { set: {}, remove: [] })).toEqual({});
+    expect(put({}, "n", 0)).toEqual({ n: 0 });
+    expect(empty(false)).toBe(false);
+  });
+  test("string and header conditions round-trip", () => {
+    expect(strMatch({ prefix: "/api" })).toEqual({ kind: "prefix", value: "/api" });
+    expect(strMatch(undefined)).toEqual({ kind: "", value: "" });
+    expect(toStrMatch("regex", "^/x")).toEqual({ regex: "^/x" });
+    expect(toStrMatch("exact", "")).toBeUndefined();
+    for (const h of [{ present: true }, { present: false }, { equals: "1" }, { regex: "^a" }]) {
+      const m = headerMatch(h);
+      expect(toHeaderMatch(m.kind, m.value)).toEqual(h);
+    }
+  });
+  test("summaries", () => {
+    expect(describeMatch({ method: ["GET"], path: { prefix: "/api" }, headers: { "X-Key": { present: true } } })).toBe("GET · path starts /api · header X-Key");
+    expect(describePlugin("rate_limit", { requests: 100, per: "1m" })).toBe("100 per 1m by client_ip");
+    expect(describePlugin("crowdsec", null)).toBe("decisions only");
+    expect(describePlugin("rules", [{}, {}])).toBe("2 rules");
+    expect(pluginOf({ block_exploits: null })).toEqual({ id: "block_exploits", config: null });
+    expect(actionOf({ redirect: { to: "/" } }).kind).toBe("redirect");
+    expect(actionOf({ deny: 410 })).toEqual({ kind: "deny", config: 410 });
+  });
+});

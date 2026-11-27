@@ -7,13 +7,17 @@ import path from "node:path";
 const [base, out, only, widthsArg, themesArg] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const axeSrc = fs.readFileSync(new URL("../node_modules/axe-core/axe.min.js", import.meta.url), "utf8");
-const screens = (only ?? "sign-in,overview,sites,upstreams,certificates,security,cache,configuration,editor,form,audit,access,account").split(",");
+const screens = (only ?? "sign-in,overview,sites,upstreams,certificates,security,security-limits,security-bots,cache,configuration,editor,form,form-plugins,audit,access,account").split(",");
 const paths = {
   "sign-in": "/console/", overview: "/console/", sites: "/console/sites", upstreams: "/console/upstreams",
   certificates: "/console/certificates", security: "/console/security", cache: "/console/cache",
   configuration: "/console/configuration", editor: "/console/configuration/edit", form: "/console/configuration/form?section=site&id=app", audit: "/console/audit",
   access: "/console/access", account: "/console/account",
+  "security-limits": "/console/security", "security-bots": "/console/security",
+  "form-plugins": "/console/configuration/form?section=site&id=api&open=Plugins&add=bots",
 };
+// Screens that are a tab of another: the tab's name, clicked once the screen is shown.
+const tabs = { "security-limits": "Rate Limiting", "security-bots": "Bot & Policy" };
 const widths = (widthsArg ?? "2560,1920,1440,1024,375").split(",").map(Number);
 const themes = (themesArg ?? "light,dark").split(",");
 const user = process.env.CONSOLE_USER ?? "root";
@@ -51,6 +55,10 @@ for (const theme of themes) {
         }
         await page.goto(base + paths[name], { waitUntil: "networkidle0" });
         await page.waitForSelector("main h1", { timeout: 10000 });
+        if (tabs[name]) {
+          await page.evaluate((t) => [...document.querySelectorAll("[role=tab]")].find((b) => b.textContent.trim() === t)?.click(), tabs[name]);
+          await new Promise((r) => setTimeout(r, 800));
+        }
       }
       await new Promise((r) => setTimeout(r, 400));
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

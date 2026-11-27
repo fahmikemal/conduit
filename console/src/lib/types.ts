@@ -44,6 +44,8 @@ export interface SiteStatus {
     stale_if_error_seconds: number;
     match: boolean;
   } | null;
+  /** What the site has in the shared cache now; null when the site does not cache. */
+  cache_usage?: { objects: number; bytes: number } | null;
   plugins: string[];
   mtls: "optional" | "required" | null;
   certificate: string | null;
@@ -294,3 +296,70 @@ export interface ThreatResponse {
 }
 
 
+
+/** `GET /api/v1/security/limits`: every rate_limit and concurrency in the running configuration. */
+export interface LimitRule {
+  site: string;
+  /** Position in the site's plugin list, from 1. */
+  rule: number;
+  kind: "rate_limit" | "concurrency";
+  requests?: number;
+  per_seconds?: number;
+  max?: number;
+  key: string;
+  match: string | null;
+  status: number;
+  mode: "block" | "log";
+  block_for_seconds?: number | null;
+  /** Since the rule's settings last changed. */
+  refused: number;
+  logged: number;
+}
+
+/** A key that went over a limit (header keys come as a fingerprint, never the value). */
+export interface LimitHit {
+  site: string;
+  rule: number;
+  kind: "rate_limit" | "concurrency";
+  who: string;
+  client: string | null;
+  refused: number;
+  logged: number;
+  first_seen: number;
+  last_seen: number;
+  /** Unix seconds a `block_for` penalty ends, while it lasts. */
+  blocked_until: number | null;
+}
+
+export interface LimitsResponse {
+  rules: LimitRule[];
+  recent: LimitHit[];
+  blocked_now: number;
+}
+
+/** `GET /api/v1/security/bots`. */
+export interface BotPolicyRow {
+  site: string;
+  rule: number;
+  policy: Record<string, "allow" | "log" | "block">;
+  verify_search_engines: boolean;
+  status: number;
+  match: string | null;
+}
+
+export interface BotAgentRow {
+  name: string;
+  kind: string;
+  requests: number;
+  blocked: number;
+  logged: number;
+  /** Clients that named this search engine from an address that is not its. */
+  fake: number;
+  last_seen: number;
+}
+
+export interface BotsResponse {
+  policies: BotPolicyRow[];
+  agents: BotAgentRow[];
+  catalogue: Record<string, string[]>;
+}

@@ -301,6 +301,37 @@ needs its sandbox turned off, which was not done); a manual screen-reader pass;
 `.github/workflows/console.yml` has not yet run in CI; visual baselines are per platform and
 kept out of the repository; benchmarks and the 24-hour soak with management on are deferred.
 
+### Since 12 November
+
+What changed after the record above (the console is the `console/` tree; each item has its
+tests in `console/tests/` and its steps in `console/e2e/`):
+
+- **Editor.** CodeMirror 6 with YAML highlighting replaced the text area; change marks,
+  merge and conflict markers stay as described.
+- **Forms.** Plugin forms (`console/src/components/fields/PluginsEditor.svelte`) for every
+  plugin, presets for common rate limits, match conditions, `real_ip`, mTLS, files and
+  backends; an upstream is edited where its configuration lives (a named pool or a site's
+  inline one).
+- **Overview.** Traffic tiles with a trend line per figure; health of many backends as one
+  proportional bar; the route map.
+- **Security** is four tabs. *Access*: active CrowdSec decisions, ban and unban (sent to the
+  Local API as an alert), the allowlist file. *Threats*: `block_exploits` detections by
+  category and the latest events, as a table or as cards. *Rate limiting*: every
+  `rate_limit` and `concurrency` with its mode and refusals, the clients over a limit lately
+  and those serving a `block_for` penalty, ban from there. *Bots*: each site's `bots` policy,
+  the known bots seen with requests, refused, logged and fake search engines, and what each
+  kind covers. Endpoints: `GET /security/decisions`, `/threats`, `/limits`, `/bots`,
+  `/whitelist`; `POST /security/ban`, `/unban`, `/whitelist` ([management.md](../management.md)).
+- **Long lists** page (25 rows by default, the choice remembered in the browser) and search
+  through the URL, so a filtered view can be linked.
+- A tab reads its data once when shown and then on a timer only while the page is visible;
+  an e2e step counts the requests to catch a read loop.
+
+Verification on 27 November: `bun test` 69, `svelte-check` with no warnings, the browser
+flows of `console/e2e/flows.mjs` and the screen captures (axe-core, CSP, overflow) pass;
+Rust 231 unit, 45 end-to-end and 32 management tests. Visual baselines were not refreshed
+for the new screens.
+
 ## Decisions to make before 5a
 
 1. **Console language:** English only, or English and Indonesian from the start (strings

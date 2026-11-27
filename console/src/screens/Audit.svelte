@@ -1,14 +1,15 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import Loadable from "../components/Loadable.svelte";
+  import Pager from "../components/Pager.svelte";
+  import Select from "../components/Select.svelte";
   import StateWord from "../components/StateWord.svelte";
-  import { failure } from "../lib/actions";
   import { ApiError, get } from "../lib/api";
   import { when } from "../lib/format";
   import { route, setQuery } from "../lib/router.svelte";
-  import { toast } from "../lib/ui.svelte";
+  import { PAGE_SIZES, pageSize } from "../lib/paging.svelte";
   import type { AuditRecord } from "../lib/types";
 
-  const PAGE = 50;
   const ranges = { "1d": ["Last 24 hours", 86_400], "7d": ["Last 7 days", 7 * 86_400], "30d": ["Last 30 days", 30 * 86_400], all: ["All time", 0] } as const;
   type Range = keyof typeof ranges;
   const families = ["auth", "config", "cache", "user", "token"];
@@ -37,11 +38,17 @@
   let error = $state<ApiError | null>(null);
   let loading = $state(true);
   let more = $state(false);
-  let loadingMore = $state(false);
   let since = 0;
 
+  // The log is read a page at a time, newest first. The server pages by "before this id", so
+  // each page remembers where the next one starts: Newer goes back along that list and Older
+  // extends it.
+  let page = $state(1);
+  let starts: number[] = [0];
+  let filters = $state(0);
+
   function query(before?: number): string {
-    const p = new URLSearchParams({ limit: String(PAGE) });
+    const p = new URLSearchParams({ limit: String(pageSize.n) });
     if (q) p.set("q", q);
     if (actor) p.set("actor", actor);
     if (action) p.set("action", action);
@@ -54,17 +61,28 @@
   let generation = 0;
   let reload = $state(0);
   $effect(() => {
-    // Re-run whenever a filter changes (or Retry is pressed).
-    void [q, actor, action, range, failedOnly, reload];
+    // A filter change (or a new page size) starts again from the newest event.
+    void [q, actor, action, range, failedOnly, pageSize.n];
     const span = ranges[range][1];
     since = span ? Math.floor(Date.now() / 1000) - span : 0;
+    starts = [0];
+    page = 1;
+    filters = untrack(() => filters) + 1;
+  });
+  $effect(() => {
+    void [filters, reload];
+    const p = page;
+    const before = starts[p - 1];
+    if (before === undefined) return void (page = 1);
     const gen = ++generation;
     loading = true;
-    get<{ audit: AuditRecord[] }>(query())
+    get<{ audit: AuditRecord[] }>(query(before || undefined))
       .then((r) => {
         if (gen !== generation) return;
         rows = r.audit;
-        more = r.audit.length === PAGE;
+        more = r.audit.length === pageSize.n;
+        const last = r.audit.at(-1);
+        if (last) starts[p] = last.id;
         error = null;
       })
       .catch((e) => {
@@ -75,23 +93,6 @@
         if (gen === generation) loading = false;
       });
   });
-
-  async function older(): Promise<void> {
-    const last = rows.at(-1);
-    if (!last || loadingMore) return;
-    loadingMore = true;
-    const gen = generation;
-    try {
-      const r = await get<{ audit: AuditRecord[] }>(query(last.id));
-      if (gen !== generation) return;
-      rows = [...rows, ...r.audit];
-      more = r.audit.length === PAGE;
-    } catch (e) {
-      toast("bad", "Could not load older events", failure(e));
-    } finally {
-      loadingMore = false;
-    }
-  }
 
   const failedCount = $derived(rows.filter((r) => r.outcome !== "ok").length);
   const filtered = $derived(!!(q || actor || action || failedOnly || range !== "7d"));
@@ -132,8 +133,7 @@
     <h1 tabindex="-1">Audit</h1>
     {#if !loading || rows.length}
       <div class="chips">
-        <span class="chip"><b>{rows.length}{more ? "+" : ""}</b> events</span>
-        {#if failedCount}<span class="chip"><b>{failedCount}</b> failed</span>{/if}
+        {#if failedCount}<span class="chip"><b>{failedCount}</b> failed on this page</span>{/if}
       </div>
     {/if}
   </div>
@@ -141,18 +141,9 @@
 
 <div class="filters" role="search" aria-label="Filter events">
   <input class="in search" type="search" aria-label="Search events" placeholder="Search" value={typed} oninput={(e) => onSearch(e.currentTarget.value)} />
-  <select class="in" aria-label="Actor" value={actor} onchange={(e) => setQuery("actor", e.currentTarget.value)}>
-    <option value="">All actors</option>
-    {#each actors as a (a)}<option value={a}>{a}</option>{/each}
-    {#if actor && !actors.includes(actor)}<option value={actor}>{actor}</option>{/if}
-  </select>
-  <select class="in" aria-label="Action" value={action} onchange={(e) => setQuery("action", e.currentTarget.value)}>
-    <option value="">All actions</option>
-    {#each families as f (f)}<option value={f}>{f}</option>{/each}
-  </select>
-  <select class="in" aria-label="Time range" value={range} onchange={(e) => setQuery("range", e.currentTarget.value === "7d" ? "" : e.currentTarget.value)}>
-    {#each Object.entries(ranges) as [k, [label]] (k)}<option value={k}>{label}</option>{/each}
-  </select>
+  <Select ariaLabel="Actor" value={actor} minWidth="150px" onchange={(v) => setQuery("actor", v)} options={[{ value: "", label: "All actors" }, ...actors.map((a) => ({ value: a, label: a })), ...(actor && !actors.includes(actor) ? [{ value: actor, label: actor }] : [])]} />
+  <Select ariaLabel="Action" value={action} minWidth="150px" onchange={(v) => setQuery("action", v)} options={[{ value: "", label: "All actions" }, ...families.map((f) => ({ value: f, label: f }))]} />
+  <Select ariaLabel="Time range" value={range} minWidth="150px" onchange={(v) => setQuery("range", v === "7d" ? "" : v)} options={Object.entries(ranges).map(([k, [label]]) => ({ value: k, label }))} />
   <button type="button" class="btn" class:on={failedOnly} aria-pressed={failedOnly} onclick={() => setQuery("failed", failedOnly ? "" : "1")}><span class="g g-bad"></span>Failed only</button>
   {#if filtered}<button type="button" class="btn quiet" onclick={reset}>Clear</button>{/if}
 </div>
@@ -178,11 +169,9 @@
           {/each}
         </tbody>
       </table>
-      {#if more}
-        <div class="box-f">
-          <button class="btn sm" type="button" onclick={older} disabled={loadingMore} aria-busy={loadingMore}>{#if loadingMore}<span class="spin" aria-hidden="true"></span>{/if}Load older</button>
-        </div>
-      {/if}
+      <!-- Kept while it can change anything: more pages, or a page longer than the shortest size
+           (so a page of 100 can go back to 25). -->
+      {#if more || page > 1 || rows.length > PAGE_SIZES[0]}<Pager bind:page total={null} shown={rows.length} hasNext={more} busy={loading} noun="events" />{/if}
     {/snippet}
   </Loadable>
 </section>

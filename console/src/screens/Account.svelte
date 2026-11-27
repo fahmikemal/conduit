@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Pager from "../components/Pager.svelte";
+  import { paged, pageSize } from "../lib/paging.svelte";
+  import Ask from "../components/Ask.svelte";
   import Confirm from "../components/Confirm.svelte";
   import Icon from "../components/Icon.svelte";
   import Loadable from "../components/Loadable.svelte";
@@ -9,6 +12,8 @@
   import { toast } from "../lib/ui.svelte";
   import type { SessionInfo } from "../lib/types";
 
+  let leaving = $state(false);
+  let sessionsPage = $state(1);
   let current = $state("");
   let next = $state("");
   let busy = $state(false);
@@ -72,8 +77,14 @@
     <h1 tabindex="-1">Account</h1>
     <div class="chips"><span class="chip id">{session.name}</span><span class="chip">{session.role}</span></div>
   </div>
-  <button class="btn" type="button" onclick={logout}><Icon name="signout" />Sign out</button>
+  <button class="btn" type="button" aria-haspopup="dialog" onclick={() => (leaving = true)}><Icon name="signout" />Sign out</button>
 </div>
+
+<Ask bind:open={leaving} title="Sign out?" confirm="Sign out" run={logout}>
+  <p>
+    You will need to sign in again to use the console in this browser. Your other sessions stay signed in.
+  </p>
+</Ask>
 
 <div class="cols rev">
   <section class="box" aria-labelledby="h-pass">
@@ -115,7 +126,7 @@
             <tr><th scope="col">Address</th><th scope="col">Started</th><th scope="col">Expires</th><th scope="col" class="num">Session</th></tr>
           </thead>
           <tbody>
-            {#each list as s (s.id)}
+            {#each paged(list, sessionsPage, pageSize.n).rows as s (s.id)}
               {@const d = device(s.user_agent)}
               <tr class:sel={s.current}>
                 <td><span class="id strong">{s.client_ip}</span>{#if d}{" "}<span class="xs muted">{d}</span>{/if}</td>
@@ -126,6 +137,7 @@
             {/each}
           </tbody>
         </table>
+        <Pager bind:page={sessionsPage} total={list.length} noun="sessions" />
       {/snippet}
     </Loadable>
   </section>

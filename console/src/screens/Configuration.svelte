@@ -14,9 +14,16 @@
   import { isAdmin } from "../lib/session.svelte";
   import { toast } from "../lib/ui.svelte";
   import type { ChangeResult, Revision, RevisionDetail } from "../lib/types";
+  import type { Schema, Section } from "../lib/form";
 
   const PAGE = 20;
   const c = config();
+
+  // The sections that exist once (cache, defaults, listeners, TLS, ...), each edited in a form.
+  let settings = $state<Section[]>([]);
+  get<Schema>("/api/v1/config/schema")
+    .then((x) => (settings = x.settings ?? []))
+    .catch(() => (settings = []));
 
   // The revision list: the first page follows the latest revision; older pages on demand.
   let list = $state<Revision[]>([]);
@@ -190,6 +197,23 @@
   <div class="notice n-bad" role="status">
     <div><span class="strong c-bad">The last reload failed; the running configuration was kept</span><span class="small id wrap-any">{c.data.last_reload.error}</span></div>
   </div>
+{/if}
+
+{#if settings.length}
+  <section class="box" aria-labelledby="h-settings">
+    <div class="box-h"><h2 id="h-settings">Settings</h2><span class="xs muted">Everything outside sites, upstreams and certificates</span></div>
+    <ul class="settings">
+      {#each settings as x (x.id)}
+        <li>
+          <a class="set-row" href={href("configuration/form", { section: x.id })}>
+            <span class="set-t">{x.title}</span>
+            <span class="set-a">{x.about}</span>
+            <Icon name="chevron" cls="ico set-i" />
+          </a>
+        </li>
+      {/each}
+    </ul>
+  </section>
 {/if}
 
 <div class="cols rev">

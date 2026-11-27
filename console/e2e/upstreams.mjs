@@ -91,7 +91,16 @@ try {
     if (!b) return false;
     b.click(); return true;
   }, { timeout: 10000 }, text);
-  const wait = async (text) => page.waitForFunction((t) => document.body.textContent.includes(t), { timeout: 15000 }, text);
+  const wait = async (text) => {
+    try {
+      await page.waitForFunction((t) => document.body.textContent.includes(t), { timeout: 15000 }, text);
+    } catch (e) {
+      // Leave the screen and what it said for whoever reads the failure.
+      await page.screenshot({ path: path.join(out, "failure.png"), fullPage: true });
+      const said = await page.evaluate(() => [...document.querySelectorAll(".notice, .err")].map((n) => n.textContent.trim()).join(" | "));
+      throw new Error(`"${text}" never appeared at ${page.url()}: ${said || "no notice"} (${e.message})`);
+    }
+  };
   const fill = async (selector, value) => page.$eval(selector, (el, v) => { el.value = v; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); }, value);
   const form = async (id, section = "upstream") => {
     await page.goto(base + `/console/configuration/form?section=${section}&id=${encodeURIComponent(id)}`, { waitUntil: "networkidle0" });
@@ -116,8 +125,11 @@ try {
   };
 
   // Use the same Edit link as the user's broken flow.
+  // The pool's row opens its sheet; Edit is in the sheet's footer.
   await page.goto(base + "/console/upstreams", { waitUntil: "networkidle0" });
-  const edit = 'a[aria-label="Edit site:inline.test"]';
+  const row = 'button.rowbtn[data-name="site:inline.test"]';
+  await page.waitForSelector(row); await page.click(row);
+  const edit = 'dialog.sheet[open] a.btn[href*="section=upstream"]';
   await page.waitForSelector(edit); await page.click(edit); await page.waitForSelector("#f-backends");
   assert.equal(await page.$eval("#f-backends", (e) => e.value), url);
   await noRemove(); await fill("#f-retries", "2");
@@ -176,9 +188,16 @@ try {
   await form("inline.test", "site");
   const refs = await page.$$eval("#dl-pools option", (es) => es.map((e) => e.value));
   assert.deepEqual(refs, ["api.v1"]);
-  await fill("#f-upstream", JSON.stringify({ backends: [url], retries: 8 })); await apply();
-  assert.equal((await api("GET", "/api/v1/config/upstream?name=site%3Ainline.test")).target.value.retries, 8);
-  results.push("site form preserves upstream objects and suggests only real named pools");
+  // The site's own backends are rows; adding one keeps the pool's other settings.
+  assert.equal(await page.$eval("#f-upstream", (e) => e.value), url);
+  await click("Add backend");
+  await page.keyboard.type(url.replace("127.0.0.1", "127.0.0.2"));
+  await apply();
+  const inline = (await api("GET", "/api/v1/config/upstream?name=site%3Ainline.test")).target.value;
+  assert.deepEqual(inline.backends, [url, url.replace("127.0.0.1", "127.0.0.2")]);
+  assert.equal(inline.passive.eject, "17s");
+  assert.equal(inline.health_check.interval, "30s");
+  results.push("site form edits its own backends as rows, keeps the pool's other settings, suggests only real named pools");
 
   await form("disposable.test", "site"); await click("Remove"); await click("Review removing disposable.test");
   await wait("Apply as revision"); await click("Apply as revision"); await page.waitForFunction(() => location.pathname.endsWith("/sites"));

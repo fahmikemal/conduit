@@ -23,13 +23,14 @@ the markup names a colour.
 
 | Token | Light | Dark (Graphite) | Use |
 |---|---|---|---|
-| `--bg` | `#F7F3EF` Paper | `#111110` | Page ground, sidebar |
-| `--surface` | `#FFFCF9` | `#1A1A19` | Boxes, inputs |
-| `--sunk` | `#F0EAE4` | `#242422` | Hover, meter track, quiet tags |
-| `--ink` | `#1C1410` Ink | `#F4F1EC` | Text |
-| `--muted` | `#6B5F57` Stone | `#A8A199` | Secondary text, labels |
-| `--line`, `--line-2` | `#E4DAD1`, `#CFC2B6` | `#2A2927`, `#3B3936` | Hairlines, lanes |
-| `--edge` | `#8C7F76` | `#7D766F` | Control borders (3:1 on surface) |
+| `--bg` | `#F7F3EF` Paper | `#161615` | Page ground, sidebar |
+| `--surface` | `#FFFCF9` | `#201F1E` | Boxes, inputs |
+| `--sunk` | `#F0EAE4` | `#2B2A28` | Hover, meter track, quiet tags |
+| `--ink` | `#1C1410` Ink | `#F8F5F0` | Text |
+| `--muted` | `#6B5F57` Stone | `#C2BBB2` | Secondary text, labels |
+| `--line`, `--line-2` | `#E4DAD1`, `#CFC2B6` | `#363431`, `#4A4743` | Hairlines, lanes |
+| `--edge` | `#8C7F76` | `#8F887F` | Control borders (3:1 on surface) |
+| `--ph` | `#9A8E85` | `#8A847C` | Placeholder text: dimmer than `--muted`, so an example never reads as a value |
 | `--mark` | `#1C1410` Ink | `#FFF6EE` Cream | Outer lanes of the mark |
 | `--ember` | `#F25C1F` Ember | `#FF7A3D` Ember Bright | Primary action fill, inner lane |
 | `--ember-text` | `#C2410C` Ember Deep | `#FF8B55` | Links, selected icon, focus ring |
@@ -40,7 +41,8 @@ the markup names a colour.
 | `--bad`, `--bad-soft` | `#B4231C`, `#FBE3E0` | `#FF7A6B`, `#361815` | Down, failed, denied |
 | `--bad-fill`, `--on-bad` | `#B4231C`, `#FFFFFF` | `#C4352B`, `#FFFFFF` | Filled count badge |
 
-The dark ground is Graphite, chosen over the brand's Ink ground for the console. Text pairs
+The dark ground is Graphite, chosen over the brand's Ink ground for the console; lifted on
+24 November 2026 so boxes stand off the ground and lines and quiet text read at a glance. Text pairs
 were picked for at least 4.5:1 and checked by calculation for the main pairs; run axe-core on
 every screen and state before treating that as verified.
 
@@ -76,6 +78,12 @@ viewport. `.cd` is the page container; every `.box` is its own container.
 | Screen height | `100dvh` where a full screen is meant (sign-in, shell), so a phone's browser bars never make a one-screen page scroll |
 | Page content | Fills the window at every width, no maximum (changed 12 November 2026: the mockup's 1320px cap left the right side of wide screens empty) |
 | Two-column pages (`.cols`) | Page 1000px and up; one column below. The side column grows with wide pages: 24% of the page (28% for `.wide`, 22% for `.rev`), never under its mockup width |
+| List pages (Sites, Upstreams, Certificates) | One full-width table with a search box in the head (its text in `?q=`); a row opens its details in a sheet from the right edge, 520px wide, the whole screen on a phone, over a dimmed page; Escape, the close button or a click outside closes it and focus returns to the row (changed 23 November 2026: the side column took a third of the screen even with nothing picked, and 49 upstream boxes made one long scroll) |
+| Forms (`configuration/form`) | One column: the fields in groups (a heading that folds; a hairline between groups, groups with nothing set folded), then the review once there is one, brought into view; paths take the whole row; the primary action at the start of the row, Remove at its end (changed 23 November 2026) |
+| Settings (`configuration`) | Every section of the file that exists once (cache, defaults, listeners, TLS and ACME, client address, CrowdSec, unknown hosts, access log, resolver, server, console and sessions) is a row of the Settings box that opens its form; a section with nothing set is written when a field is set and removed when all are cleared; secrets show as "Set, hidden" and an empty input keeps them (changed 24 November 2026) |
+| Cache page | Settings (the shared cache's form), "Cache a site" (a site without cache, opened at its Cache group with cache on), Edit and Purge per cached site (changed 24 November 2026) |
+| Form controls | On/off and up to three choices are segments (radio buttons underneath), more choices a select; lists, backends, headers and users are rows with a remove button and "Add"; a match condition is a list of conditions added from a menu; plugins are cards folded to a one-line summary, moved up or down, opened to edit; a site's upstream is Pool, Backends here, or None. Nothing in a site or a pool needs the document editor (changed 23 November 2026) |
+| Confirmations | Purge, revoke and roll back confirm in place (the button arms, names its object, then runs); signing out asks in a small centred modal (native dialog: opens on its confirm button, Escape or a click outside cancels, focus returns to the button) (added 25 November 2026) |
 | Form fields (`.fields`) | Two columns in a box 760px and up; lists keep the whole row |
 
 The sign-in card's chip shows the running version (`v 0.1.0`) instead of the host name, and
@@ -83,7 +91,7 @@ the favicon is the Conduit mark without a tile, in the brand's light colours (In
 dark ones (Cream, Ember Bright) as the browser's colour scheme says (both changed 12 November 2026).
 | Tables become stacked rows | Box 640px and under |
 | Figure strip: four across | Box 700px and up; two by two below |
-| Route map: three lanes | Box 860px and up; stacked per upstream below |
+| Route map: one row per backend (sites → upstream → backend, aligned with subgrid) | Box 940px and up; stacked per upstream below, with In flight and Protocol from 600px |
 
 Focus (changed 12 November 2026): a focused field shows one stronger border in `--ember-text`
 (the border plus a 1px ring of the same colour, no gap), not a second outline around it; the
@@ -108,9 +116,14 @@ Nothing scrolls sideways except code and diffs.
 
 - **Box**: the one container. Surface fill, hairline border, 12px radius, no shadow. Never a
   box inside a box.
-- **Table**: columns when wide. A row that opens or selects something (sites, certificates, cache) takes a click anywhere on it, not only on its name; its name stays the control for the keyboard (changed 12 November 2026). When stacked, the first cell is the row's identity, `.st` is
+- **Table**: columns when wide; column names are bold (600) in the text colour, and so are the labels of stacked rows (changed 27 November 2026). A row that opens or selects something (sites, certificates, cache) takes a click anywhere on it, not only on its name; its name stays the control for the keyboard (changed 12 November 2026). When stacked, the first cell is the row's identity, `.st` is
   its state at the top right, `.c1` and `.c2` share the second line, `.hide-s` drops out, and
   a cell with `data-l` shows that label before its value.
+- **Pager** (`Pager.svelte`): the foot of every long table: "1–25 of 54 sites", rows per page
+  (10, 25, 50, 100; one choice for every table, remembered in this browser) and numbered pages
+  with gaps. Hidden while a list fits in 10 rows; a new search starts on the first page. The
+  audit log, read from the server a page at a time, has Newer and Older instead of numbers
+  (added 27 November 2026).
 - **State**: always a shape and a word, colour third. Circle is fine, square is failed,
   triangle is a warning, ring is off or unknown (`.g-ok`, `.g-bad`, `.g-warn`, `.g-off`
   inside `.hl`).
@@ -118,9 +131,18 @@ Nothing scrolls sideways except code and diffs.
   a title.
 - **Segment bar** (`.segbar`): one segment per backend, for a pool's health at a glance.
 - **Meter** (`.meter`): a share of something (in flight, cache used, certificate lifetime).
-- **Figures** (`.figs`): a label, one number, and at most one sparkline.
-- **Route map**: host names → site → upstream → backends, joined by lanes. The console's
-  signature; it draws only what `/status` reports.
+- **Figures** (`.figs`): a label, one number, and at most one trend. On Overview (`.kpi`)
+  each tile also has one line of context from the same window (average and peak, or the
+  error count behind the rate). The trend (`Trend.svelte`) is a zero-based area with the
+  latest minute marked, a start time and "now" under it, and a crosshair that reads any
+  minute on hover or with the arrow keys; error and blocked trends turn the failed colour
+  (changed 26 November 2026).
+- **Route map**: one row per backend: its sites (host names under each) → upstream → backend,
+  joined by short lanes. A backend's health is its shape alone (name in its tooltip and for
+  screen readers), explained once by a legend in the box header, beside the health bar; a down
+  backend's protocol is a dash. Column names are bold; Health is the last column; rows keep
+  the order of the configuration. The
+  console's signature; it draws only what `/status` reports (changed 27 November 2026).
 - **Attention row** (`.arow`): shape, object, one-line reason, time, chevron. The whole row
   is the link.
 - **Code and diff** (`.code`, `.ln`): line number, a `+`, `−` or `~` marker, then the text;
@@ -150,11 +172,11 @@ Nothing scrolls sideways except code and diffs.
 | File | Destination | Role | API today | Still needs |
 |---|---|---|---|---|
 | `sign-in.html` | Sign in | none | `POST /auth/login`, `GET /auth/session` | Single sign-on (5c) |
-| `overview.html` | Overview | viewer | `GET /status`, `GET /config` | Traffic figures and sparklines: metrics summary (5b) |
+| `overview.html` | Overview | viewer | `GET /status`, `GET /config` | Traffic figures and trends: metrics summary (5b) |
 | `sites.html` | Sites | viewer | `GET /status` | |
 | `upstreams.html` | Upstreams | viewer | `GET /status` | Last check result and recent errors per backend |
 | `certificates.html` | Certificates | viewer | `GET /status` (certificates, ACME) | |
-| `security.html` | Security | viewer | `GET /status` (CrowdSec) | Blocked counts per plugin: metrics summary (5b) |
+| `security.html` | Security | viewer, ban and whitelist: admin | `GET /status` (CrowdSec), `/security/decisions`, `/security/threats`, `/security/limits`, `/security/bots` | Tabs: Access control, Threat monitor, Rate limiting (each `rate_limit`/`concurrency` with what it refused, then the clients over a limit with a penalty countdown), Bots (each site's policy as refused and logged kinds, the bots seen, and what each kind covers). "Add a … to" opens the site's form with the plugin added and open (`?open=Plugins&add=`) |
 | `cache.html` | Cache | viewer, purge: admin | `GET /status` (cache), cache purge by site and prefix | Per-site TTL in the status |
 | `configuration.html` | Configuration | viewer, rollback: admin | `GET /config`, `/revisions`, `/revisions/{id}`, `POST …/rollback` | |
 | `editor.html` | Configuration editor (6a) | admin | `POST /config/validate`, `/config/apply` | |

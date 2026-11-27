@@ -2,11 +2,12 @@
 import { describe, expect, test } from "bun:test";
 import { parse, yamlPath } from "../src/lib/diff";
 import { changedLines, markerLines, matches, merge3 } from "../src/lib/linediff";
-import { fromInput, plan, toInput, type Field, type Section } from "../src/lib/form";
+import { fromInput, getIn, plan, toInput, type Field, type Section } from "../src/lib/form";
 import { bytesParts, setting, span, when } from "../src/lib/format";
-import { attention, backendState, balanceLabel, certLabel, healthCount, poolSummary, protocolLabel } from "../src/lib/health";
+import { attention, backendState, balanceLabel, certLabel, healthCount, poolHealth, poolSummary, protocolLabel } from "../src/lib/health";
 import type { Backend, ConfigState, Pool, Status } from "../src/lib/types";
-import { sparkSegments } from "../src/lib/spark";
+import { lastValue, trendGeometry } from "../src/lib/trend";
+import { pageList, paged } from "../src/lib/paging";
 
 describe("yamlPath", () => {
   const doc = ["server:", "  threads: 2", "upstreams:", "  web:", "    backends:", "      - http://10.0.0.10:3000", "      - http://10.0.0.11:3000", "    retries: 1", "crowdsec:", "  api_key: x"];
@@ -125,9 +126,10 @@ describe("form", () => {
     const i = { ...inputs(stored), hsts: "", max_body_size: "10M", "cache.default_ttl": "1h", hosts: "app.example.com\n*.app.example.com" };
     expect(plan(site, stored, i).ops).toEqual([
       { op: "set", path: "sites[id=app].hosts", value: ["app.example.com", "*.app.example.com"] },
-      { op: "remove", path: "sites[id=app].hsts" },
       { op: "set", path: "sites[id=app].max_body_size", value: "10m" },
       { op: "set", path: "sites[id=app].cache.default_ttl", value: "1h" },
+      // Removes after the sets.
+      { op: "remove", path: "sites[id=app].hsts" },
     ]);
   });
   test("errors stop the plan", () => {
@@ -144,6 +146,76 @@ describe("form", () => {
     expect(toInput(f, ["http://a:1", { url: "http://b:2", weight: 3 }, { url: "http://c:3", weight: 1 }])).toBe("http://a:1\nhttp://b:2 weight=3\nhttp://c:3");
     expect(fromInput(f, "http://a:1\nhttp://b:2 weight=3").value).toEqual(["http://a:1", { url: "http://b:2", weight: 3 }]);
     expect(fromInput(f, "a:1").error).toContain("not a backend");
+  });
+  test("cache: a switch and its settings make one value", () => {
+    const sec: Section = { ...site, fields: [field("id", "text", { required: true }), field("hosts", "list", { required: true }), field("cache", "switch"), field("cache.default_ttl", "duration"), field("cache.match", "match")] };
+    const ins = (o: unknown) => Object.fromEntries(sec.fields.map((f) => [f.key, toInput(f, getIn(o, f.key))]));
+    const on = { id: "app", hosts: ["a.test"], cache: true };
+    expect(ins(on).cache).toBe("true");
+    expect(plan(sec, on, ins(on)).ops).toEqual([]);
+    // Settings on a `cache: true` replace it with a map; clearing them goes back to true.
+    expect(plan(sec, on, { ...ins(on), "cache.default_ttl": "5m" }).ops).toEqual([{ op: "set", path: "sites[id=app].cache", value: { default_ttl: "5m" } }]);
+    const set = { id: "app", hosts: ["a.test"], cache: { default_ttl: "5m", future: 1 } };
+    expect(plan(sec, set, { ...ins(set), "cache.default_ttl": "" }).ops).toEqual([{ op: "set", path: "sites[id=app].cache", value: { future: 1 } }]);
+    // Off removes it whatever its settings said.
+    expect(plan(sec, set, { ...ins(set), cache: "" }).ops).toEqual([{ op: "remove", path: "sites[id=app].cache" }]);
+    const off = { id: "app", hosts: ["a.test"] };
+    expect(plan(sec, off, { ...ins(off), cache: "true" }).ops).toEqual([{ op: "set", path: "sites[id=app].cache", value: true }]);
+    expect(plan(sec, off, { ...ins(off), "cache.default_ttl": "5m" }).ops).toEqual([]);
+    expect(plan(sec, null, { id: "s", hosts: "s.test", cache: "true", "cache.match": JSON.stringify({ path: { prefix: "/static" } }) }).ops).toEqual([
+      { op: "append", path: "sites", value: { id: "s", hosts: ["s.test"], cache: { match: { path: { prefix: "/static" } } } } },
+    ]);
+  });
+  test("structured fields: whole values, empty is absent, key order is no change", () => {
+    const sec: Section = { ...site, fields: [field("id", "text", { required: true }), field("hosts", "list", { required: true }), field("plugins", "plugins"), field("real_ip", "real_ip"), field("files", "files")] };
+    const ins = (o: unknown) => Object.fromEntries(sec.fields.map((f) => [f.key, toInput(f, getIn(o, f.key))]));
+    const stored = { id: "app", hosts: ["a.test"], plugins: [{ rate_limit: { requests: 10, per: "1s" } }], real_ip: false };
+    expect(ins(stored).real_ip).toBe("false");
+    expect(plan(sec, stored, ins(stored)).ops).toEqual([]);
+    expect(plan(sec, stored, { ...ins(stored), plugins: JSON.stringify([{ rate_limit: { per: "1s", requests: 10 } }]) }).ops).toEqual([]);
+    expect(plan(sec, stored, { ...ins(stored), plugins: "[]", real_ip: "" }).ops).toEqual([
+      { op: "remove", path: "sites[id=app].plugins" },
+      { op: "remove", path: "sites[id=app].real_ip" },
+    ]);
+    expect(plan(sec, stored, { ...ins(stored), files: JSON.stringify({ root: "/srv" }) }).ops).toEqual([{ op: "set", path: "sites[id=app].files", value: { root: "/srv" } }]);
+    expect(plan(sec, stored, { ...ins(stored), files: "{" }).errors.files).toBeTruthy();
+  });
+  test("a pool's health check switched off removes it whole", () => {
+    const pool: Section = { id: "upstream", title: "Pool", map: "upstreams", item: "upstreams.{id}", elsewhere: [], fields: [field("backends", "backends", { required: true }), field("health_check.type", "enum", { choices: ["http", "tcp"] }), field("health_check.path", "text"), field("health_check.expect", "codes")] };
+    const stored = { backends: ["http://a:1"], health_check: { type: "http", path: "/ready", expect: [200, 204] } };
+    const ins = Object.fromEntries(pool.fields.map((f) => [f.key, toInput(f, getIn(stored, f.key))]));
+    expect(ins["health_check.expect"]).toBe("200, 204");
+    expect(plan(pool, stored, ins, "api").ops).toEqual([]);
+    expect(plan(pool, stored, { ...ins, "health_check.type": "off" }, "api").ops).toEqual([{ op: "remove", path: "upstreams.api.health_check" }]);
+    expect(plan(pool, null, { backends: "http://a:1", "health_check.type": "off", "health_check.path": "/x" }, "api").ops).toEqual([{ op: "set", path: "upstreams.api", value: { backends: ["http://a:1"] } }]);
+    expect(plan(pool, stored, { ...ins, "health_check.expect": "200 299" }, "api").ops).toEqual([{ op: "set", path: "upstreams.api.health_check.expect", value: [200, 299] }]);
+    expect(plan(pool, stored, { ...ins, "health_check.expect": "ok" }, "api").errors["health_check.expect"]).toBeTruthy();
+  });
+  test("a section that exists once: fields below its path, emptied maps and sections removed", () => {
+    const tls: Section = { id: "tls", title: "TLS", single: "tls", item: "tls", elsewhere: [], fields: [field("default_cert", "cert"), field("acme.email", "text"), field("acme.directory", "text")] };
+    const ins = (o: unknown) => Object.fromEntries(tls.fields.map((f) => [f.key, toInput(f, getIn(o, f.key))]));
+    // Absent: the first value creates it.
+    expect(plan(tls, null, { "acme.email": "a@b.c" }).ops).toEqual([{ op: "set", path: "tls.acme.email", value: "a@b.c" }]);
+    const stored = { certs: [{ name: "w" }], acme: { email: "a@b.c" } };
+    expect(plan(tls, stored, ins(stored)).ops).toEqual([]);
+    // Clearing the only key of acme removes acme, not just the key (an empty acme is still on).
+    expect(plan(tls, stored, { ...ins(stored), "acme.email": "" }).ops).toEqual([{ op: "remove", path: "tls.acme" }]);
+    // Sets go first, so a map is never emptied on the way.
+    expect(plan(tls, stored, { ...ins(stored), "acme.email": "", "acme.directory": "letsencrypt-staging" }).ops).toEqual([
+      { op: "set", path: "tls.acme.directory", value: "letsencrypt-staging" },
+      { op: "remove", path: "tls.acme.email" },
+    ]);
+    // Nothing left of a section the form owns entirely: the section goes.
+    const cache: Section = { id: "cache", title: "Cache", single: "cache", item: "cache", elsewhere: [], fields: [field("max_size", "size"), field("lock_timeout", "duration")] };
+    expect(plan(cache, { max_size: "128m", lock_timeout: "3s" }, { max_size: "", lock_timeout: "" }).ops).toEqual([{ op: "remove", path: "cache" }]);
+    expect(plan(cache, { max_size: "128m" }, { max_size: "256M", lock_timeout: "" }).ops).toEqual([{ op: "set", path: "cache.max_size", value: "256m" }]);
+  });
+  test("a secret is never shown and an empty input keeps it", () => {
+    const cs: Section = { id: "crowdsec", title: "CrowdSec", single: "crowdsec", item: "crowdsec", elsewhere: [], fields: [field("lapi_url", "text"), field("api_key", "secret")] };
+    const stored = { lapi_url: "http://x:8080", api_key: "<redacted:1>" };
+    expect(toInput(cs.fields[1]!, stored.api_key)).toBe("");
+    expect(plan(cs, stored, { lapi_url: "http://x:8080", api_key: "" }).ops).toEqual([]);
+    expect(plan(cs, stored, { lapi_url: "http://x:8080", api_key: "new" }).ops).toEqual([{ op: "set", path: "crowdsec.api_key", value: "new" }]);
   });
   test("a new pool is set under its name", () => {
     const pool: Section = { id: "upstream", title: "Pool", map: "upstreams", item: "upstreams.{id}", elsewhere: [], fields: [field("backends", "backends", { required: true }), field("retries", "int")] };
@@ -211,6 +283,17 @@ describe("health", () => {
     expect(s).toEqual({ total: 4, ok: 1, warn: 1, bad: 0, off: 2 });
     expect(healthCount(s)).toBe("1 / 2 healthy · 2 not checked");
     expect(healthCount(poolSummary([pool([backend({ checked: false })])]))).toBe("1 not checked");
+  });
+
+  test("pool health says the worst state of its backends", () => {
+    const pool = (backends: Backend[]) => ({ backends }) as Pool;
+    expect(poolHealth(pool([]))).toEqual({ tone: "off", word: "No backends" });
+    expect(poolHealth(pool([backend({}), backend({})]))).toEqual({ tone: "ok", word: "Healthy" });
+    expect(poolHealth(pool([backend({ healthy: false }), backend({})]))).toEqual({ tone: "bad", word: "1 of 2 down" });
+    expect(poolHealth(pool([backend({ healthy: false })]))).toEqual({ tone: "bad", word: "Down" });
+    expect(poolHealth(pool([backend({ ejected: true }), backend({ healthy: false })])).tone).toBe("bad");
+    expect(poolHealth(pool([backend({ ejected: true }), backend({})]))).toEqual({ tone: "warn", word: "1 of 2 ejected" });
+    expect(poolHealth(pool([backend({ checked: false })]))).toEqual({ tone: "off", word: "Not checked" });
     expect(healthCount(poolSummary([pool([backend({})])]))).toBe("1 / 1 healthy");
   });
   test("labels", () => {
@@ -235,26 +318,59 @@ describe("health", () => {
   });
 });
 
-describe("sparkSegments", () => {
+describe("trendGeometry", () => {
   const ys = (seg: string) => seg.split(" ").map((p) => Number(p.split(",")[1]));
-  test("a steady series is a level line through the middle, whatever its size", () => {
-    for (const v of [2655, 2, 0, 0.004]) {
-      const [seg] = sparkSegments([v, v, v, v], 120, 32);
-      expect(new Set(ys(seg))).toEqual(new Set([16]));
-    }
+  test("the scale starts at zero: a steady value sits at its height, not in the middle", () => {
+    const g = trendGeometry([50, 50, 50, 100], 120, 44)!;
+    const y = ys(g.lines[0]);
+    expect(y[3]).toBe(4); // the peak reaches the top
+    expect(y[0]).toBe(44 - 0.5 * 40); // half the peak sits half way up
   });
-  test("noise in a busy series stays a ripple", () => {
-    const [seg] = sparkSegments([2650, 2660, 2655, 2652], 120, 32);
-    const y = ys(seg);
-    expect(Math.max(...y) - Math.min(...y)).toBeLessThan(2);
+  test("a wobble in a busy series stays small", () => {
+    const g = trendGeometry([2650, 2660, 2655, 2652], 120, 44)!;
+    const y = ys(g.lines[0]);
+    expect(Math.max(...y) - Math.min(...y)).toBeLessThan(1);
   });
-  test("a real change uses the box, inside its padding", () => {
-    const [seg] = sparkSegments([0, 0, 1, 0], 120, 32);
-    expect(Math.min(...ys(seg))).toBe(3);
-    expect(Math.max(...ys(seg))).toBe(29);
+  test("a floor keeps a quiet series low, and all zeros lie on the baseline", () => {
+    const quiet = trendGeometry([0, 0.02, 0, 0], 120, 44, 1)!;
+    expect(Math.min(...ys(quiet.lines[0]))).toBeGreaterThan(43);
+    const zero = trendGeometry([0, 0, 0], 120, 44)!;
+    expect(new Set(ys(zero.lines[0]))).toEqual(new Set([44]));
   });
-  test("gaps split the line, and fewer than two values draw nothing", () => {
-    expect(sparkSegments([1, 2, null, 3, 4], 120, 32)).toHaveLength(2);
-    expect(sparkSegments([5], 120, 32)).toEqual([]);
+  test("gaps split the line and its area; fewer than two values draw nothing", () => {
+    const g = trendGeometry([1, 2, null, 3, 4], 120, 44)!;
+    expect(g.lines).toHaveLength(2);
+    expect(g.areas).toHaveLength(2);
+    expect(g.at(2)).toBeNull();
+    expect(trendGeometry([5], 120, 44)).toBeNull();
+    expect(lastValue([1, 2, null])).toBe(1);
+  });
+});
+
+describe("paged", () => {
+  const list = Array.from({ length: 54 }, (_, i) => i + 1);
+  test("slices a page and says which rows it shows", () => {
+    const p = paged(list, 3, 25);
+    expect(p.rows).toEqual([51, 52, 53, 54]);
+    expect([p.page, p.pages, p.from, p.to, p.total]).toEqual([3, 3, 51, 54, 54]);
+  });
+  test("a page past the end, or below one, is clamped", () => {
+    expect(paged(list, 9, 25).page).toBe(3);
+    expect(paged(list, 0, 25).page).toBe(1);
+  });
+  test("an empty list is one empty page", () => {
+    const p = paged([], 1, 25);
+    expect([p.page, p.pages, p.from, p.to, p.rows.length]).toEqual([1, 1, 0, 0, 0]);
+  });
+});
+
+describe("pageList", () => {
+  test("few pages are all listed", () => {
+    expect(pageList(2, 5)).toEqual([1, 2, 3, 4, 5]);
+  });
+  test("many pages keep the ends and the neighbours, with gaps", () => {
+    expect(pageList(10, 20)).toEqual([1, null, 9, 10, 11, null, 20]);
+    expect(pageList(1, 20)).toEqual([1, 2, 3, 4, null, 20]);
+    expect(pageList(20, 20)).toEqual([1, null, 17, 18, 19, 20]);
   });
 });

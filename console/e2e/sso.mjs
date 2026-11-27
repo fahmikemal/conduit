@@ -120,7 +120,10 @@ await step("signing out ends the provider's session too", page, async () => {
   await page.goto(base + "/console/account", { waitUntil: "networkidle0" });
   await Promise.all([
     page.waitForNavigation({ timeout: 30000 }),
-    page.$$eval("button", (bs) => bs.find((b) => b.textContent.trim().startsWith("Sign out"))?.click()),
+    page
+      .$$eval("button", (bs) => bs.find((b) => b.textContent.trim().startsWith("Sign out"))?.click())
+      .then(() => page.waitForSelector("dialog.ask[open] .ask-ok"))
+      .then((b) => b.click()),
   ]);
   // The provider may show a confirmation before it sends the browser back.
   for (let i = 0; i < 3 && !page.url().startsWith(base); i++) {
