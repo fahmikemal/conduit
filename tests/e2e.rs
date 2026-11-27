@@ -4492,15 +4492,20 @@ sites:
         assert!(gone, "an old WebSocket outlived the old process");
     }
     // Each WebSocket the old process closed still gets its access log line.
-    let logged = std::fs::read_to_string(dir.join("access.log"))
-        .unwrap_or_default()
+    let log = std::fs::read_to_string(dir.join("access.log")).unwrap_or_default();
+    let upgrades: Vec<&str> = log
         .lines()
-        .filter(|l| l.contains("\"status\":101") && l.contains("\"error\":\"Cancelled\""))
+        .filter(|l| l.contains("\"status\":101"))
+        .collect();
+    let logged = upgrades
+        .iter()
+        .filter(|l| l.contains("\"error\":\"Cancelled\""))
         .count();
     assert!(
         logged >= before.len(),
-        "{logged} WebSocket lines logged, want at least {}",
-        before.len()
+        "{logged} WebSocket lines logged, want at least {}; every 101 line:\n{}",
+        before.len(),
+        upgrades.join("\n")
     );
     echo(&mut after, b"after the old process exited");
     let mut fresh = open();

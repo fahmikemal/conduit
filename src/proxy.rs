@@ -983,17 +983,51 @@ pub(crate) fn proto(req: &RequestHeader) -> &'static str {
     }
 }
 
+/// Whether `e` failed only because a Tokio runtime shut down its I/O driver during process
+/// shutdown.
+///
+/// With `work_stealing: false` and multiple threads, Pingora accepts sockets on one worker's
+/// reactor and runs some connections on other workers. At shutdown those workers stop
+/// independently: the accepting worker closing its reactor wakes reads on other workers with
+/// Tokio's shutdown error before their own tasks are dropped.
+fn runtime_shutting_down(mut e: &Error) -> bool {
+    while let Some(cause) = e.cause.as_deref() {
+        if let Some(next) = cause.downcast_ref::<Error>() {
+            e = next;
+        } else if let Some(next) = cause.downcast_ref::<pingora::BError>() {
+            e = next;
+        } else {
+            let mut cur: Option<&dyn std::error::Error> = Some(cause);
+            while let Some(err) = cur {
+                if let Some(io) = err.downcast_ref::<std::io::Error>()
+                    && tokio::runtime::is_rt_shutdown_err(io)
+                {
+                    return true;
+                }
+                cur = err.source();
+            }
+            return false;
+        }
+    }
+    false
+}
+
 /// The status sent to the client, or what it would have been.
 fn final_status(session: &Session, e: Option<&Error>) -> u16 {
     session
         .response_written()
         .map(|r| r.status.as_u16())
-        .unwrap_or_else(|| match e.map(|e| (e.etype(), e.esource())) {
-            Some((ErrorType::HTTPStatus(code), _)) => *code,
-            Some((t, ErrorSource::Upstream)) => upstream_error_status(t),
-            Some((_, ErrorSource::Internal | ErrorSource::Unset)) => 500,
-            // The client went away before a response.
-            Some((_, ErrorSource::Downstream)) | None => 499,
+        .unwrap_or_else(|| {
+            if e.is_some_and(runtime_shutting_down) {
+                return 499;
+            }
+            match e.map(|e| (e.etype(), e.esource())) {
+                Some((ErrorType::HTTPStatus(code), _)) => *code,
+                Some((t, ErrorSource::Upstream)) => upstream_error_status(t),
+                Some((_, ErrorSource::Internal | ErrorSource::Unset)) => 500,
+                // The client went away before a response.
+                Some((_, ErrorSource::Downstream)) | None => 499,
+            }
         })
 }
 
@@ -1249,6 +1283,9 @@ impl ProxyHttp for Conduit {
         ctx: &mut Ctx,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        if runtime_shutting_down(&e) {
+            return e;
+        }
         if let (Some(pool), Some(lease)) = (
             ctx.site.as_ref().and_then(|s| pool_of(s, &ctx.fx)),
             &ctx.lease,
@@ -1634,22 +1671,26 @@ impl ProxyHttp for Conduit {
         _ctx: &mut Ctx,
         error: Option<&Error>,
     ) -> bool {
-        error.is_none_or(|e| *e.esource() == ErrorSource::Upstream)
+        error.is_none_or(|e| *e.esource() == ErrorSource::Upstream && !runtime_shutting_down(e))
     }
 
     /// Pingora's default error response, with an HTML body and the site's headers.
     async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Ctx) -> FailToProxy {
         use ErrorType::{ConnectionClosed, HTTPStatus, ReadError, WriteError};
-        let code = match e.etype() {
-            HTTPStatus(code) => *code,
-            t => match e.esource() {
-                ErrorSource::Upstream => upstream_error_status(t),
-                ErrorSource::Downstream => match e.etype() {
-                    WriteError | ReadError | ConnectionClosed => 0, // the client is gone
-                    _ => 400,
+        let code = if runtime_shutting_down(e) {
+            0
+        } else {
+            match e.etype() {
+                HTTPStatus(code) => *code,
+                t => match e.esource() {
+                    ErrorSource::Upstream => upstream_error_status(t),
+                    ErrorSource::Downstream => match e.etype() {
+                        WriteError | ReadError | ConnectionClosed => 0, // the client is gone
+                        _ => 400,
+                    },
+                    ErrorSource::Internal | ErrorSource::Unset => 500,
                 },
-                ErrorSource::Internal | ErrorSource::Unset => 500,
-            },
+            }
         };
         if code > 0 {
             let body = if session.req_header().method == Method::HEAD {
@@ -1686,11 +1727,12 @@ impl ProxyHttp for Conduit {
 
     fn suppress_error_log(&self, _session: &Session, _ctx: &Ctx, error: &Error) -> bool {
         // Clients hanging up are routine and would drown real upstream problems.
-        *error.esource() == ErrorSource::Downstream
+        *error.esource() == ErrorSource::Downstream || runtime_shutting_down(error)
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
         ctx.upgrade_log = None;
+        let shutdown_cancel = e.is_some_and(runtime_shutting_down);
         let elapsed = ctx.start.elapsed();
         let status = if ctx.closed {
             444
@@ -1700,11 +1742,13 @@ impl ProxyHttp for Conduit {
 
         // An upstream error that ended the request after connecting (reset, timeout)
         // counts against the backend like a connect failure does.
-        if let (Some(err), Some(pool), Some(lease)) = (
-            e,
-            ctx.site.as_ref().and_then(|s| pool_of(s, &ctx.fx)),
-            &ctx.lease,
-        ) && *err.esource() == ErrorSource::Upstream
+        if !shutdown_cancel
+            && let (Some(err), Some(pool), Some(lease)) = (
+                e,
+                ctx.site.as_ref().and_then(|s| pool_of(s, &ctx.fx)),
+                &ctx.lease,
+            )
+            && *err.esource() == ErrorSource::Upstream
             && ctx.upstream_status.is_none()
             && !ctx.failed.contains(&lease.target().addr)
         {
@@ -1771,7 +1815,13 @@ impl ProxyHttp for Conduit {
             tls,
             user_agent: header_str(req, header::USER_AGENT),
             referer: header_str(req, header::REFERER),
-            error: e.map(|e| e.etype().as_str()),
+            error: e.map(|e| {
+                if shutdown_cancel {
+                    "Cancelled"
+                } else {
+                    e.etype().as_str()
+                }
+            }),
             blocked_by: ctx.blocked_by,
             cache: ctx.cache_result,
         });
@@ -2275,5 +2325,35 @@ sites:
 
         assert!(!runtime(BASE).mtls);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn runtime_shutdown_io_error_counts_as_cancelled() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener =
+            rt1.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        drop(rt1);
+        let io_err = rt2.block_on(async { listener.accept().await.unwrap_err() });
+        assert!(tokio::runtime::is_rt_shutdown_err(&io_err));
+
+        let err = Error::because(ErrorType::ReadError, "when reading body", io_err).into_down();
+        assert!(runtime_shutting_down(&err));
+        let wrapped = err.more_context("downstream");
+        assert!(runtime_shutting_down(&wrapped));
+
+        let reset = Error::because(
+            ErrorType::ReadError,
+            "when reading body",
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        )
+        .into_down();
+        assert!(!runtime_shutting_down(&reset));
     }
 }
