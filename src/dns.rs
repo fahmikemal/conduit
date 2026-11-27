@@ -6,7 +6,8 @@
 //! container name works where the server answers it (Docker's 127.0.0.11, podman's aardvark).
 //!
 //! Lookups block: they run at configuration load and, for pools with `resolve_interval`, on
-//! a blocking thread of the refresh task.
+//! a blocking thread of the refresh task. `reverse` (PTR, for checking that a search engine
+//! is who it says) runs on a blocking thread too.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -16,6 +17,7 @@ use crate::config::ResolverSection;
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
+const TYPE_PTR: u16 = 12;
 const TYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 /// CNAME links followed within one answer.
@@ -129,6 +131,113 @@ impl Resolver {
     }
 }
 
+impl Resolver {
+    /// Whether `lookup` asks for AAAA records too (IPv6 addresses can be confirmed).
+    pub fn asks_ipv6(&self) -> bool {
+        match self {
+            Resolver::System => true,
+            Resolver::Servers { ipv6, .. } => *ipv6,
+        }
+    }
+
+    /// The names an address's PTR records give (lowercase, without the trailing dot).
+    pub fn reverse(&self, ip: IpAddr) -> Result<Vec<String>, LookupError> {
+        let ip = ip.to_canonical();
+        match self {
+            Resolver::System => system_reverse(ip),
+            Resolver::Servers {
+                servers, timeout, ..
+            } => match query_any(servers, *timeout, &arpa(ip), TYPE_PTR)? {
+                Answer::Names(names) if !names.is_empty() => Ok(names),
+                _ => Err(LookupError::NoAddress(format!("{ip} has no PTR record"))),
+            },
+        }
+    }
+}
+
+/// The reverse-lookup name of an address: `4.3.2.1.in-addr.arpa`, or the nibbles of an IPv6
+/// address under `ip6.arpa`.
+fn arpa(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0])
+        }
+        IpAddr::V6(v6) => {
+            let mut s = String::with_capacity(72);
+            for b in v6.octets().iter().rev() {
+                s.push(char::from_digit(u32::from(b & 0xf), 16).expect("nibble"));
+                s.push('.');
+                s.push(char::from_digit(u32::from(b >> 4), 16).expect("nibble"));
+                s.push('.');
+            }
+            s.push_str("ip6.arpa");
+            s
+        }
+    }
+}
+
+/// getnameinfo(3) with NI_NAMEREQD: the system's own reverse lookup (`/etc/hosts`, then DNS).
+fn system_reverse(ip: IpAddr) -> Result<Vec<String>, LookupError> {
+    // SAFETY: the sockaddr is fully initialised for its family and `len` is its size; the
+    // host buffer outlives the call and getnameinfo writes a NUL-terminated string into it.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = match ip {
+        IpAddr::V4(v4) => {
+            let sin = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            unsafe { std::ptr::write((&mut storage as *mut libc::sockaddr_storage).cast(), sin) };
+            std::mem::size_of::<libc::sockaddr_in>()
+        }
+        IpAddr::V6(v6) => {
+            let sin6 = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.octets(),
+                },
+                sin6_scope_id: 0,
+            };
+            unsafe { std::ptr::write((&mut storage as *mut libc::sockaddr_storage).cast(), sin6) };
+            std::mem::size_of::<libc::sockaddr_in6>()
+        }
+    };
+    let mut host = [0 as libc::c_char; 1025];
+    let rc = unsafe {
+        libc::getnameinfo(
+            (&storage as *const libc::sockaddr_storage).cast(),
+            len as libc::socklen_t,
+            host.as_mut_ptr(),
+            host.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NAMEREQD,
+        )
+    };
+    if rc != 0 {
+        let why = unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(rc)) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(if rc == libc::EAI_NONAME {
+            LookupError::NoAddress(format!("{ip}: {why}"))
+        } else {
+            LookupError::Failed(format!("{ip}: {why}"))
+        });
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }
+        .to_string_lossy()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    Ok(vec![name])
+}
+
 /// The name in lowercase without a trailing dot, checked against DNS's limits.
 fn check_name(host: &str) -> Result<String, String> {
     let name = host.trim_end_matches('.').to_ascii_lowercase();
@@ -152,6 +261,8 @@ fn check_name(host: &str) -> Result<String, String> {
 enum Answer {
     /// NOERROR (possibly without addresses) or NXDOMAIN: definitive.
     Addresses(Vec<IpAddr>),
+    /// NOERROR to a PTR question: the names (possibly none).
+    Names(Vec<String>),
     NxDomain,
     /// Try the next server.
     Retry(String),
@@ -163,10 +274,23 @@ fn query_all(
     name: &str,
     qtype: u16,
 ) -> Result<Vec<IpAddr>, LookupError> {
+    match query_any(servers, timeout, name, qtype)? {
+        Answer::Addresses(ips) => Ok(ips),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Ask each server in turn until one gives a definitive answer (records or NXDOMAIN).
+fn query_any(
+    servers: &[SocketAddr],
+    timeout: Duration,
+    name: &str,
+    qtype: u16,
+) -> Result<Answer, LookupError> {
     let mut why = Vec::new();
     for server in servers {
         match query(*server, timeout, name, qtype) {
-            Answer::Addresses(ips) => return Ok(ips),
+            a @ (Answer::Addresses(_) | Answer::Names(_)) => return Ok(a),
             Answer::NxDomain => {
                 return Err(LookupError::NoAddress(format!(
                     "{name} does not exist (NXDOMAIN)"
@@ -359,6 +483,7 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
     at = next + 4;
     let mut cnames: Vec<(String, String)> = Vec::new();
     let mut found: Vec<(String, IpAddr)> = Vec::new();
+    let mut ptrs: Vec<(String, String)> = Vec::new();
     for _ in 0..an {
         let (owner, next) = read_name(msg, at)?;
         let (rtype, class) = (u16_at(msg, next)?, u16_at(msg, next + 2)?);
@@ -378,6 +503,9 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
                     found.push((owner, IpAddr::V6(Ipv6Addr::from(b))));
                 }
                 (TYPE_CNAME, _) => cnames.push((owner, read_name(msg, rdata_at)?.0)),
+                (TYPE_PTR, _) if qtype == TYPE_PTR => {
+                    ptrs.push((owner, read_name(msg, rdata_at)?.0));
+                }
                 _ => {}
             }
         }
@@ -391,6 +519,15 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
             Some((_, target)) if !names.contains(target) => names.push(target.clone()),
             _ => break,
         }
+    }
+    if qtype == TYPE_PTR {
+        let mut out: Vec<String> = ptrs
+            .into_iter()
+            .filter(|(o, _)| names.contains(o))
+            .map(|(_, n)| n)
+            .collect();
+        out.dedup();
+        return Ok(Parsed::Done(Answer::Names(out)));
     }
     let ips = found
         .into_iter()
@@ -407,6 +544,8 @@ pub(crate) mod testserver {
 
     pub(crate) enum Reply {
         Ips(Vec<IpAddr>),
+        /// PTR names, for reverse questions.
+        Names(Vec<String>),
         NxDomain,
         ServFail,
         /// Say nothing.
@@ -423,8 +562,37 @@ pub(crate) mod testserver {
             Reply::Silent => return None,
             Reply::NxDomain => 3,
             Reply::ServFail => 2,
-            Reply::Ips(_) => 0,
+            Reply::Ips(_) | Reply::Names(_) => 0,
         };
+        if let Reply::Names(names) = reply {
+            let names: Vec<&String> = if qtype == TYPE_PTR {
+                names.iter().collect()
+            } else {
+                Vec::new()
+            };
+            let mut m = Vec::new();
+            m.extend_from_slice(&query[0..2]);
+            m.extend_from_slice(&[0x81, 0x80]);
+            m.extend_from_slice(&[0, 1]);
+            m.extend_from_slice(&(names.len() as u16).to_be_bytes());
+            m.extend_from_slice(&[0, 0, 0, 0]);
+            m.extend_from_slice(&query[12..next + 4]);
+            for n in names {
+                let mut data = Vec::new();
+                for label in n.split('.') {
+                    data.push(label.len() as u8);
+                    data.extend_from_slice(label.as_bytes());
+                }
+                data.push(0);
+                m.extend_from_slice(&[0xc0, 12]);
+                m.extend_from_slice(&TYPE_PTR.to_be_bytes());
+                m.extend_from_slice(&CLASS_IN.to_be_bytes());
+                m.extend_from_slice(&5u32.to_be_bytes());
+                m.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                m.extend_from_slice(&data);
+            }
+            return Some(m);
+        }
         let records: Vec<&IpAddr> = match reply {
             Reply::Ips(ips) => ips
                 .iter()
@@ -673,5 +841,44 @@ mod tests {
             ["10.1.2.3:80".parse::<SocketAddr>().unwrap()]
         );
         assert!(*asked_tcp.lock().unwrap());
+    }
+
+    #[test]
+    fn reverse_lookups() {
+        assert_eq!(
+            arpa("192.0.2.10".parse().unwrap()),
+            "10.2.0.192.in-addr.arpa"
+        );
+        assert_eq!(
+            arpa("2001:db8::1".parse().unwrap()),
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+        );
+        // An IPv4-mapped address is asked as IPv4.
+        let server = spawn(|name| match name {
+            "10.2.0.192.in-addr.arpa" => Reply::Names(vec!["crawl-1.googlebot.com".into()]),
+            "11.2.0.192.in-addr.arpa" => Reply::NxDomain,
+            "12.2.0.192.in-addr.arpa" => Reply::Names(Vec::new()),
+            _ => Reply::ServFail,
+        });
+        let r = servers(&[server]);
+        assert_eq!(
+            r.reverse("::ffff:192.0.2.10".parse().unwrap()).unwrap(),
+            vec!["crawl-1.googlebot.com".to_string()]
+        );
+        assert!(matches!(
+            r.reverse("192.0.2.11".parse().unwrap()),
+            Err(LookupError::NoAddress(_))
+        ));
+        assert!(matches!(
+            r.reverse("192.0.2.12".parse().unwrap()),
+            Err(LookupError::NoAddress(_))
+        ));
+        assert!(matches!(
+            r.reverse("192.0.2.13".parse().unwrap()),
+            Err(LookupError::Failed(_))
+        ));
+        // The system resolver answers for loopback from /etc/hosts or not at all; either way
+        // it answers without panicking.
+        let _ = Resolver::System.reverse("127.0.0.1".parse().unwrap());
     }
 }

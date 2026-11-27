@@ -36,7 +36,8 @@ const MAX_CONTACT: usize = 200;
 /// Why the client was refused, as the page explains it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// The request looked like an attack (`block_exploits`, AppSec, a `deny` rule).
+    /// The request looked like an attack (`block_exploits`, AppSec, a `deny` rule) or came
+    /// from a refused bot (`bots`).
     Security,
     /// The client's address is refused (`crowdsec`, `ip_filter`).
     Address,
@@ -50,7 +51,7 @@ impl Reason {
     pub fn of(blocked_by: &str, status: u16) -> Option<Reason> {
         let plugin = blocked_by.split(':').next().unwrap_or(blocked_by);
         match (plugin, status) {
-            ("block_exploits" | "appsec" | "rules", 403) => Some(Reason::Security),
+            ("block_exploits" | "appsec" | "rules" | "bots", 403) => Some(Reason::Security),
             ("crowdsec" | "ip_filter", 403) => Some(Reason::Address),
             ("rate_limit" | "concurrency", 429 | 503) => Some(Reason::Rate),
             _ => None,
@@ -731,6 +732,9 @@ mod tests {
             ("block_exploits:dotfiles", 403, Some(Reason::Security)),
             ("appsec", 403, Some(Reason::Security)),
             ("rules", 403, Some(Reason::Security)),
+            ("bots:ai_training", 403, Some(Reason::Security)),
+            ("bots:fake_search_engine", 403, Some(Reason::Security)),
+            ("bots:scripts", 429, None),
             ("crowdsec", 403, Some(Reason::Address)),
             ("ip_filter", 403, Some(Reason::Address)),
             ("rate_limit", 429, Some(Reason::Rate)),

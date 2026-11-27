@@ -255,12 +255,25 @@ upstreams:
 #     most N requests per key in any window of `per` (a sliding estimate over two windows) and
 #     answers the rest with `status` and Retry-After. `key` is client_ip (an IPv6 client counts
 #     as its /64), host or header:<name> (falls back to the client when the header is absent);
-#     with `match`, only matching requests count and are limited.
+#     with `match`, only matching requests count and are limited. `mode: log` lets requests
+#     over the limit through, counted (conduit_limit_logged_total) and logged, to try a limit
+#     first; `block_for: 15m` refuses a key that went over for that long (1s to 24h).
+#     A burst that fits the window is allowed: for an even pace use a short `per`.
 #   concurrency: { max: N, key: client_ip, match: {..}, status: 429 } at most N requests of one
 #     key in flight at once, refused at once beyond that. It counts requests, not connections,
 #     so it limits clients behind a CDN too, where every connection comes from the CDN.
+#     `mode: log` as for rate_limit.
 #   Counts of both live in memory per process, survive reloads while the plugin's settings and
 #     place in the list stay the same, and may overcount (never undercount) under heavy load.
+#   bots: { ai_training: block, ai_assistants: allow, search_engines: allow, seo: allow,
+#     scripts: allow, no_user_agent: allow, verify_search_engines: true, status: 403,
+#     match: {..} } allows, logs or refuses known bots by kind, from their User-Agent.
+#     `- bots:` alone refuses AI training crawlers (GPTBot, ClaudeBot, CCBot, Bytespider ...)
+#     and allows the rest. With verify_search_engines, a client naming Googlebot, Bingbot,
+#     Applebot, YandexBot, Baiduspider or PetalBot must have the engine's reverse DNS name
+#     (checked forward too, cached; the request goes on if DNS cannot answer in 3 s), or it is
+#     refused as bots:fake_search_engine. A User-Agent is easy to fake: leave clients that lie
+#     to CrowdSec and rate_limit. conduit_bots_requests_total counts by site, kind, action.
 #   basic_auth: { users: { name: hash }, htpasswd: file, realm: restricted, match: {..} } asks
 #     for a username and password (401 otherwise). Hashes are bcrypt, from `htpasswd -nB name`
 #     or `caddy hash-password`; an htpasswd file is re-read when it changes. A hash is checked
@@ -310,6 +323,7 @@ sites:
           skip_params: [q]            # the app's search box takes any text
           except:                     # its editor previews posted HTML
             - { match: { path: { prefix: /preview } }, categories: [xss] }
+      - bots: { seo: log }            # AI training crawlers refused, SEO tools logged
       - crowdsec: { appsec: true }
       - headers:
           response:
@@ -517,6 +531,7 @@ sites:
           requests: 10
           per: 1m
           match: { method: [POST], path: { regex: "^/api/collections/[^/]+/auth-with-password$" } }
+          block_for: 15m            # then refuse that client for 15 minutes
       - rate_limit: { requests: 50, per: 1s }   # everything else, per client
       - rules:
           - match: { path: { regex: "^/_(/|$)" } }

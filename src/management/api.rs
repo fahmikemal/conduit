@@ -896,6 +896,31 @@ async fn route(m: &Arc<Management>, session: &mut ServerSession) -> Result<Reply
                 }),
             ))
         }
+        (["security", "limits"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let rt = m.core().shared().runtime.load_full();
+            let rules = plugin_rules(&rt, &["rate_limit", "concurrency"]);
+            Ok(json_reply(
+                200,
+                &json!({
+                    "rules": rules,
+                    "recent": crate::limits::recent(500),
+                    "blocked_now": crate::limits::blocked_now(),
+                }),
+            ))
+        }
+        (["security", "bots"], &Method::GET) => {
+            authorize(m, session, Role::Viewer).await?;
+            let rt = m.core().shared().runtime.load_full();
+            Ok(json_reply(
+                200,
+                &json!({
+                    "policies": plugin_rules(&rt, &["bots"]),
+                    "agents": crate::bots::seen_agents(),
+                    "catalogue": crate::bots::catalogue(),
+                }),
+            ))
+        }
         (["security", "unban"], &Method::POST) => {
             let id = authorize(m, session, Role::Admin).await?;
             need_json(session)?;
@@ -2009,4 +2034,21 @@ fn revoke_token(c: &Coordinator, actor: &Actor, ip: &str, id: i64) -> Result<Rep
         return Err(Refusal::new(404, "not_found", "no such active token"));
     }
     Ok(json_reply(200, &json!({ "revoked": id })))
+}
+
+/// The running settings of the plugins of these kinds, with the site they belong to.
+fn plugin_rules(rt: &crate::runtime::Runtime, kinds: &[&str]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for site in &rt.sites {
+        for mut d in site.plugins.describe() {
+            if d["kind"].as_str().is_some_and(|k| kinds.contains(&k)) {
+                // Rules are numbered from 1, as the plugin list in the site's form is.
+                let index = d["index"].as_u64().unwrap_or(0);
+                d["site"] = json!(&*site.id);
+                d["rule"] = json!(index + 1);
+                out.push(d);
+            }
+        }
+    }
+    out
 }

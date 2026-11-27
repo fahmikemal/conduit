@@ -446,6 +446,7 @@ fn compile_site(
             sc.id
         ));
     }
+    let resolver = env.resolver.clone();
     // A pool by name, or an inline one built under `name` (keeping its health state across
     // reloads when unchanged).
     let mut upstream = |r: &UpstreamRef, name: String| match r {
@@ -503,7 +504,14 @@ fn compile_site(
             })
         }
     };
-    let plugins = Chain::build(&sc.plugins, &sc.id, crowdsec, watched, &mut upstream)?;
+    let plugins = Chain::build(
+        &sc.plugins,
+        &sc.id,
+        crowdsec,
+        &resolver,
+        watched,
+        &mut upstream,
+    )?;
     if pool.is_none() && plugins.uses_site_pool() {
         return Err("a proxy rule without its own upstream needs the site's upstream".into());
     }

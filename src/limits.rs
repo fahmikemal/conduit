@@ -6,22 +6,30 @@
 //! Counts outlive reloads: a plugin whose site, position and settings are unchanged takes over
 //! its predecessor's state, so a reload neither hands out a fresh allowance nor forgets the
 //! requests still in flight.
+//!
+//! `mode: log` lets requests over a limit through and only counts them, to try a limit out.
+//! `block_for` (rate_limit) refuses a key for that long once it went over, like a mitigation
+//! timeout. The clients that went over most recently are kept (at most 1024, the oldest
+//! dropped first) for the console; a key read from a header is shown as a fingerprint, never
+//! as its value.
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{HeaderName, HeaderValue, header};
 use pingora_limits::estimator::Estimator;
 use pingora_limits::rate::Rate;
 use prometheus::IntCounter;
 
-use crate::config::{ConcurrencyConfig, RateLimitConfig};
+use crate::config::{ConcurrencyConfig, ExploitMode, RateLimitConfig};
 use crate::metrics;
 use crate::plugin::{Local, Plugin};
 use crate::rules::{Matcher, RequestView};
+use serde_json::{Value, json};
 
 type Hasher = foldhash::fast::RandomState;
 
@@ -56,6 +64,24 @@ impl Key {
             Key::Header(name) => match req.headers.get(name) {
                 Some(v) => h.hash_one(("header", v.as_bytes())),
                 None => h.hash_one(client(req.client)),
+            },
+        }
+    }
+}
+
+impl Key {
+    /// Who a key stands for, for the console: the address (IPv6 as its /64), the host, or a
+    /// header's name with a fingerprint of its value (an API key is never shown).
+    fn display(&self, req: &RequestView<'_>, key: u64) -> String {
+        match self {
+            Key::Host => format!("host {}", req.host),
+            Key::Header(name) if req.headers.contains_key(name) => {
+                format!("{name} #{:08x}", (key >> 32) as u32)
+            }
+            Key::ClientIp | Key::Header(_) => match client(req.client) {
+                Some(IpAddr::V6(v6)) => format!("{v6}/64"),
+                Some(v4) => v4.to_string(),
+                None => "unknown client".into(),
             },
         }
     }
@@ -98,12 +124,143 @@ fn carried<T: Send + Sync + 'static>(id: String, new: impl FnOnce() -> T) -> Arc
     state
 }
 
+// ---- the clients that went over a limit, for the console ----
+
+struct Hit {
+    who: String,
+    client: Option<IpAddr>,
+    refused: u64,
+    logged: u64,
+    first: u64,
+    last: u64,
+    /// Unix seconds a `block_for` penalty ends.
+    blocked_until: Option<u64>,
+}
+
+type HitKey = (Arc<str>, usize, &'static str, u64);
+
+const HITS_MAX: usize = 1024;
+
+static HITS: LazyLock<Mutex<HashMap<HitKey, Hit>>> = LazyLock::new(Default::default);
+
+/// Note a request over a limit: refused, or only logged.
+#[allow(clippy::too_many_arguments)]
+fn note(
+    site: &Arc<str>,
+    index: usize,
+    kind: &'static str,
+    key: u64,
+    req: &RequestView<'_>,
+    who: impl FnOnce() -> String,
+    logged: bool,
+    blocked_until: Option<u64>,
+) {
+    let now = crate::timefmt::now_secs();
+    let mut hits = HITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = (site.clone(), index, kind, key);
+    if !hits.contains_key(&id) && hits.len() >= HITS_MAX {
+        // Make room in one go: the eighth seen least recently goes, so a flood of new
+        // clients does not scan the whole list on every refusal.
+        let mut by_last: Vec<(u64, HitKey)> =
+            hits.iter().map(|(k, h)| (h.last, k.clone())).collect();
+        by_last.sort_unstable_by_key(|(last, _)| *last);
+        for (_, k) in by_last.into_iter().take(HITS_MAX / 8) {
+            hits.remove(&k);
+        }
+    }
+    let h = hits.entry(id).or_insert_with(|| Hit {
+        who: who(),
+        client: req.client,
+        refused: 0,
+        logged: 0,
+        first: now,
+        last: now,
+        blocked_until: None,
+    });
+    h.last = now;
+    h.client = req.client.or(h.client);
+    if logged {
+        h.logged += 1;
+    } else {
+        h.refused += 1;
+    }
+    if blocked_until.is_some() {
+        h.blocked_until = blocked_until;
+    }
+}
+
+/// The log line of a request over a limit in log mode (throttled like block_exploits').
+fn log_over(site: &str, index: usize, kind: &str, who: &str, req: &RequestView<'_>) {
+    if crate::exploits::may_log() {
+        let uri = &req.uri[..req.uri.len().min(300)];
+        log::warn!(
+            "{kind}: over the limit (log mode, let through): site {site}, rule #{}, {who}, {} {}{}",
+            index + 1,
+            req.method,
+            req.host,
+            String::from_utf8_lossy(uri).escape_debug(),
+        );
+    }
+}
+
+/// The clients that went over a limit, the most recent first.
+pub fn recent(limit: usize) -> Vec<Value> {
+    let now = crate::timefmt::now_secs();
+    let hits = HITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut list: Vec<(&HitKey, &Hit)> = hits.iter().collect();
+    list.sort_by_key(|a| std::cmp::Reverse(a.1.last));
+    list.into_iter()
+        .take(limit)
+        .map(|((site, index, kind, _), h)| {
+            json!({
+                "site": &**site,
+                "rule": index + 1,
+                "kind": kind,
+                "who": h.who,
+                "client": h.client.map(|c| c.to_string()),
+                "refused": h.refused,
+                "logged": h.logged,
+                "first_seen": h.first,
+                "last_seen": h.last,
+                "blocked_until": h.blocked_until.filter(|u| *u > now),
+            })
+        })
+        .collect()
+}
+
+/// How many keys a `block_for` penalty refuses right now.
+pub fn blocked_now() -> usize {
+    let now = crate::timefmt::now_secs();
+    HITS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter(|h| h.blocked_until.is_some_and(|u| u > now))
+        .count()
+}
+
+/// Per rule, since its settings last changed (kept across reloads like the counts).
+#[derive(Default)]
+struct Tally {
+    refused: AtomicU64,
+    logged: AtomicU64,
+}
+
+const PENALTIES_MAX: usize = 65_536;
+
 struct Window {
     rate: Rate,
     hasher: Hasher,
     /// The same key always holds the same lock across the read-and-observe decision.
     /// Independent keys can proceed on other shards; the fixed-size sketch stays bounded.
     admission: [Mutex<()>; 64],
+    /// `block_for`: keys refused until then (at most `PENALTIES_MAX`; when full of live
+    /// penalties a new one is not added, and the limit itself still applies).
+    penalties: Mutex<HashMap<u64, Instant>>,
+    tally: Tally,
 }
 
 /// `rate_limit`: at most `requests` per `per`, over a sliding window (the previous window's
@@ -116,6 +273,12 @@ pub struct RateLimit {
     status: u16,
     retry_after: HeaderValue,
     refused: IntCounter,
+    logged: IntCounter,
+    log_only: bool,
+    block_for: Option<Duration>,
+    site: Arc<str>,
+    index: usize,
+    describe: Value,
 }
 
 impl RateLimit {
@@ -128,10 +291,22 @@ impl RateLimit {
             return Err("per must be at least 100ms".into());
         }
         check_status(c.status)?;
+        let log_only = c.mode == ExploitMode::Log;
+        let block_for = c.block_for.map(|d| d.0);
+        if let Some(d) = block_for {
+            if log_only {
+                return Err("block_for has no effect with mode: log; remove one".into());
+            }
+            if d < Duration::from_secs(1) || d > Duration::from_secs(86_400) {
+                return Err("block_for must be between 1s and 24h".into());
+            }
+        }
         let window = carried(format!("rate\n{site}\n{index}\n{c:?}"), || Window {
             rate: Rate::new(per),
             hasher: Hasher::default(),
             admission: std::array::from_fn(|_| Mutex::new(())),
+            penalties: Mutex::new(HashMap::new()),
+            tally: Tally::default(),
         });
         Ok(RateLimit {
             window,
@@ -141,7 +316,87 @@ impl RateLimit {
             status: c.status,
             retry_after: HeaderValue::from(per.as_secs_f64().ceil().max(1.0) as u64),
             refused: metrics::LIMIT_REFUSED.with_label_values(&[site, "rate_limit"]),
+            logged: metrics::LIMIT_LOGGED.with_label_values(&[site, "rate_limit"]),
+            log_only,
+            block_for,
+            site: Arc::from(site),
+            index,
+            describe: json!({
+                "kind": "rate_limit",
+                "index": index,
+                "requests": c.requests,
+                "per_seconds": per.as_secs_f64(),
+                "key": c.key,
+                "match": c.matcher.as_ref().map(|m| m.summary()),
+                "status": c.status,
+                "mode": if log_only { "log" } else { "block" },
+                "block_for_seconds": block_for.map(|d| d.as_secs()),
+            }),
         })
+    }
+}
+
+impl RateLimit {
+    /// The end of the key's `block_for` penalty, while it lasts.
+    fn penalty(&self, key: u64) -> Option<Instant> {
+        self.block_for?;
+        let now = Instant::now();
+        let mut p = self
+            .window
+            .penalties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match p.get(&key) {
+            Some(until) if *until > now => Some(*until),
+            Some(_) => {
+                p.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn start_penalty(&self, key: u64, d: Duration) -> Instant {
+        let now = Instant::now();
+        let until = now + d;
+        let mut p = self
+            .window
+            .penalties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p.len() >= PENALTIES_MAX {
+            p.retain(|_, u| *u > now);
+        }
+        if p.len() < PENALTIES_MAX {
+            p.insert(key, until);
+        }
+        until
+    }
+
+    fn refuse(&self, req: &RequestView<'_>, key: u64, until: Option<Instant>) -> Local {
+        self.refused.inc();
+        self.window.tally.refused.fetch_add(1, Relaxed);
+        let left = until.map(|u| {
+            u.saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                .ceil()
+                .max(1.0) as u64
+        });
+        note(
+            &self.site,
+            self.index,
+            "rate_limit",
+            key,
+            req,
+            || self.key.display(req, key),
+            false,
+            left.map(|s| crate::timefmt::now_secs() + s),
+        );
+        let mut l = Local::status(self.status);
+        let retry = left.map_or_else(|| self.retry_after.clone(), HeaderValue::from);
+        l.headers.push((header::RETRY_AFTER, retry));
+        l.blocked_by = Some("rate_limit");
+        l
     }
 }
 
@@ -154,12 +409,22 @@ impl Plugin for RateLimit {
         self.matcher.is_some()
     }
 
+    fn describe(&self) -> Option<Value> {
+        let mut d = self.describe.clone();
+        d["refused"] = json!(self.window.tally.refused.load(Relaxed));
+        d["logged"] = json!(self.window.tally.logged.load(Relaxed));
+        Some(d)
+    }
+
     fn request(&self, req: &RequestView<'_>) -> Option<Local> {
         if self.matcher.as_ref().is_some_and(|m| !m.is_match(req)) {
             return None;
         }
         let w = &self.window;
         let key = self.key.of(req, &w.hasher);
+        if let Some(until) = self.penalty(key) {
+            return Some(self.refuse(req, key, Some(until)));
+        }
         let admitted = {
             let _guard = w.admission[key as usize % w.admission.len()]
                 .lock()
@@ -174,21 +439,35 @@ impl Plugin for RateLimit {
                 false
             }
         };
-        if !admitted {
-            self.refused.inc();
-            let mut l = Local::status(self.status);
-            l.headers
-                .push((header::RETRY_AFTER, self.retry_after.clone()));
-            l.blocked_by = Some("rate_limit");
-            return Some(l);
+        if admitted {
+            return None;
         }
-        None
+        if self.log_only {
+            self.logged.inc();
+            w.tally.logged.fetch_add(1, Relaxed);
+            let who = self.key.display(req, key);
+            log_over(&self.site, self.index, "rate_limit", &who, req);
+            note(
+                &self.site,
+                self.index,
+                "rate_limit",
+                key,
+                req,
+                || who,
+                true,
+                None,
+            );
+            return None;
+        }
+        let until = self.block_for.map(|d| self.start_penalty(key, d));
+        Some(self.refuse(req, key, until))
     }
 }
 
 struct InFlight {
     counts: Estimator,
     hasher: Hasher,
+    tally: Tally,
 }
 
 /// A request counted by `concurrency`; it stops counting when dropped with the request.
@@ -212,6 +491,11 @@ pub struct Concurrency {
     matcher: Option<Matcher>,
     status: u16,
     refused: IntCounter,
+    logged: IntCounter,
+    log_only: bool,
+    site: Arc<str>,
+    index: usize,
+    describe: Value,
 }
 
 impl Concurrency {
@@ -224,8 +508,10 @@ impl Concurrency {
             InFlight {
                 counts: Estimator::new(4, 1024),
                 hasher: Hasher::default(),
+                tally: Tally::default(),
             }
         });
+        let log_only = c.mode == ExploitMode::Log;
         Ok(Concurrency {
             state,
             max: c.max as isize,
@@ -233,6 +519,19 @@ impl Concurrency {
             matcher: c.matcher.as_ref().map(Matcher::compile).transpose()?,
             status: c.status,
             refused: metrics::LIMIT_REFUSED.with_label_values(&[site, "concurrency"]),
+            logged: metrics::LIMIT_LOGGED.with_label_values(&[site, "concurrency"]),
+            log_only,
+            site: Arc::from(site),
+            index,
+            describe: json!({
+                "kind": "concurrency",
+                "index": index,
+                "max": c.max,
+                "key": c.key,
+                "match": c.matcher.as_ref().map(|m| m.summary()),
+                "status": c.status,
+                "mode": if log_only { "log" } else { "block" },
+            }),
         })
     }
 }
@@ -246,17 +545,54 @@ impl Plugin for Concurrency {
         self.matcher.is_some()
     }
 
+    fn describe(&self) -> Option<Value> {
+        let mut d = self.describe.clone();
+        d["refused"] = json!(self.state.tally.refused.load(Relaxed));
+        d["logged"] = json!(self.state.tally.logged.load(Relaxed));
+        Some(d)
+    }
+
     fn admit(&self, req: &RequestView<'_>, held: &mut Vec<Held>) -> Option<Local> {
         if self.matcher.as_ref().is_some_and(|m| !m.is_match(req)) {
             return None;
         }
         let key = self.key.of(req, &self.state.hasher);
         if self.state.counts.incr(key, 1) > self.max {
-            self.state.counts.decr(key, 1);
-            self.refused.inc();
-            let mut l = Local::status(self.status);
-            l.blocked_by = Some("concurrency");
-            return Some(l);
+            let display = || self.key.display(req, key);
+            if self.log_only {
+                // Let through and held like any other: it is in flight.
+                self.logged.inc();
+                self.state.tally.logged.fetch_add(1, Relaxed);
+                let who = display();
+                log_over(&self.site, self.index, "concurrency", &who, req);
+                note(
+                    &self.site,
+                    self.index,
+                    "concurrency",
+                    key,
+                    req,
+                    || who,
+                    true,
+                    None,
+                );
+            } else {
+                self.state.counts.decr(key, 1);
+                self.refused.inc();
+                self.state.tally.refused.fetch_add(1, Relaxed);
+                note(
+                    &self.site,
+                    self.index,
+                    "concurrency",
+                    key,
+                    req,
+                    display,
+                    false,
+                    None,
+                );
+                let mut l = Local::status(self.status);
+                l.blocked_by = Some("concurrency");
+                return Some(l);
+            }
         }
         held.push(Held {
             state: self.state.clone(),
@@ -282,6 +618,7 @@ mod tests {
             &cfg.sites[0].plugins,
             site,
             None,
+            &std::sync::Arc::new(crate::dns::Resolver::System),
             &mut Vec::new(),
             &mut crate::plugin::no_upstreams,
         )
@@ -454,6 +791,136 @@ mod tests {
     }
 
     #[test]
+    fn log_mode_counts_but_lets_through() {
+        let c = chain(
+            "rl-log",
+            "      - rate_limit: { requests: 1, per: 1m, mode: log }\n",
+        );
+        let h = http::HeaderMap::new();
+        let get = Method::GET;
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            assert!(
+                c.request(&view("192.0.2.40", &get, b"/", &h), &mut held)
+                    .is_none()
+            );
+        }
+        let d = &c.describe()[0];
+        assert_eq!(
+            (
+                d["mode"].as_str(),
+                d["logged"].as_u64(),
+                d["refused"].as_u64()
+            ),
+            (Some("log"), Some(4), Some(0))
+        );
+        let hit = recent(HITS_MAX)
+            .into_iter()
+            .find(|h| h["site"] == "rl-log")
+            .unwrap();
+        assert_eq!(
+            (
+                hit["who"].as_str(),
+                hit["logged"].as_u64(),
+                hit["refused"].as_u64()
+            ),
+            (Some("192.0.2.40"), Some(4), Some(0))
+        );
+
+        let cc = chain("cc-log", "      - concurrency: { max: 1, mode: log }\n");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        assert!(
+            cc.request(&view("192.0.2.41", &get, b"/", &h), &mut a)
+                .is_none()
+        );
+        assert!(
+            cc.request(&view("192.0.2.41", &get, b"/", &h), &mut b)
+                .is_none()
+        );
+        // Let through and held: both release their count.
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(cc.describe()[0]["logged"].as_u64(), Some(1));
+        drop((a, b));
+        let mut again = Vec::new();
+        assert!(
+            cc.request(&view("192.0.2.41", &get, b"/", &h), &mut again)
+                .is_none()
+        );
+        assert_eq!(cc.describe()[0]["logged"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn block_for_refuses_until_the_penalty_ends() {
+        let c = chain(
+            "rl-pen",
+            "      - rate_limit: { requests: 2, per: 1s, block_for: 2s }\n",
+        );
+        let h = http::HeaderMap::new();
+        let get = Method::GET;
+        let mut held = Vec::new();
+        let ip = "192.0.2.50";
+        assert!(c.request(&view(ip, &get, b"/", &h), &mut held).is_none());
+        assert!(c.request(&view(ip, &get, b"/", &h), &mut held).is_none());
+        let r = c.request(&view(ip, &get, b"/", &h), &mut held).unwrap();
+        assert_eq!(r.headers[0], (header::RETRY_AFTER, HeaderValue::from(2u64)));
+        // The window has room again after a second, but the penalty still holds.
+        std::thread::sleep(Duration::from_millis(1100));
+        let r = c.request(&view(ip, &get, b"/", &h), &mut held).unwrap();
+        assert_eq!(r.blocked_by, Some("rate_limit"));
+        assert!(blocked_now() >= 1);
+        assert!(
+            c.request(&view("192.0.2.51", &get, b"/", &h), &mut held)
+                .is_none()
+        );
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(c.request(&view(ip, &get, b"/", &h), &mut held).is_none());
+        assert_eq!(c.describe()[0]["block_for_seconds"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn header_keys_are_shown_as_a_fingerprint() {
+        let c = chain(
+            "rl-fp",
+            "      - rate_limit: { requests: 1, per: 1m, key: \"header:X-Api-Key\" }\n",
+        );
+        let get = Method::GET;
+        let mut a = http::HeaderMap::new();
+        a.insert("x-api-key", HeaderValue::from_static("s3cr3t-token-value"));
+        let mut held = Vec::new();
+        assert!(
+            c.request(&view("192.0.2.60", &get, b"/", &a), &mut held)
+                .is_none()
+        );
+        assert!(
+            c.request(&view("192.0.2.60", &get, b"/", &a), &mut held)
+                .is_some()
+        );
+        let hit = recent(HITS_MAX)
+            .into_iter()
+            .find(|h| h["site"] == "rl-fp")
+            .unwrap();
+        let who = hit["who"].as_str().unwrap();
+        assert!(who.starts_with("x-api-key #"), "{who}");
+        assert!(!hit.to_string().contains("s3cr3t"));
+        // Without the header the client is counted by address, and shown so.
+        let none = http::HeaderMap::new();
+        let c6 = chain("rl-v6", "      - rate_limit: { requests: 1, per: 1m }\n");
+        assert!(
+            c6.request(&view("2001:db8:7:8::1", &get, b"/", &none), &mut held)
+                .is_none()
+        );
+        assert!(
+            c6.request(&view("2001:db8:7:8::2", &get, b"/", &none), &mut held)
+                .is_some()
+        );
+        let hit = recent(HITS_MAX)
+            .into_iter()
+            .find(|h| h["site"] == "rl-v6")
+            .unwrap();
+        assert_eq!(hit["who"].as_str(), Some("2001:db8:7:8::/64"));
+    }
+
+    #[test]
     fn bad_settings() {
         let err = |yaml: &str| {
             let cfg = parse(&format!(
@@ -464,6 +931,7 @@ mod tests {
                 &cfg.sites[0].plugins,
                 "x",
                 None,
+                &std::sync::Arc::new(crate::dns::Resolver::System),
                 &mut Vec::new(),
                 &mut crate::plugin::no_upstreams,
             ) {
@@ -478,5 +946,17 @@ mod tests {
                 .contains("expected client_ip")
         );
         assert!(err("      - concurrency: { max: 1, status: 200 }\n").contains("4xx or 5xx"));
+        assert!(
+            err("      - rate_limit: { requests: 1, block_for: 0s }\n")
+                .contains("between 1s and 24h")
+        );
+        assert!(
+            err("      - rate_limit: { requests: 1, block_for: 2d }\n")
+                .contains("between 1s and 24h")
+        );
+        assert!(
+            err("      - rate_limit: { requests: 1, mode: log, block_for: 1m }\n")
+                .contains("no effect with mode: log")
+        );
     }
 }

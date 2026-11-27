@@ -1753,6 +1753,7 @@ mod tests {
                 Reply::NxDomain => Reply::NxDomain,
                 Reply::ServFail => Reply::ServFail,
                 Reply::Silent => Reply::Silent,
+                Reply::Names(n) => Reply::Names(n.clone()),
             }
         });
         let resolver = Arc::new(Resolver::Servers {

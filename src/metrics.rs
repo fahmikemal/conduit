@@ -170,6 +170,17 @@ lazy!(LIMIT_REFUSED: IntCounterVec = register_int_counter_vec!(
     "Requests refused by rate_limit or concurrency, by site",
     &["site", "limit"]
 ));
+lazy!(LIMIT_LOGGED: IntCounterVec = register_int_counter_vec!(
+    "conduit_limit_logged_total",
+    "Requests over a rate_limit or concurrency in log mode (let through), by site",
+    &["site", "limit"]
+));
+lazy!(BOTS: IntCounterVec = register_int_counter_vec!(
+    "conduit_bots_requests_total",
+    "Requests from known bots by site, kind and action (allow, log, block, fake: a client \
+     naming a search engine from an address that is not its)",
+    &["site", "kind", "action"]
+));
 lazy!(EXPLOITS: IntCounterVec = register_int_counter_vec!(
     "conduit_block_exploits_total",
     "Requests block_exploits caught, by site, category and action (block, log)",

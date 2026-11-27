@@ -2175,6 +2175,9 @@ pub enum PluginConfig {
     BodyReplace(BodyReplaceConfig),
     /// Refuse requests that carry common exploit payloads (like an nginx block-exploits include).
     BlockExploits(BlockExploitsConfig),
+    /// Allow, log or refuse known bots by kind (AI crawlers, SEO tools, scripts), and refuse
+    /// clients that pretend to be a search engine.
+    Bots(BotsConfig),
 }
 
 impl<'de> Deserialize<'de> for PluginConfig {
@@ -2208,11 +2211,13 @@ impl<'de> Deserialize<'de> for PluginConfig {
                     "block_exploits" => PluginConfig::BlockExploits(
                         m.next_value::<Option<_>>()?.unwrap_or_default(),
                     ),
+                    // `- bots:` alone: the defaults (AI training crawlers refused).
+                    "bots" => PluginConfig::Bots(m.next_value::<Option<_>>()?.unwrap_or_default()),
                     other => {
                         return Err(A::Error::custom(format!(
                             "unknown plugin {other:?}: expected rules, headers, ip_filter, \
                              crowdsec, rate_limit, concurrency, basic_auth, forward_auth, \
-                             body_replace or block_exploits"
+                             body_replace, block_exploits or bots"
                         )));
                     }
                 };
@@ -2336,6 +2341,14 @@ pub struct RateLimitConfig {
     pub matcher: Option<MatchConfig>,
     #[serde(default = "too_many_requests")]
     pub status: u16,
+    /// `block` refuses requests over the limit; `log` lets them through, counted and logged,
+    /// to try a limit out first.
+    #[serde(default)]
+    pub mode: ExploitMode,
+    /// Once over the limit, refuse that key for this long (a penalty, like a mitigation
+    /// timeout), instead of only the requests over the limit.
+    #[serde(default)]
+    pub block_for: Option<Dur>,
 }
 
 /// `basic_auth`: bcrypt hashes (`$2a$`, `$2b$`, `$2y$`) as `htpasswd -nB` or
@@ -2475,6 +2488,62 @@ pub struct ConcurrencyConfig {
     pub matcher: Option<MatchConfig>,
     #[serde(default = "too_many_requests")]
     pub status: u16,
+    /// `block` refuses requests over the limit; `log` only counts and logs them.
+    #[serde(default)]
+    pub mode: ExploitMode,
+}
+
+/// What `bots` does with one kind of bot.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BotAction {
+    Allow,
+    /// Let it through; count and log it.
+    Log,
+    Block,
+}
+
+/// `bots`: known bots by kind, recognised by their User-Agent. A User-Agent is easy to
+/// fake, so this keeps out the bots that say who they are; `verify_search_engines` also
+/// refuses clients that claim to be a search engine from an address that is not its.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BotsConfig {
+    /// Crawlers that collect pages to train AI models (GPTBot, ClaudeBot, CCBot, Bytespider).
+    pub ai_training: BotAction,
+    /// Fetchers acting for a person or an AI search (ChatGPT-User, Claude-User, PerplexityBot).
+    pub ai_assistants: BotAction,
+    /// Search engines (Googlebot, Bingbot, Applebot, YandexBot, Baiduspider).
+    pub search_engines: BotAction,
+    /// SEO and marketing crawlers (AhrefsBot, SemrushBot, MJ12bot, DotBot).
+    pub seo: BotAction,
+    /// HTTP libraries and tools (curl, Wget, python-requests, Go-http-client, Scrapy).
+    pub scripts: BotAction,
+    /// Requests without a User-Agent.
+    pub no_user_agent: BotAction,
+    /// Refuse a client that names a search engine in its User-Agent when the address's
+    /// reverse DNS name is not that engine's (checked forward too, as Google documents).
+    pub verify_search_engines: bool,
+    pub status: u16,
+    /// Only matching requests are looked at.
+    #[serde(rename = "match")]
+    pub matcher: Option<MatchConfig>,
+}
+
+impl Default for BotsConfig {
+    fn default() -> Self {
+        BotsConfig {
+            ai_training: BotAction::Block,
+            ai_assistants: BotAction::Allow,
+            search_engines: BotAction::Allow,
+            seo: BotAction::Allow,
+            scripts: BotAction::Allow,
+            no_user_agent: BotAction::Allow,
+            verify_search_engines: true,
+            status: 403,
+            matcher: None,
+        }
+    }
 }
 
 fn one_second() -> Dur {
@@ -2521,6 +2590,37 @@ pub struct MatchConfig {
     pub query: Option<StrMatch>,
     pub scheme: Option<String>,
     pub headers: BTreeMap<String, HeaderMatch>,
+}
+
+impl MatchConfig {
+    /// A one-line description for the console: "POST · path starts /login · header x-key".
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.method.is_empty() {
+            parts.push(self.method.join(", "));
+        }
+        for (what, m) in [
+            ("path", &self.path),
+            ("uri", &self.uri),
+            ("query", &self.query),
+        ] {
+            if let Some(m) = m {
+                parts.push(match m {
+                    StrMatch::Exact(v) => format!("{what} = {v}"),
+                    StrMatch::Prefix(v) => format!("{what} starts {v}"),
+                    StrMatch::Regex(v) => format!("{what} ~ {v}"),
+                });
+            }
+        }
+        if let Some(s) = &self.scheme {
+            parts.push(s.clone());
+        }
+        if !self.headers.is_empty() {
+            let names: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+            parts.push(format!("header {}", names.join(", ")));
+        }
+        parts.join(" · ")
+    }
 }
 
 /// Written as `{ exact: ... }`, `{ prefix: ... }` or `{ regex: ... }`.
@@ -3110,7 +3210,7 @@ sites:
         let app = built.runtime.router.lookup("app.example.com").unwrap();
         assert_eq!(
             app.plugins.names(),
-            ["block_exploits", "crowdsec", "headers"]
+            ["block_exploits", "bots", "crowdsec", "headers"]
         );
         assert!(app.plugins.appsec());
         let pb = built.runtime.router.lookup("pb.example.com").unwrap();

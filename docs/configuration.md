@@ -950,7 +950,7 @@ A backend timeout is answered with 504; other upstream errors with 502.
 ## 6. Match conditions
 
 A `match:` block selects requests. It is used by rules, and by `files`, `cache`,
-`rate_limit`, `concurrency`, `basic_auth`, `forward_auth`, `body_replace` and
+`rate_limit`, `concurrency`, `basic_auth`, `forward_auth`, `body_replace`, `bots` and
 `block_exploits` (including its `except` entries) to limit what they apply to.
 
 ```yaml
@@ -1298,10 +1298,11 @@ What each plugin does, and when:
 | `forward_auth` | request (waits for the auth service) | yes |
 | `body_replace` | upstream response body | no |
 | `block_exploits` | request | yes (or only log) |
+| `bots` | request (may wait for a DNS check) | yes (or only log) |
 
 Order matters for the plugins that answer: the first that answers ends the request, and a
 plugin after it never sees it. Suggested order: `crowdsec` and `ip_filter` first (cheap, and
-nothing else should see such clients), `block_exploits`, then limits, then authentication,
+nothing else should see such clients), `block_exploits` and `bots`, then limits, then authentication,
 then `rules` that should only apply to authenticated requests. `headers` and `body_replace`
 can go anywhere; when two plugins set the same header, the later one wins.
 
@@ -1387,6 +1388,7 @@ request through. Put it first.
     key: client_ip
     match: { method: [POST], path: { exact: /api/login } }
     status: 429
+    block_for: 15m
 ```
 
 | Key | Default | Description |
@@ -1396,6 +1398,8 @@ request through. Put it first.
 | `key` | `client_ip` | What requests are counted by. |
 | `match` | all requests | Only matching requests are counted and limited. |
 | `status` | `429` | Status for refused requests; 4xx or 5xx. |
+| `mode` | `block` | `block` refuses requests over the limit; `log` lets them through, counted and logged, to try a limit first. |
+| `block_for` | none | Once over the limit, refuse that key for this long (1s to 24h), not only the requests over it. Not with `mode: log`. |
 
 Keys: `client_ip` (an IPv6 client counts as its /64, which one subscriber usually holds
 whole), `host`, or `header:<name>` (requests without the header count by client address).
@@ -1405,6 +1409,23 @@ still overlaps the last `per`, plus the count of the current window. Only admitt
 use up the allowance, so a client sending faster than the limit still gets the limit
 through. Refused requests get `Retry-After` with `per` in whole seconds (at least 1), are
 logged with `"blocked_by": "rate_limit"` and counted in `conduit_limit_refused_total`.
+
+A burst is allowed as long as it fits the window: `requests: 60, per: 1m` lets a client send
+60 requests at once, then refuses it until the window slides. For an even pace use a short
+window (`requests: 2, per: 1s`); for a sign-in form, a minute window with `block_for`.
+
+`block_for` is a penalty, like a mitigation timeout: once a key goes over, every request of
+that key is refused until it ends, with `Retry-After` giving the seconds left. Penalties live
+in memory with the counts (at most 65,536 keys per plugin; when that many are in force, new
+ones are not added and the limit itself still applies) and survive reloads the same way.
+
+With `mode: log`, a request over the limit goes on to the upstream; it is counted in
+`conduit_limit_logged_total`, logged (at most 20 lines a second across limits and
+`block_exploits`) and listed in the console. Try a new limit that way, then enforce it.
+
+The console's Security page lists every limit with what it refused, and the keys that went
+over one lately (at most 1,024, the least recent dropped first). A key read from a header
+is shown by the header's name and a fingerprint, never its value.
 
 Counts live in memory, per process, in a fixed-size sketch (64 KiB per plugin, whatever the
 number of clients). A sketch can overestimate under heavy load (an unlucky client may share
@@ -1426,12 +1447,71 @@ so concurrent requests cannot all spend the same remaining allowance.
 | `key` | `client_ip` | As for `rate_limit`. |
 | `match` | all requests | Only matching requests count. |
 | `status` | `429` | Status for refused requests; 4xx or 5xx. |
+| `mode` | `block` | `block` refuses requests beyond `max`; `log` lets them through (they count as in flight), counted and logged. |
 
 A request counts from its header until its response is complete; a request beyond `max` is
 refused at once. It counts requests, not connections, so it also limits clients behind a CDN,
 where all connections come from the CDN. An upgraded connection (WebSocket) counts for as
 long as it stays open. Counting uses a 32 KiB sketch per plugin, with the same properties as
 `rate_limit`.
+
+### `bots`
+
+```yaml
+- bots:                          # alone: AI training crawlers refused, the rest allowed
+- bots:
+    ai_training: block           # allow, log or block, for each kind
+    ai_assistants: allow
+    search_engines: allow
+    seo: log
+    scripts: allow
+    no_user_agent: allow
+    verify_search_engines: true
+    status: 403
+    match: { path: { prefix: / } }
+```
+
+Allows, logs or refuses known bots by kind, recognised by their User-Agent:
+
+| Kind | Default | What it covers |
+|------|---------|----------------|
+| `ai_training` | `block` | Crawlers that collect pages to train AI models: GPTBot, ClaudeBot, anthropic-ai, CCBot, Bytespider, Amazonbot, meta-externalagent, Diffbot, cohere-training-data-crawler, AI2Bot, PanguBot, DeepSeekBot and others |
+| `ai_assistants` | `allow` | Fetchers acting for a person or an AI search: ChatGPT-User, OAI-SearchBot, Claude-User, Claude-SearchBot, PerplexityBot, Perplexity-User, MistralAI-User, DuckAssistBot, Meta-ExternalFetcher |
+| `search_engines` | `allow` | Googlebot (and Google's other crawlers), Bingbot, Applebot, YandexBot, Baiduspider, PetalBot, DuckDuckBot, SeznamBot |
+| `seo` | `allow` | AhrefsBot, SemrushBot, MJ12bot, DotBot, BLEXBot, DataForSeoBot, SerpstatBot, Barkrowler, rogerbot, Screaming Frog |
+| `scripts` | `allow` | HTTP libraries and tools: curl, Wget, python-requests, Python-urllib, httpx, aiohttp, Go-http-client, Java, okhttp, axios, node-fetch, Scrapy, HeadlessChrome, Apache-HttpClient, Guzzle, PostmanRuntime |
+| `no_user_agent` | `allow` | Requests without a User-Agent |
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| each kind | as above | `allow`, `log` (let through, counted and logged) or `block`. |
+| `verify_search_engines` | `true` | Refuse a client that names a search engine from an address that is not the engine's. |
+| `status` | `403` | Status for refused requests; 4xx or 5xx. |
+| `match` | all requests | Only matching requests are looked at. |
+
+A name is matched anywhere in the User-Agent, ignoring case; browsers are never a bot. A
+User-Agent is easy to fake, so this keeps out the bots that say who they are. For those that
+lie, CrowdSec's behaviour scenarios and `rate_limit` are the tools; `scripts: block` is not
+one, because mobile apps and integrations use the same libraries (okhttp, Go-http-client)
+and would be refused with the scrapers.
+
+One lie is checked. With `verify_search_engines`, a client that names Googlebot (or another
+Google crawler), Bingbot, Applebot, YandexBot, Baiduspider or PetalBot is looked up by reverse
+DNS; the name must belong to that engine (`googlebot.com`, `google.com`,
+`googleusercontent.com`; `search.msn.com`; `applebot.apple.com`; `yandex.ru`, `yandex.net`,
+`yandex.com`; `baidu.com`, `baidu.jp`; `petalsearch.com`) and resolve back to the address,
+as the engines document. A fake is refused with `"blocked_by": "bots:fake_search_engine"`.
+The first request from an address waits for the check, which uses the `resolver:` section
+(or the system's resolver); the answer is kept 6 hours for a genuine crawler and 1 hour for
+a fake, for up to 8,192 addresses. When the check cannot finish (DNS failing, more than 16
+checks at once, 3 seconds gone), the request goes on as if genuine, so a DNS problem never
+locks out a real crawler. DuckDuckBot and SeznamBot publish no reverse names and are not
+checked. With `search_engines: block`, nothing is checked.
+
+Refused requests are logged with `"blocked_by": "bots:<kind>"` and get the block page of a
+refused request. `conduit_bots_requests_total{site, kind, action}` counts every known bot's
+request by what was done (`allow`, `log`, `block`, and `fake`), and the console's Security
+page lists each site's policy and the bots seen since start.
 
 ### `basic_auth`
 
@@ -2151,6 +2231,8 @@ Metrics:
 | `conduit_upstream_resolutions_total` | `pool`, `outcome` | `resolve_interval` refreshes that changed the backends (`changed`) or met a name that did not resolve (`failed`) |
 | `conduit_upstream_reuse_lost_total` | | idle upstream connections that could not be reused |
 | `conduit_limit_refused_total` | `site`, `limit` | `rate_limit` or `concurrency` |
+| `conduit_limit_logged_total` | `site`, `limit` | over a limit in `mode: log`, let through |
+| `conduit_bots_requests_total` | `site`, `kind`, `action` | `allow`, `log`, `block`, `fake` |
 | `conduit_auth_requests_total` | `site`, `plugin`, `result` | `allow`, `deny`, `error` |
 | `conduit_block_exploits_total` | `site`, `category`, `action` | `block` or `log` |
 | `conduit_crowdsec_decisions` | | decisions held |

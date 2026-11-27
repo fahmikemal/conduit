@@ -154,6 +154,11 @@ pub trait Plugin: Send + Sync {
         Ok(())
     }
 
+    /// Its settings as the running configuration has them, for the console (limits, bots).
+    fn describe(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Whether `request` reads `RequestView::path`, which is then normalized beforehand.
     fn needs_path(&self) -> bool {
         false
@@ -196,6 +201,7 @@ impl Chain {
         cfgs: &[PluginConfig],
         site: &str,
         crowdsec: Option<&Arc<crowdsec::Plan>>,
+        resolver: &Arc<crate::dns::Resolver>,
         watched: &mut Vec<std::path::PathBuf>,
         upstream: &mut UpstreamFor<'_>,
     ) -> Result<Chain, String> {
@@ -251,6 +257,10 @@ impl Chain {
                     limits::Concurrency::new(c, site, i)
                         .map_err(|e| format!("plugin #{} (concurrency): {e}", i + 1))?,
                 ),
+                PluginConfig::Bots(c) => Box::new(
+                    crate::bots::Bots::new(c, site, i, resolver.clone())
+                        .map_err(|e| format!("plugin #{} (bots): {e}", i + 1))?,
+                ),
                 PluginConfig::BasicAuth(c) => Box::new(
                     crate::auth::BasicAuth::new(c, site, watched)
                         .map_err(|e| format!("plugin #{} (basic_auth): {e}", i + 1))?,
@@ -292,6 +302,11 @@ impl Chain {
 
     pub fn names(&self) -> Vec<&'static str> {
         self.plugins.iter().map(|p| p.name()).collect()
+    }
+
+    /// The settings of the plugins that describe themselves (limits, bots), in chain order.
+    pub fn describe(&self) -> Vec<serde_json::Value> {
+        self.plugins.iter().filter_map(|p| p.describe()).collect()
     }
 
     /// Run the synchronous steps from plugin `from` on. What plugins leave for the rest of
@@ -552,6 +567,7 @@ mod tests {
             &cfg.sites[0].plugins,
             "t",
             None,
+            &std::sync::Arc::new(crate::dns::Resolver::System),
             &mut Vec::new(),
             &mut no_upstreams,
         )

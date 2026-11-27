@@ -590,6 +590,9 @@ listener. Request bodies are JSON (`Content-Type: application/json`), at most 16
 | `GET /tokens`, `POST /tokens` | admin | `{name, role, expires_in?}` → token shown once |
 | `DELETE /tokens/{id}` | admin | revoke |
 | `GET /security/decisions?ip=&origins=&limit=` | viewer | active CrowdSec decisions (banned IPs/ranges) from LAPI |
+| `GET /security/threats` | viewer | `block_exploits` detections: counts by category and the most recent events |
+| `GET /security/limits` | viewer | every `rate_limit` and `concurrency` with its settings and what it refused or logged; `recent`: the keys that went over one lately (header keys as a fingerprint); `blocked_now`: keys under a `block_for` penalty |
+| `GET /security/bots` | viewer | each site's `bots` policy; `agents`: the known bots seen since start with requests, refused, logged and fake; `catalogue`: the bots of each kind |
 | `POST /security/unban` | admin | `{ip}` → `{ok, deleted}`: unban an IP by removing its decisions |
 | `POST /security/ban` | admin | `{value, duration?, reason?}` → `{ok}`: manual ban alert to CrowdSec |
 | `GET /security/whitelist` | viewer | CrowdSec allowlist file path, writable status, and whitelisted IPs and CIDRs |
