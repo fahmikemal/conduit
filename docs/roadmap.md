@@ -54,7 +54,7 @@ edits and forms for sites, upstreams and certificates (6b).
 |---|---|---|
 | 4. Management foundation (**implemented 2026-11-11**) | Common configuration contract, change coordinator, SQLite migrations, local authentication, authorization, sessions and audit | Concurrent-change, authorization, persistence and recovery tests pass before management access is released. |
 | 5. OIDC and monitoring UI (**implemented 2026-11-12**; Safari and a screen-reader pass open) | Console shell and monitoring screens built from the user's mockup on the milestone-4 API, generic OIDC login, tested Authentik/ZITADEL integrations | Protected UI/API, provider integration tests, accessibility and asset/resource budgets pass. |
-| 6. Configuration management UI (**implemented 2026-11-12**; plugin forms not built, plugins stay in the document editor) | Revision history, diff, rollback and validated document editing, then schema-driven site/upstream/TLS/plugin forms with comment-preserving patches | UI/API/CLI parity, conflict, secret-preservation, retry and failure E2E tests pass. |
+| 6. Configuration management UI (**implemented 2026-11-12**; plugin forms added 2026-11-27) | Revision history, diff, rollback and validated document editing, then schema-driven site/upstream/TLS/plugin forms with comment-preserving patches | UI/API/CLI parity, conflict, secret-preservation, retry and failure E2E tests pass. |
 | Later enterprise extensions | More granular roles, external audit export, organization policies and optional multi-instance management | Separate designs and acceptance evidence; no implicit HA guarantee from the single-node implementation. |
 
 Authentication and backend authorization belong to the first releasable management system,

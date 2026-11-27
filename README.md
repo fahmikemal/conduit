@@ -259,8 +259,8 @@ Each patch, its measured effect, and how each one stands against upstream are li
   and the historical investigation.
 - [Soak harness](scripts/soak/README.md): the mixed-load stability run, on a host or locally
   in a container.
-- [HTTP/2 validation](docs/audit/HTTP2_UPSTREAM_VALIDATION.md): the final 111 unit / 34 E2E
-  results, release benchmark, local H2 soak and source/binary hashes.
+- [HTTP/2 validation](docs/audit/HTTP2_UPSTREAM_VALIDATION.md): the 10 November round
+  (111 unit / 34 E2E), release benchmark, local H2 soak and source/binary hashes.
 - [Graphify report](graphify-out/GRAPH_REPORT.md): the shared code/documentation map;
   [interactive graph](graphify-out/graph.html).
 

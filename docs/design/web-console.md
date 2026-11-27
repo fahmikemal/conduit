@@ -139,7 +139,7 @@ budget, photographs) do not apply; the Floor and the app rules do.
 | UI | Svelte 5 + TypeScript, Vite | Compiles to small static assets |
 | Components | Built in the project, from `design.md` tokens | No UI kit: budget and consistency |
 | Routing | Small history router with URL state | No framework router dependency |
-| Charts | Hand-written SVG (sparklines, bars) | Through the dataviz rules; no chart library in the primary bundle |
+| Charts | Hand-written SVG (trend lines, bars) | Through the dataviz rules; no chart library in the primary bundle |
 | YAML editor (6a) | CodeMirror 6, lazy-loaded on the editor route only | Outside the primary budget, with its own |
 | Diff view | Rendered from the API's unified diff | No diff library in the browser |
 | Tests | Vitest (units), Playwright (E2E, visual, axe-core) | Against the real binary |
@@ -330,7 +330,9 @@ tests in `console/tests/` and its steps in `console/e2e/`):
 Verification on 27 November: `bun test` 69, `svelte-check` with no warnings, the browser
 flows of `console/e2e/flows.mjs` and the screen captures (axe-core, CSP, overflow) pass;
 Rust 231 unit, 45 end-to-end and 32 management tests. Visual baselines were not refreshed
-for the new screens.
+for the new screens. `.github/workflows/console.yml` ran in CI for the first time and passed
+(flows and screens in Chrome and Firefox, the visual set written as the CI baselines), once its
+audit fixture was keyed by the page size the screen now asks for.
 
 ## Decisions to make before 5a
 

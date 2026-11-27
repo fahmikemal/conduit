@@ -86,7 +86,7 @@ viewport. `.cd` is the page container; every `.box` is its own container.
 | Confirmations | Purge, revoke and roll back confirm in place (the button arms, names its object, then runs); signing out asks in a small centred modal (native dialog: opens on its confirm button, Escape or a click outside cancels, focus returns to the button) (added 25 November 2026) |
 | Form fields (`.fields`) | Two columns in a box 760px and up; lists keep the whole row |
 
-The sign-in card's chip shows the running version (`v 0.1.0`) instead of the host name, and
+The sign-in card's chip shows the running version (`v 0.2.0`, say) instead of the host name, and
 the favicon is the Conduit mark without a tile, in the brand's light colours (Ink, Ember) or
 dark ones (Cream, Ember Bright) as the browser's colour scheme says (both changed 12 November 2026).
 | Tables become stacked rows | Box 640px and under |

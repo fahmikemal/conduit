@@ -12,8 +12,8 @@ contracts. Native builds must first run `bash scripts/prepare-vendor.sh`.
 
 The management foundation (milestone 4: `admin.management`, `admin.tls`, local accounts,
 API tokens, roles, configuration revisions and audit, stored in SQLite) is described in
-[`admin`](#admin) and operated as in the [management guide](management.md). The Web UI and
-admin OIDC remain planned in the [management roadmap](roadmap.md). Without
+[`admin`](#admin) and operated as in the [management guide](management.md), together with
+the web console and single sign-on (`admin.management.console`, `admin.management.oidc`). Without
 `admin.management` the admin listener is unauthenticated, as before, and needs its
 private-network deployment policy.
 
