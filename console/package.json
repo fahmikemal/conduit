@@ -1,7 +1,7 @@
 {
   "name": "conduit-console",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Conduit's web console, bundled into the binary by the `console` cargo feature",
   "license": "Apache-2.0",

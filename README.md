@@ -254,6 +254,7 @@ Each patch, its measured effect, and how each one stands against upstream are li
 - [`conduit.example.yaml`](conduit.example.yaml): every configuration option.
 - [`vendor/README.md`](vendor/README.md): the pinned Pingora fork, required local H2 pool
   backport, build preparation and historical upstream survey.
+- [Changelog](CHANGELOG.md): what each version adds.
 - [Audit index](docs/audit/README.md): validation records per feature and release, soaks,
   and the historical investigation.
 - [Soak harness](scripts/soak/README.md): the mixed-load stability run, on a host or locally

@@ -1,0 +1,52 @@
+# Changelog
+
+conduit follows [Semantic Versioning](https://semver.org/); before 1.0 a minor version may
+change the configuration. Details of each change are in the
+[configuration reference](docs/configuration.md), the [management guide](docs/management.md)
+and the validation records in [docs/audit/](docs/audit/README.md).
+
+## 0.2.0 (27 November 2026)
+
+### Management and web console
+- Optional management (`admin.management`): SQLite storage, local accounts (Argon2id),
+  sessions with CSRF protection, API tokens, admin and viewer roles, revisioned configuration
+  changes with conflict rejection, idempotent retries, crash recovery and rollback, secret
+  redaction, audit log, online backups and `conduit manage`.
+- Management behind a reverse proxy (`public_url`, trusted proxies), mutual TLS and HSTS on the
+  admin listener, audit export to syslog or a JSON Lines file.
+- Web console (cargo feature `console`, built into the release binary): overview with trends,
+  sites, upstreams, certificates, cache purge, revisions with diff and rollback, a CodeMirror
+  YAML editor, forms for sites (plugins, rules, files, mTLS, cache, client address), upstream
+  pools and certificates, audit, access and account. Long lists page and search.
+- Single sign-on with any OIDC provider (tested with Authentik and ZITADEL).
+- Security page: CrowdSec decisions with ban, unban and the allowlist; `block_exploits`
+  detections; rate limits and the clients over them; bots seen per kind.
+
+### Proxy
+- `bots` plugin: allow, log or refuse known bots by kind (AI training crawlers refused by
+  default); clients claiming to be a search engine are checked by reverse and forward DNS.
+- `rate_limit` and `concurrency` take `mode: log`; `rate_limit` takes `block_for`, a penalty
+  once a client goes over.
+- Block page for refused clients: the reason, URL, time and request ID; JSON for API clients;
+  Indonesian or English; a template of your own.
+- PROXY protocol v1/v2 from trusted senders, cleartext HTTP/2 to clients (`listen.h2c`), TCP
+  keepalive, mutual TLS and private CAs to upstreams, CrowdSec `drop_connections`.
+- `real_ip` per site; `headers` with `match`; `forwarded_for: append | replace`;
+  `server.client_header_timeout`; `default_site.close` (nginx's 444).
+- `resolve_interval` re-resolves backend host names; an optional stub `resolver`.
+- Server-Sent Events are no longer held back by compression; `text/event-stream` is never
+  compressed. Block and status pages send `no-transform`.
+- Metrics: `conduit_streams_*` for WebSocket and SSE (kept out of latency and in flight),
+  `conduit_limit_logged_total`, `conduit_bots_requests_total`. `/status` reports backends
+  without a health check as not checked and each site's share of the cache.
+
+### Operations
+- `scripts/soak/local.sh` runs the soak harness on the build machine in a container.
+
+## 0.1.0
+
+The first version: routing by host name, TLS with ACME, HTTP/2, WebSocket and upgrades, upstream
+pools with health checks (HTTP/1.1 and HTTP/2), the plugin chain (rules, `block_exploits`,
+`rate_limit`, `concurrency`, `basic_auth`, `forward_auth`, `ip_filter`, `headers`,
+`body_replace`, `crowdsec`), a static file server, a response cache, hot reload and graceful
+upgrades, Prometheus metrics and a JSON access log.
