@@ -1111,8 +1111,9 @@ are implemented: see the [management guide](management.md), its
   page, observability, and the Security page (CrowdSec decisions and allowlist, exploit
   detections, rate limits with log mode and `block_for`, the `bots` plugin). conduit has run
   in production since 22 November.
-- **Open:** a 24-hour soak host again (the last 24-hour result is `a0e31c4`), Safari and a
-  screen-reader pass for the console, request buffering (not in
+- **Open:** a 24-hour soak host again (the last 24-hour result is `a0e31c4`; production has
+  since run one process for 84 hours, see [the production observation](audit/PRODUCTION_OBSERVATION_20261127.md)),
+  failed TLS handshakes logged at ERROR, Safari and a screen-reader pass for the console, request buffering (not in
   Pingora 0.9.1; upstream has it unreleased as `early_body_buffer`).
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,
   CrowdSec captcha, DNS-01. CrowdSec and AppSec are not developed
