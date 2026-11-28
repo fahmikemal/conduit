@@ -31,12 +31,12 @@ podman image exists "$image" || {
 mkdir -p "$run"
 install -m 0755 "$bin" "$run/conduit"
 install -m 0755 "$OHA_BIN" "$run/oha"
-for f in soak.sh ws.py report.py grpc.py probe.py manage.py requirements.txt; do
+for f in soak.sh ws.py report.py grpc.py probe.py manage.py plugins.py requirements.txt; do
     install -m 0644 "$here/$f" "$run/$f"
 done
 cp -r "$SOAK_PYTHON_LIB" "$run/python"
 find "$run/python" -name __pycache__ -prune -exec rm -rf {} +
-(cd "$run" && sha256sum conduit oha soak.sh ws.py report.py grpc.py probe.py manage.py >inputs.sha256)
+(cd "$run" && sha256sum conduit oha soak.sh ws.py report.py grpc.py probe.py manage.py plugins.py >inputs.sha256)
 git -C "$repo" rev-parse HEAD >"$run/git_head"
 
 exec podman run --rm --name conduit-soak-local --cap-add NET_ADMIN \

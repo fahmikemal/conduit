@@ -215,7 +215,12 @@ def poll(end):
 
     login()
     due = collections.defaultdict(float)
-    every = {"status": 5, "summary": 10, "config": 10, "revisions": 60, "audit": 60, "session": 60, "console": 300}
+    every = {
+        "status": 5, "summary": 10, "config": 10, "revisions": 60, "audit": 60,
+        "session": 60, "console": 300,
+        "security_decisions": 15, "security_threats": 15,
+        "security_limits": 15, "security_bots": 15, "security_whitelist": 30,
+    }
     while time.time() < end:
         now = time.time()
         for name, period in every.items():
@@ -238,6 +243,16 @@ def poll(end):
                 get("session", "/auth/session")
             elif name == "console":
                 console_page()
+            elif name == "security_decisions":
+                get("security_decisions", "/security/decisions")
+            elif name == "security_threats":
+                get("security_threats", "/security/threats")
+            elif name == "security_limits":
+                get("security_limits", "/security/limits")
+            elif name == "security_bots":
+                get("security_bots", "/security/bots")
+            elif name == "security_whitelist":
+                get("security_whitelist", "/security/whitelist")
         with open(os.path.join(OUT, "mgmt.json.tmp"), "w") as f:
             json.dump(dict(stats), f, sort_keys=True)
         os.replace(os.path.join(OUT, "mgmt.json.tmp"), os.path.join(OUT, "mgmt.json"))

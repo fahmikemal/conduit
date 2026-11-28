@@ -213,10 +213,11 @@ if os.path.exists(path("access-errors.log")):
             kept[("unreadable", "", "", "")] += 1
             continue
         cause = "+".join(causes(t, t, before=5, after=15)) or "NO EVENT"
-        kept[(cause, d.get("site", ""), str(d.get("status", "")), d.get("error", ""))] += 1
-    print(f"  {sum(kept.values()):,} with an error or a 4xx/5xx status (cause, site, status, error):")
+        detail = d.get("error") or d.get("blocked_by") or ""
+        kept[(cause, d.get("site", ""), str(d.get("status", "")), detail)] += 1
+    print(f"  {sum(kept.values()):,} with an error or a 4xx/5xx status (cause, site, status, error/blocked_by):")
     for (cause, site, status, err), n in sorted(kept.items(), key=lambda kv: -kv[1])[:20]:
-        print(f"  {n:>7} {cause:14} {site:6} {status:4} {err}")
+        print(f"  {n:>7} {cause:14} {site:7} {status:4} {err}")
 
 # conduit's own log.
 levels = collections.Counter()
@@ -342,6 +343,158 @@ elif re.search(r"\bretention=", events[0][1]):
     # A run with management on that recorded no change at all.
     mgmt = {"every change applied": False}
 
+# Plugins: bots, rate_limit, block_exploits, and CrowdSec (LAPI + AppSec).
+plugins = json.load(open(path("plugins.json"))) if os.path.exists(path("plugins.json")) else None
+crowdsec_mock = json.load(open(path("crowdsec-mock.json"))) if os.path.exists(path("crowdsec-mock.json")) else {}
+metrics_final = {}
+if os.path.exists(path("metrics-final.prom")):
+    for line in open(path("metrics-final.prom"), errors="replace"):
+        line = line.strip()
+        if not line or line.startswith("#") or " " not in line:
+            continue
+        k, v = line.rsplit(" ", 1)
+        try:
+            metrics_final[k] = float(v)
+        except ValueError:
+            pass
+
+def prom_sum(prefix, must_have=()):
+    total = 0.0
+    for k, v in metrics_final.items():
+        if k == prefix or k.startswith(prefix + "{"):
+            if all(tag in k for tag in must_have):
+                total += v
+    return total
+
+plugin_checks = None
+plugins_unexpected = []
+if plugins is not None:
+    handover_tolerant = ("crowdsec.", "rate_limit.block_for")
+    for line in open(path("plugins-events.log")) if os.path.exists(path("plugins-events.log")) else []:
+        t = float(line.split(" ", 1)[0])
+        in_upgrade = any(k == "upgrade" and a - 1 <= t <= b + 5 for a, b, k in disruptions)
+        shutdown_error = any(
+            s in line
+            for s in (
+                "ConnectionError:",
+                "ConnectionResetError:",
+                "ConnectionRefusedError:",
+                "RemoteDisconnected:",
+                "IncompleteRead:",
+                "TimeoutError:",
+                "BrokenPipeError:",
+                "SSLError:",
+                "BadStatusLine:",
+                "URLError:",
+                "OSError:",
+            )
+        )
+        transient_handover = any(p in line for p in handover_tolerant)
+        if not (in_upgrade and (shutdown_error or transient_handover)):
+            plugins_unexpected.append(line.strip())
+    print(f"\nPlugins: {plugins.get('cycles', 0)} cycles, {plugins.get('errors', 0)} errors "
+          f"({len(plugins_unexpected)} unexpected); "
+          f"bots(allow={plugins.get('bots_browser_allow', 0)}/{plugins.get('bots_ai_assistants_allow', 0)}, "
+          f"log={plugins.get('bots_seo_log', 0)}, "
+          f"block=ai:{plugins.get('bots_ai_training_block', 0)}/scripts:{plugins.get('bots_scripts_block', 0)}/"
+          f"no_ua:{plugins.get('bots_no_ua_block', 0)}/fake:{plugins.get('bots_fake_search_block', 0)}); "
+          f"exploits(ok={plugins.get('exploits_benign_allow', 0)}, log={plugins.get('exploits_log_allow', 0)}, "
+          f"block=trav:{plugins.get('exploits_traversal_block', 0)}/sqli:{plugins.get('exploits_sqli_block', 0)}/"
+          f"xss:{plugins.get('exploits_xss_block', 0)}/rce:{plugins.get('exploits_rce_block', 0)}/"
+          f"dot:{plugins.get('exploits_dotfiles_block', 0)}); "
+          f"rate_limit(bursts={plugins.get('rl_bursts', 0)}, 200={plugins.get('rl_200', 0)}, "
+          f"429={plugins.get('rl_429', 0)}, block_for={plugins.get('rl_block_for_ok', 0)}, "
+          f"recov={plugins.get('rl_recovery_ok', 0)}, log={plugins.get('rl_log_200', 0)}); "
+          f"crowdsec(ip={plugins.get('crowdsec_static_ip_block', 0)}, range={plugins.get('crowdsec_range_block', 0)}, "
+          f"dyn_ban={plugins.get('crowdsec_dynamic_ban_ok', 0)}, dyn_unban={plugins.get('crowdsec_dynamic_unban_ok', 0)}, "
+          f"wl={plugins.get('crowdsec_whitelist_ok', 0)}, "
+          f"appsec=get:{plugins.get('appsec_get_allow', 0)}/{plugins.get('appsec_get_block', 0)} "
+          f"post:{plugins.get('appsec_post_allow', 0)}/{plugins.get('appsec_post_block', 0)})")
+    if crowdsec_mock:
+        print(f"  CrowdSec mock: {crowdsec_mock}")
+    for line in plugins_unexpected[:10]:
+        print("   ", line)
+
+    has_metrics = bool(metrics_final)
+    bots_metrics_ok = (not has_metrics) or (
+        prom_sum("conduit_bots_requests_total", ('kind="ai_training"', 'action="block"')) > 0
+        and prom_sum("conduit_bots_requests_total", ('kind="ai_assistants"', 'action="allow"')) > 0
+        and prom_sum("conduit_bots_requests_total", ('kind="seo"', 'action="log"')) > 0
+        and prom_sum("conduit_bots_requests_total", ('kind="scripts"', 'action="block"')) > 0
+        and prom_sum("conduit_bots_requests_total", ('kind="no_user_agent"', 'action="block"')) > 0
+        and prom_sum("conduit_bots_requests_total", ('kind="search_engines"', 'action="fake"')) > 0
+    )
+    rl_metrics_ok = (not has_metrics) or (
+        prom_sum("conduit_limit_refused_total", ('site="sec"', 'limit="rate_limit"')) > 0
+        and prom_sum("conduit_limit_logged_total", ('site="sec-log"', 'limit="rate_limit"')) > 0
+    )
+    exploits_metrics_ok = (not has_metrics) or (
+        prom_sum("conduit_block_exploits_total", ('site="sec"', 'action="block"')) > 0
+        and prom_sum("conduit_block_exploits_total", ('site="sec-log"', 'action="log"')) > 0
+    )
+    cs_metrics_ok = (not has_metrics) or (
+        prom_sum("conduit_crowdsec_pulls_total", ('result="failure"',)) == 0
+        and prom_sum("conduit_crowdsec_pulls_total", ('result="success"',)) > 0
+        and prom_sum("conduit_crowdsec_blocked_total", ('by="crowdsec"',)) > 0
+        and prom_sum("conduit_crowdsec_blocked_total", ('by="appsec"',)) > 0
+        and prom_sum("conduit_crowdsec_appsec_requests_total", ('result="error"',)) == 0
+        and prom_sum("conduit_crowdsec_appsec_requests_total", ('result="allow"',)) > 0
+        and prom_sum("conduit_crowdsec_appsec_requests_total", ('result="block"',)) > 0
+    )
+    plugin_checks = {
+        "plugins harness clean": bool(plugins.get("completed")) and not plugins_unexpected,
+        "bots plugin exercised": (
+            plugins.get("bots_browser_allow", 0) > 0
+            and plugins.get("bots_ai_training_block", 0) > 0
+            and plugins.get("bots_ai_assistants_allow", 0) > 0
+            and plugins.get("bots_seo_log", 0) > 0
+            and plugins.get("bots_scripts_block", 0) > 0
+            and plugins.get("bots_no_ua_block", 0) > 0
+            and plugins.get("bots_fake_search_block", 0) > 0
+            and plugins.get("web_bots_block", 0) > 0
+            and bots_metrics_ok
+        ),
+        "rate_limit plugin exercised": (
+            plugins.get("rl_200", 0) > 0
+            and plugins.get("rl_429", 0) > 0
+            and plugins.get("rl_missing_retry_after", 0) == 0
+            and plugins.get("rl_block_for_ok", 0) > 0
+            and plugins.get("rl_recovery_ok", 0) > 0
+            and plugins.get("rl_log_200", 0) > 0
+            and rl_metrics_ok
+        ),
+        "block_exploits plugin exercised": (
+            plugins.get("exploits_benign_allow", 0) > 0
+            and plugins.get("exploits_traversal_block", 0) > 0
+            and plugins.get("exploits_sqli_block", 0) > 0
+            and plugins.get("exploits_xss_block", 0) > 0
+            and plugins.get("exploits_rce_block", 0) > 0
+            and plugins.get("exploits_dotfiles_block", 0) > 0
+            and plugins.get("exploits_log_allow", 0) > 0
+            and plugins.get("web_exploits_block", 0) > 0
+            and exploits_metrics_ok
+        ),
+        "crowdsec bouncer and appsec exercised": (
+            plugins.get("crowdsec_static_ip_block", 0) > 0
+            and plugins.get("crowdsec_range_block", 0) > 0
+            and plugins.get("crowdsec_clean_allow", 0) > 0
+            and plugins.get("web_crowdsec_block", 0) > 0
+            and plugins.get("appsec_get_allow", 0) > 0
+            and plugins.get("appsec_get_block", 0) > 0
+            and plugins.get("appsec_post_allow", 0) > 0
+            and plugins.get("appsec_post_block", 0) > 0
+            and plugins.get("crowdsec_decisions_api_ok", 0) > 0
+            and plugins.get("crowdsec_dynamic_ban_ok", 0) > 0
+            and plugins.get("crowdsec_dynamic_unban_ok", 0) > 0
+            and plugins.get("crowdsec_whitelist_ok", 0) > 0
+            and crowdsec_mock.get("lapi_auth_errors", 0) == 0
+            and crowdsec_mock.get("appsec_auth_errors", 0) == 0
+            and crowdsec_mock.get("stream_startup_pulls", 0) >= 1
+            and crowdsec_mock.get("stream_delta_pulls", 0) > 0
+            and cs_metrics_ok
+        ),
+    }
+
 if "--strict" in sys.argv[2:]:
     checks = {
         "end marker": any(w == "end" for _, w in events),
@@ -358,6 +511,7 @@ if "--strict" in sys.argv[2:]:
         "HTTP2 protocol probes": bool(probes) and not bad_probes,
         "certificate rotation observed": len(fingerprints) >= 2,
         **(mgmt or {}),
+        **(plugin_checks or {}),
     }
     result = {"passed": all(checks.values()), "checks": checks,
               "requests": total_req, "grpc": grpc, "origin": origin,

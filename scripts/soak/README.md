@@ -1,8 +1,10 @@
 # Native release soak on a disposable host
 
 The expanded harness covers HTTP/1, HTTPS and frontend HTTP/2, native upstream h2c and
-TLS HTTP/2, WebSocket, and bidirectional gRPC over both H2 transports. Eight oha streams
-supply about 950 requests/s, plus WebSocket and verified gRPC messages. Origins and clients
+TLS HTTP/2, WebSocket, bidirectional gRPC over both H2 transports, and the security/traffic
+plugins (`bots`, `rate_limit`, `block_exploits`, `crowdsec` LAPI + AppSec). Eight oha streams
+supply about 950 requests/s, plus WebSocket, verified gRPC messages, and continuous plugin
+allow/log/block probes against local fixtures. Origins and clients
 listen/connect only on loopback. The host needs nginx with the `http2` directive (1.25.1+),
 Python 3.12+, OpenSSL, nftables, systemd and passwordless sudo for the named test unit/table.
 
@@ -97,8 +99,17 @@ The deployer does not stop an unrelated nginx system service or replace global P
   `conduit manage config edit`, and API rollback to the previous revision. Each waits until
   conduit runs it; `ops.csv` records the operation, its state and the seconds it took.
 - A console tab (`manage.py poll`) signs in with a password and polls `/status` with ETag,
-  the traffic summary, the configuration, revisions, audit and the session, and loads the
+  the traffic summary, the configuration, revisions, audit and the session, the security
+  endpoints (`/security/{decisions,threats,limits,bots,whitelist}`), and loads the
   console page and its assets; an ended session signs in again.
+- Plugin checks (`plugins.py server` + `plugins.py client`) run a local mock CrowdSec LAPI
+  and AppSec WAF alongside continuous HTTP/HTTPS probes covering `bots` (allow, log, block,
+  missing UA, fake search-engine PTR rejection), `rate_limit` (enforce with `Retry-After` and
+  `block_for` expiry recovery, plus `mode: log`), `block_exploits` (traversal, SQLi, XSS,
+  RCE, dotfiles enforce, benign false-positive guard, and `mode: log`), and `crowdsec`
+  (static IP + CIDR captcha decisions, dynamic ban/unban delta sync via `/security/{ban,unban}`,
+  whitelist updates, and AppSec GET/POST allow/block). The baseline `web` site also runs with
+  `crowdsec`, `bots`, `block_exploits`, and `rate_limit` (`mode: log`) enabled under oha load.
 - Every 30 s the samples also record the management database: file and WAL size, revisions
   and how many keep their YAML, audit records, sessions and operations not active. After the
   run, `management.json` holds the closed database's operations by state, revisions by source,
@@ -108,8 +119,10 @@ The deployer does not stop an unrelated nginx system service or replace global P
 - The report separates oha window-deadline cancellations from request failures and correlates
   observed failures with injected disruptions. This correlation is not universal causal proof.
 - `report.py OUT_DIR --strict` produces `checks.json` and fails on missing streams/results,
-  panic/dead samples, log-drop/reuse-loss counters, unexpected gRPC/probe failures, or missing
-  certificate-rotation evidence. Payload/format mismatches are not accepted as upgrade errors.
+  panic/dead samples, log-drop/reuse-loss counters, unexpected gRPC/probe/plugin failures,
+  missing certificate-rotation evidence, or any unexercised/misbehaving plugin (`bots`,
+  `rate_limit`, `block_exploits`, `crowdsec` LAPI + AppSec). Payload/format mismatches are not
+  accepted as upgrade errors.
   For management it also fails when a change did not reach its running state, an operation in
   the database is not `active`, a file edit was not recorded as a revision, a console request
   failed outside an upgrade window, more revisions keep their YAML than the retention allows

@@ -29,7 +29,7 @@ if (root/'out').is_dir() and any((root/'out').iterdir()):
  ev=root/'out/events.log';report=root/'out/report.txt'
  if not report.is_file() or not ev.is_file() or not any(l.endswith(' end') for l in ev.read_text().splitlines()):
   raise SystemExit('Refusing to overwrite incomplete results; inspect/archive them explicitly.')
-for port in (8080,8443,9180,9001,9002,9003,9443,9100,9101,9102):
+for port in (8080,8443,9180,9001,9002,9003,9443,9100,9101,9102,9190,9191):
  with socket.socket() as s:
   s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
   try:s.bind(('127.0.0.1',port))
@@ -97,7 +97,7 @@ def main():
             parser.error('SOAK_SECONDS must be positive')
         settings['SOAK_SECONDS'] = os.environ['SOAK_SECONDS']
     inputs = dict(conduit=binary, oha=oha)
-    for name in ('soak.sh','ws.py','report.py','grpc.py','probe.py','manage.py','requirements.txt'):
+    for name in ('soak.sh','ws.py','report.py','grpc.py','probe.py','manage.py','plugins.py','requirements.txt'):
         inputs[name] = Path(__file__).parent/name
     for p in deps.rglob('*'):
         if p.is_file() and '__pycache__' not in p.parts:

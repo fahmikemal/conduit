@@ -52,7 +52,7 @@ event() { echo "$(date +%s) $*" >>"$OUT/events.log"; }
 
 # Own only these fixture processes and the dedicated nftables table. Cleanup runs on
 # failed preflight as well as normal completion, so an aborted run cannot poison the next.
-NGINX_PID= WS_SERVER= GRPC_SERVER= LOAD=
+NGINX_PID= WS_SERVER= GRPC_SERVER= PLUGINS_SERVER= LOAD=
 cleanup() {
     local pid
     [ -n "$LOAD" ] && kill $LOAD 2>/dev/null || true
@@ -69,6 +69,13 @@ cleanup() {
                 kill -KILL "$pid" 2>/dev/null || true
             fi
         fi
+    fi
+    if [ -n "$PLUGINS_SERVER" ]; then
+        kill -TERM "$PLUGINS_SERVER" 2>/dev/null || true
+        for _ in $(seq 50); do
+            kill -0 "$PLUGINS_SERVER" 2>/dev/null || break
+            sleep 0.1
+        done
     fi
     for pid in "$NGINX_PID" "$WS_SERVER" "$GRPC_SERVER"; do
         [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
@@ -110,6 +117,7 @@ http {
         location = /health { return 200; }
         location = /big { root $RUN/www; }
         location = /post { client_max_body_size 1m; return 200 "posted\n"; }
+        location /sec { client_max_body_size 1m; return 200 "ok\n"; }
     }
     # Both origins require actual HTTP/2 on the wire; /protocol exposes the observed
     # protocol to the independent probe, not a label assigned by the proxy.
@@ -129,6 +137,23 @@ http {
     }
 }
 NGINX
+
+cat >"$RUN/crowdsec.key" <<'EOF'
+soak-bouncer-key
+EOF
+cat >"$RUN/crowdsec-admin.yaml" <<'EOF'
+login: soak-admin
+password: soak-admin-pass
+EOF
+cat >"$RUN/whitelist.yaml" <<'EOF'
+name: soak-whitelist
+description: Soak test allowlist
+whitelist:
+  reason: soak test
+  ip:
+    - 198.51.100.1
+  cidr: []
+EOF
 
 cat >"$CFG" <<YAML
 server:
@@ -150,6 +175,21 @@ access_log:
   path: $RUN/access.log
 defaults:
   upstream_idle_timeout: 2s
+real_ip:
+  header: X-Real-IP
+  trusted: [127.0.0.1/32]
+  recursive: true
+crowdsec:
+  lapi_url: http://127.0.0.1:9190
+  api_key_file: $RUN/crowdsec.key
+  admin_credentials_file: $RUN/crowdsec-admin.yaml
+  whitelist_file: $RUN/whitelist.yaml
+  update_interval: 1s
+  drop_connections: false
+  appsec:
+    url: http://127.0.0.1:9191
+    timeout: 1s
+    failure_action: block
 tls:
   watch_interval: 5s
   certs:
@@ -184,6 +224,55 @@ sites:
   - id: web
     hosts: [soak.test]
     upstream: web
+    plugins:
+      - crowdsec:
+      - bots:
+          ai_training: block
+          ai_assistants: allow
+          search_engines: allow
+          seo: allow
+          scripts: allow
+          no_user_agent: allow
+          verify_search_engines: false
+      - block_exploits:
+          mode: block
+      - rate_limit:
+          requests: 5000
+          per: 1s
+          mode: log
+  - id: sec
+    hosts: [sec.soak.test]
+    upstream: web
+    plugins:
+      - crowdsec: { appsec: true }
+      - bots:
+          ai_training: block
+          ai_assistants: allow
+          search_engines: allow
+          seo: log
+          scripts: block
+          no_user_agent: block
+          verify_search_engines: true
+      - rate_limit:
+          requests: 4
+          per: 2s
+          key: client_ip
+          block_for: 4s
+          match: { path: { prefix: /sec/rl } }
+      - block_exploits:
+          mode: block
+  - id: sec-log
+    hosts: [sec-log.soak.test]
+    upstream: web
+    plugins:
+      - rate_limit:
+          requests: 3
+          per: 2s
+          key: client_ip
+          mode: log
+          match: { path: { prefix: /sec/rl-log } }
+      - block_exploits:
+          mode: log
   - id: ws
     hosts: [ws.soak.test]
     upstream: http://127.0.0.1:9100
@@ -218,10 +307,13 @@ WS_SERVER=$!
 python3 "$HERE/grpc.py" server --cert "$RUN/soak.crt" --key "$RUN/soak.key" \
     --stats "$OUT/grpc-origin.json" 2>>"$OUT/grpc-origin-errors.log" &
 GRPC_SERVER=$!
-# Wait for all fixture origins, including the Python H2 listeners.
+python3 -I "$HERE/plugins.py" server --lapi-port 9190 --appsec-port 9191 \
+    --stats "$OUT/crowdsec-mock.json" 2>>"$OUT/plugins-server.log" &
+PLUGINS_SERVER=$!
+# Wait for all fixture origins, including the Python H2 listeners and CrowdSec mock.
 python3 - <<'READY' || exit 1
 import socket, time
-for port in (9001, 9002, 9003, 9443, 9100, 9101, 9102):
+for port in (9001, 9002, 9003, 9443, 9100, 9101, 9102, 9190, 9191):
     for attempt in range(100):
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=.1):
@@ -237,6 +329,11 @@ event "start target_seconds=$((END - START)) pid=$(cat "$RUN/conduit.pid") hours
 
 for _ in $(seq 100); do
     curl -sf --max-time 1 http://127.0.0.1:9180/healthz >/dev/null && break
+    sleep 0.1
+done
+for _ in $(seq 100); do
+    curl -sf --max-time 2 -H "$AUTH" http://127.0.0.1:9180/status |
+        python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("crowdsec",{}).get("last_pull") else 1)' && break
     sleep 0.1
 done
 for site in h2c h2tls; do
@@ -268,8 +365,10 @@ python3 -I "$HERE/ws.py" client 8080 8443 "$END" "$OUT/ws.csv" "$OUT/ws-events.l
 python3 "$HERE/grpc.py" client --until "$END" --stats "$OUT/grpc.json" \
     --events "$OUT/grpc-events.log" 2>>"$OUT/grpc-client.log" &
 python3 -I "$HERE/manage.py" poll "$END" 2>>"$OUT/mgmt-client.log" &
-# Fixture origins were started before the eleven load clients.
-LOAD=$(jobs -p | tail -n 11)
+python3 -I "$HERE/plugins.py" client --end "$END" --stats "$OUT/plugins.json" \
+    --events "$OUT/plugins-events.log" 2>>"$OUT/plugins-client.log" &
+# Fixture origins were started before the twelve load clients.
+LOAD=$(jobs -p | tail -n 12)
 
 echo 'ts,h2c,h2tls,cert_sha256,reload_ok' > "$OUT/protocol.csv"
 probe_protocol() {
@@ -303,12 +402,14 @@ sample() {
 # Counts the lines of a finished access log and keeps the ones with an error or a 4xx/5xx
 # status, so failed requests can be traced on conduit's side.
 keep_log() {
+    [ -f "$1" ] || return 0
     echo "$(date +%s) $(wc -l <"$1")" >>"$OUT/logcount.txt"
     grep -E '"error":|"status":[45]' "$1" >>"$OUT/access-errors.log"
 }
 
 rotate_log() {
-    mv "$RUN/access.log" "$RUN/access.log.1" || return
+    [ -f "$RUN/access.log" ] && [ ! -e "$RUN/access.log.1" ] || return 0
+    mv "$RUN/access.log" "$RUN/access.log.1" || return 0
     event "access log rotated"
     sleep 12 # the writer notices within 5 s and flushes every 20 ms
     keep_log "$RUN/access.log.1"
@@ -408,6 +509,7 @@ wait $LOAD
 sleep 15 # a flap or log rotation still running
 busy "$CHANGE" && wait "$CHANGE"
 sample
+curl -sf --max-time 5 http://127.0.0.1:9180/metrics >"$OUT/metrics-final.prom" || true
 cleanup
 trap - EXIT
 keep_log "$RUN/access.log"
