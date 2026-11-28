@@ -1273,13 +1273,23 @@ impl Plan {
         if let Some(r) = &parsed.whitelist.reason {
             out.push_str(&format!("  reason: {r}\n"));
         }
-        out.push_str("  ip:\n");
-        for ip in &parsed.whitelist.ip {
-            out.push_str(&format!("    - {ip}\n"));
+        out.push_str("  ip:");
+        if parsed.whitelist.ip.is_empty() {
+            out.push_str(" []\n");
+        } else {
+            out.push('\n');
+            for ip in &parsed.whitelist.ip {
+                out.push_str(&format!("    - {ip}\n"));
+            }
         }
-        out.push_str("  cidr:\n");
-        for cidr in &parsed.whitelist.cidr {
-            out.push_str(&format!("    - {cidr}\n"));
+        out.push_str("  cidr:");
+        if parsed.whitelist.cidr.is_empty() {
+            out.push_str(" []\n");
+        } else {
+            out.push('\n');
+            for cidr in &parsed.whitelist.cidr {
+                out.push_str(&format!("    - {cidr}\n"));
+            }
         }
 
         std::fs::write(path, out.as_bytes())
@@ -2099,6 +2109,20 @@ mod tests {
         // Test update_whitelist remove ip
         let status = plan.update_whitelist("remove", "ip", "127.0.0.1").unwrap();
         assert_eq!(status.ip, vec!["182.10.131.205"]);
+
+        // Emptying either list must still leave valid YAML for subsequent reads.
+        plan.update_whitelist("remove", "cidr", "10.0.0.0/8")
+            .unwrap();
+        let status = plan
+            .update_whitelist("remove", "cidr", "100.64.0.0/10")
+            .unwrap();
+        assert!(status.cidr.is_empty());
+        assert_eq!(plan.get_whitelist().unwrap().cidr, Vec::<String>::new());
+        let status = plan
+            .update_whitelist("remove", "ip", "182.10.131.205")
+            .unwrap();
+        assert!(status.ip.is_empty());
+        assert!(plan.get_whitelist().unwrap().ip.is_empty());
 
         // Test invalid IP
         assert!(plan.update_whitelist("add", "ip", "invalid-ip").is_err());
