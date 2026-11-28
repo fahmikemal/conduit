@@ -1,0 +1,46 @@
+# Dependency policy enforced by `cargo deny check`.
+# See https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; pulled transitively by vendored pingora-core 0.9.1 until Pingora 0.10 rebase (conduit uses std timefmt)" },
+    { id = "RUSTSEC-2024-0388", reason = "derivative proc-macro is unmaintained; pulled transitively by vendored pingora-core 0.9.1 until Pingora 0.10 rebase" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml is unmaintained; pulled transitively by vendored pingora-core 0.9.1 (conduit parses YAML with pure-Rust serde-saphyr)" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unlicense",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

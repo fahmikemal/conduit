@@ -15,8 +15,10 @@ on:
       - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "deny.toml"
       - "vendor/**"
       - "scripts/prepare-vendor.sh"
+      - "scripts/generate-sbom.sh"
       - ".github/workflows/rust.yml"
 
 permissions:
@@ -67,3 +69,44 @@ jobs:
         run: bash scripts/prepare-vendor.sh
       - name: Tests
         run: cargo test --locked --all-targets
+
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned security & SBOM tools
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/deny.tar.gz" https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+          curl -fsSL -o "$tmp/audit.tgz" https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          curl -fsSL -o "$tmp/cdx.tar.xz" https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz
+          sha256sum -c <<EOF
+          9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  $tmp/deny.tar.gz
+          4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $tmp/audit.tgz
+          528be9dd99ae522c3ee14fb881fd0cbf51767e8f12b74248f437e6a66b1a3c1b  $tmp/cdx.tar.xz
+          EOF
+          tar -xzf "$tmp/deny.tar.gz" -C "$tmp" --strip-components=1
+          tar -xzf "$tmp/audit.tgz" -C "$tmp" --strip-components=1
+          tar -xJf "$tmp/cdx.tar.xz" -C "$tmp" --strip-components=1
+          install -m 0755 "$tmp/cargo-deny" "$tmp/cargo-audit" "$tmp/cargo-cyclonedx" "$HOME/.cargo/bin/"
+          rm -rf "$tmp"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Prepare vendored Pingora
+        run: bash scripts/prepare-vendor.sh
+      - name: cargo deny
+        run: cargo deny check
+      - name: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-0388 --ignore RUSTSEC-2024-0449
+      - name: Generate Rust SBOM
+        run: bash scripts/generate-sbom.sh --rust-only sbom
+      - name: Upload Rust SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-sbom
+          path: sbom/conduit-rust.cdx.json
+          retention-days: 30

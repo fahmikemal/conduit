@@ -3,7 +3,19 @@ Copyright 2026 Fahmi Kemal
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-It builds against a modified fork of Pingora (https://github.com/cloudflare/pingora),
-Copyright Cloudflare, Inc., licensed under the Apache License, Version 2.0.
-The fork lives in vendor/pingora; every change is a separate commit on its `conduit`
-branch, described in vendor/README.md.
+Pingora fork (Apache License 2.0):
+  This product builds against a modified fork of Pingora
+  (https://github.com/cloudflare/pingora), Copyright Cloudflare, Inc.,
+  licensed under the Apache License, Version 2.0. The fork lives in
+  vendor/pingora; every change is a separate commit on its `conduit`
+  branch, described in vendor/README.md.
+
+Embedded web console third-party components (built into the binary when the
+`console` feature is enabled; distributed assets omit upstream test/dev tools):
+  - Svelte (MIT License), Copyright (c) 2016-2025 Svelte Contributors
+  - CodeMirror and Lezer (`@codemirror/*`, `@lezer/*`, `crelt`, `style-mod`,
+    `w3c-keyname`, `@marijn/find-cluster-break`, MIT License),
+    Copyright Marijn Haverbeke and contributors
+  - Geist font family (SIL Open Font License, Version 1.1),
+    Copyright (c) 2023 Vercel, Inc. and basement.studio
+    (full license text: console/src/fonts/OFL-Geist.txt)

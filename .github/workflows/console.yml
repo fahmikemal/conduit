@@ -17,6 +17,7 @@ on:
       - "Cargo.lock"
       - "scripts/build-console.sh"
       - "scripts/console-*.sh"
+      - "scripts/generate-sbom.sh"
       - ".github/workflows/console.yml"
 
 permissions:
@@ -48,6 +49,10 @@ jobs:
           path: console/e2e/visual/ci
           key: console-visual-${{ hashFiles('console/e2e/visual/fixtures.json') }}-${{ github.sha }}
           restore-keys: console-visual-${{ hashFiles('console/e2e/visual/fixtures.json') }}-
+      - name: Console dependency audit & SBOM
+        run: |
+          (cd console && bun install --frozen-lockfile && bun audit && bun audit --production && bun pm licenses --prod)
+          bash scripts/generate-sbom.sh --console-only sbom
       - name: Console checks
         run: |
           # No baselines yet (first run, or new fixtures): write them instead of comparing.
@@ -55,6 +60,13 @@ jobs:
             export CONSOLE_VISUAL=update
           fi
           CHROME_PATH=$(command -v google-chrome) FIREFOX_PATH=$(command -v firefox) scripts/console-check.sh
+      - name: Upload console SBOM
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-sbom
+          path: sbom/conduit-console.cdx.json
+          retention-days: 30
       - name: Save visual baselines
         if: github.ref == 'refs/heads/main' && success()
         uses: actions/cache/save@v4
