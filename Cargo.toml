@@ -2,7 +2,7 @@
 name = "conduit"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 description = "Reverse proxy built on Pingora"
 license = "Apache-2.0"
@@ -75,7 +75,7 @@ bcrypt = "0.19"
 httpdate = "1"
 base64 = "0.22"
 # Management storage (feature `management`): SQLite compiled in, no system library.
-rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 # Line diffs of configuration revisions in the management API.
 similar = { version = "3.2.1", default-features = false, features = ["text"], optional = true }
 # YAML event parser with source spans (already in the tree through serde-saphyr), to redact

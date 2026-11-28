@@ -115,7 +115,7 @@ are in the [technical documentation](docs/technical.md#benchmark).
 
 ## Getting started
 
-Requirements: Linux, Rust 1.88 or newer as declared by the manifest, a C toolchain, `cmake`,
+Requirements: Linux, Rust 1.89 or newer as declared by the manifest, a C toolchain, `cmake`,
 `perl`, `patch` and `make`. The final validation used Rust 1.99.1; MSRV was not revalidated.
 OpenSSL and zlib-ng are built from source and linked statically.
 
