@@ -1,0 +1,97 @@
+diff --git a/pingora-proxy/src/proxy_h1.rs b/pingora-proxy/src/proxy_h1.rs
+index c08cc7d..2f884bc 100644
+--- a/pingora-proxy/src/proxy_h1.rs
++++ b/pingora-proxy/src/proxy_h1.rs
+@@ -1082,11 +1082,16 @@ pub(crate) async fn send_body_to1(
+     recv_task: Option<HttpTask>,
+ ) -> Result<bool> {
+     let body_done;
++    let mut send_done = true;
+ 
+     if let Some(task) = recv_task {
+         match task {
+             HttpTask::Body(data, end) => {
++                // Pre-upgrade HTTP body tasks may arrive after upstream 101 already
++                // switched the upstream session; finish HTTP framing without
++                // marking the upgraded request tunnel done.
+                 body_done = end;
++                send_done = !client_session.was_upgraded();
+                 if let Some(d) = data {
+                     let m = client_session.write_body(&d).await;
+                     match m {
+@@ -1153,7 +1158,7 @@ pub(crate) async fn send_body_to1(
+         match client_session.finish_body().await {
+             Ok(_) => {
+                 debug!("finish sending body to upstream");
+-                Ok(true)
++                Ok(send_done)
+             }
+             Err(e) => e.into_up().into_err(),
+         }
+@@ -1273,4 +1278,66 @@ mod tests {
+         assert_eq!(err.etype(), &InvalidHTTPHeader);
+         assert_eq!(err.esource(), &ErrorSource::Upstream);
+     }
++
++    #[tokio::test]
++    async fn send_body_to1_keeps_upgraded_tunnel_open_after_pre_upgrade_body_end() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        let (client_io, mut upstream_io) = tokio::io::duplex(4096);
++        let mut client_session =
++            HttpSessionV1::new(Box::new(client_io) as pingora_core::protocols::Stream);
++
++        let mut req = RequestHeader::build("GET", b"/socket", None).unwrap();
++        req.insert_header(http::header::HOST, "example.com")
++            .unwrap();
++        req.insert_header(http::header::UPGRADE, "echo").unwrap();
++        req.insert_header(http::header::CONNECTION, "Upgrade")
++            .unwrap();
++        client_session
++            .write_request_header(Box::new(req))
++            .await
++            .unwrap();
++
++        let mut req_buf = vec![0; 256];
++        let _ = upstream_io.read(&mut req_buf).await.unwrap();
++        upstream_io
++            .write_all(
++                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n",
++            )
++            .await
++            .unwrap();
++
++        let resp = client_session.read_response_task().await.unwrap();
++        assert!(matches!(resp, HttpTask::Header(_, false)));
++        assert!(client_session.was_upgraded());
++
++        // Stale pre-upgrade HttpTask::Body(None, true) delivered after 101 arrives must not
++        // report the upgraded request stream done.
++        assert!(
++            !send_body_to1(&mut client_session, Some(HttpTask::Body(None, true)))
++                .await
++                .unwrap()
++        );
++
++        assert!(!send_body_to1(
++            &mut client_session,
++            Some(HttpTask::UpgradedBody(
++                Some(Bytes::from_static(b"upgrade-echo")),
++                false,
++            )),
++        )
++        .await
++        .unwrap());
++
++        let mut payload = [0; 12];
++        upstream_io.read_exact(&mut payload).await.unwrap();
++        assert_eq!(&payload, b"upgrade-echo");
++
++        assert!(send_body_to1(
++            &mut client_session,
++            Some(HttpTask::UpgradedBody(None, true)),
++        )
++        .await
++        .unwrap());
++    }
+ }

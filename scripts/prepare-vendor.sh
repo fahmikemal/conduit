@@ -6,7 +6,11 @@
 # - pingora-compression-flush.patch: compressed responses are flushed after every body chunk,
 #   so streams (Server-Sent Events, chunked HTML, long polling) are not held in the encoder;
 # - pingora-h1-header-timeout.patch: HttpServerOptions::h1_header_timeout, the HTTP/1 header
-#   timeout (nginx's client_header_timeout) apart from the body's read timeout.
+#   timeout (nginx's client_header_timeout) apart from the body's read timeout;
+# - pingora-h1-upgrade-body-race.patch: keeps upgraded HTTP/1.1 tunnels open when a pre-upgrade
+#   body-end task reaches send_body_to1 after upstream 101 Switching Protocols;
+# - pingora-idle-reuse-kernel-check.patch: peeks idle Unix sockets directly so peer close or
+#   unexpected data is detected even before the owning worker runtime polls its epoll reactor.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,7 +20,8 @@ if [ ! -f "$tree/pingora-core/src/connectors/http/v2.rs" ]; then
   exit 1
 fi
 for p in vendor/pingora-h2-reuse.patch vendor/pingora-pre-handshake-plaintext.patch \
-  vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch; do
+  vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch \
+  vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch; do
   if patch --batch --forward --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then
     patch --batch --forward -p1 -d "$tree" < "$p"
   elif patch --batch --reverse --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then

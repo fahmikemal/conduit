@@ -1,0 +1,244 @@
+diff --git a/pingora-core/src/connectors/mod.rs b/pingora-core/src/connectors/mod.rs
+index c4938a1..c744652 100644
+--- a/pingora-core/src/connectors/mod.rs
++++ b/pingora-core/src/connectors/mod.rs
+@@ -449,10 +449,105 @@ fn test_reusable_stream(stream: &mut Stream, unexpected_data_conn_count: &Atomic
+         }
+         false
+     } else {
++        #[cfg(unix)]
++        if let Some(fd) = socket_fd_if_os_stream(stream) {
++            return test_os_socket_reusable(stream, fd, unexpected_data_conn_count);
++        }
+         true
+     }
+ }
+ 
++#[cfg(unix)]
++fn socket_fd_if_os_stream(stream: &Stream) -> Option<std::os::unix::io::RawFd> {
++    let fd = stream.id();
++    if fd <= 0 {
++        return None;
++    }
++    if stream.as_any().is::<crate::protocols::l4::stream::Stream>()
++        || stream.get_ssl().is_some()
++        || stream.get_ssl_digest().is_some()
++    {
++        Some(fd)
++    } else {
++        None
++    }
++}
++
++/// Checks the underlying Unix socket directly when `AsyncRead::poll_read` returned `Pending`.
++///
++/// `IdlePool` is shared across worker runtimes, while `PollEvented` readiness on the inner
++/// `TcpStream`/`UnixStream` only refreshes when the runtime owning its reactor runs `epoll_wait`.
++/// Peeking the fd detects peer `FIN`/`RST` or unexpected server bytes even when checked from
++/// another worker runtime before the owning runtime polls again.
++#[cfg(unix)]
++fn test_os_socket_reusable(
++    stream: &Stream,
++    fd: std::os::unix::io::RawFd,
++    unexpected_data_conn_count: &AtomicU64,
++) -> bool {
++    let mut byte = 0u8;
++    loop {
++        // SAFETY: `fd` is an open socket owned by `stream`, and `byte` points to 1 writable byte.
++        let ret = unsafe {
++            libc::recv(
++                fd,
++                (&mut byte as *mut u8).cast::<libc::c_void>(),
++                1,
++                libc::MSG_PEEK | libc::MSG_DONTWAIT,
++            )
++        };
++        if ret < 0 {
++            let err = std::io::Error::last_os_error();
++            match err.kind() {
++                std::io::ErrorKind::Interrupted => continue,
++                std::io::ErrorKind::WouldBlock => return true,
++                _ => {
++                    debug!("Idle connection is broken: {err:?}");
++                    return false;
++                }
++            }
++        }
++        if ret == 0 {
++            debug!("Idle connection is closed");
++            return false;
++        }
++        if stream.get_ssl().is_none() && stream.get_ssl_digest().is_none() {
++            warn!("Unexpected data read in idle connection");
++            unexpected_data_conn_count.fetch_add(1, Ordering::Relaxed);
++            return false;
++        }
++        // TLS records in the receive buffer may be benign post-handshake messages such as
++        // TLS 1.3 NewSessionTicket, or a close_notify followed by FIN. Check peer hangup/error
++        // directly so closed TLS connections are still dropped while open ones stay reusable.
++        return !os_socket_has_hangup_or_error(fd);
++    }
++}
++
++#[cfg(unix)]
++fn os_socket_has_hangup_or_error(fd: std::os::unix::io::RawFd) -> bool {
++    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++    let poll_rdhup = libc::POLLRDHUP;
++    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
++    let poll_rdhup = 0;
++
++    let mut pfd = libc::pollfd {
++        fd,
++        events: libc::POLLIN | poll_rdhup,
++        revents: 0,
++    };
++    loop {
++        // SAFETY: `pfd` points to one valid `pollfd` struct with `timeout = 0` (non-blocking).
++        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
++        if ret < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
++            continue;
++        }
++        if ret <= 0 {
++            return ret < 0;
++        }
++        return pfd.revents & (libc::POLLERR | libc::POLLHUP | poll_rdhup) != 0;
++    }
++}
++
+ /// Test utilities for creating mock acceptors.
+ #[cfg(all(test, unix))]
+ pub(crate) mod test_utils {
+@@ -793,4 +888,133 @@ mod tests {
+             "unexpected_data_connection_count should have incremented"
+         );
+     }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_reused_stream_detects_peer_close_across_runtimes() {
++        use std::io::Write;
++        use std::net::{Shutdown, TcpListener};
++        use std::sync::mpsc;
++
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = listener.local_addr().unwrap();
++        let (close_tx, close_rx) = mpsc::channel();
++        let (closed_tx, closed_rx) = mpsc::channel();
++        let server = std::thread::spawn(move || {
++            let (mut conn, _) = listener.accept().unwrap();
++            conn.write_all(b"ok").unwrap();
++            close_rx.recv().unwrap();
++            conn.shutdown(Shutdown::Both).unwrap();
++            drop(conn);
++            closed_tx.send(()).unwrap();
++        });
++
++        let rt1 = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        let rt2 = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++
++        let connector = TransportConnector::new(None);
++        let peer = BasicPeer::new(&addr.to_string());
++
++        rt1.block_on(async {
++            let (mut stream, reused) = connector.get_stream(&peer).await.unwrap();
++            assert!(!reused);
++            let mut buf = [0; 2];
++            stream.read_exact(&mut buf).await.unwrap();
++            connector.release_stream(stream, peer.reuse_hash(), None);
++        });
++
++        // Close the server side while rt1 is not polling its reactor.
++        close_tx.send(()).unwrap();
++        closed_rx.recv().unwrap();
++        std::thread::sleep(Duration::from_millis(5));
++
++        let stale = rt2.block_on(connector.reused_stream(&peer));
++        assert!(
++            stale.is_none(),
++            "reused_stream must not hand out a peer-closed socket when another runtime owns its reactor"
++        );
++
++        drop(rt1);
++        drop(rt2);
++        server.join().unwrap();
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_reused_stream_detects_unexpected_data_and_allows_live_across_runtimes() {
++        use std::io::Write;
++        use std::net::TcpListener;
++        use std::sync::mpsc;
++
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = listener.local_addr().unwrap();
++        let (action_tx, action_rx) = mpsc::channel();
++        let (done_tx, done_rx) = mpsc::channel();
++        let server = std::thread::spawn(move || {
++            let (mut conn_live, _) = listener.accept().unwrap();
++            conn_live.write_all(b"ok").unwrap();
++            let (mut conn_dirty, _) = listener.accept().unwrap();
++            conn_dirty.write_all(b"ok").unwrap();
++
++            action_rx.recv().unwrap();
++            conn_dirty.write_all(b"surprise").unwrap();
++            conn_dirty.flush().unwrap();
++            done_tx.send(()).unwrap();
++
++            // Wait until both streams are checked on rt2 before dropping conn_live.
++            action_rx.recv().unwrap();
++        });
++
++        let rt1 = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        let rt2 = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++
++        let connector = TransportConnector::new(None);
++        let peer_live = BasicPeer::new(&addr.to_string());
++
++        // Test unexpected data under its own connector while keeping live socket healthy.
++        let connector_dirty = TransportConnector::new(None);
++        rt1.block_on(async {
++            let (mut live, _) = connector.get_stream(&peer_live).await.unwrap();
++            let mut buf = [0; 2];
++            live.read_exact(&mut buf).await.unwrap();
++            connector.release_stream(live, peer_live.reuse_hash(), None);
++
++            let (mut dirty, _) = connector_dirty.get_stream(&peer_live).await.unwrap();
++            dirty.read_exact(&mut buf).await.unwrap();
++            connector_dirty.release_stream(dirty, peer_live.reuse_hash(), None);
++        });
++
++        action_tx.send(()).unwrap();
++        done_rx.recv().unwrap();
++        std::thread::sleep(Duration::from_millis(5));
++
++        rt2.block_on(async {
++            assert!(
++                connector.reused_stream(&peer_live).await.is_some(),
++                "live socket must remain reusable across runtimes"
++            );
++            assert!(
++                connector_dirty.reused_stream(&peer_live).await.is_none(),
++                "unexpected server data must be rejected across runtimes"
++            );
++        });
++        assert_eq!(connector_dirty.unexpected_data_connection_count(), 1);
++
++        let _ = action_tx.send(());
++        drop(rt1);
++        drop(rt2);
++        server.join().unwrap();
++    }
+ }

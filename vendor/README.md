@@ -28,10 +28,11 @@ the earlier fork patches; the new H2 change and its validation are documented se
 - The `Dockerfile` copies `vendor/` into the release build. `.dockerignore` drops `.git` and
   `target` inside it.
 - `.graphifyignore` excludes `vendor/pingora/` from the graph. This file stays in.
-- Besides the fork commits, `scripts/prepare-vendor.sh` applies four checked-in patches over
+- Besides the fork commits, `scripts/prepare-vendor.sh` applies six checked-in patches over
   the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below),
-  `pingora-pre-handshake-plaintext.patch`, `pingora-compression-flush.patch` and
-  `pingora-h1-header-timeout.patch` (below).
+  `pingora-pre-handshake-plaintext.patch`, `pingora-compression-flush.patch`,
+  `pingora-h1-header-timeout.patch`, `pingora-h1-upgrade-body-race.patch` and
+  `pingora-idle-reuse-kernel-check.patch` (below).
 
 ## Patches
 
@@ -144,6 +145,37 @@ the first, which `set_keepalive` counts in seconds) and leaves the body's read t
 is; unset, nothing changes. conduit sets it from `server.client_header_timeout`. Tests:
 `header_timeout_bounds_the_header_and_leaves_the_body_alone` in `pingora-core`, conduit's e2e
 `client_header_timeout_closes_slow_headers`.
+
+### `pingora-h1-upgrade-body-race.patch`
+
+For a bodyless `Upgrade` request (such as `GET` with `Upgrade: websocket` or `echo`),
+`proxy_handle_downstream` sends a pre-upgrade `HttpTask::Body(None, true)` into the upstream
+pipe. When `proxy_handle_upstream` reads `101 Switching Protocols` from upstream first,
+`client_session.was_upgraded()` becomes `true` and `request_done` is cleared; the next loop
+iteration receives that stale `HttpTask::Body(None, true)`. Because `send_body_to1` returned
+`Ok(true)` for any `HttpTask::Body(_, true)`, `proxy_handle_upstream` treated the upgraded
+tunnel itself as finished (`if request_done && client_session.was_upgraded() { response_done = true; }`)
+and closed the upgraded connection before any upgraded bytes moved. `send_body_to1` now returns
+`Ok(false)` for `HttpTask::Body(_, true)` when `client_session.was_upgraded()` is already
+`true`, leaving termination to `HttpTask::UpgradedBody(_, true)` or stream closure. Tests:
+`send_body_to1_keeps_upgraded_tunnel_open_after_pre_upgrade_body_end` in `pingora-proxy`,
+conduit's e2e `h2_upstream::upstream_http2_tls_negotiation_strict_and_upgrade`.
+
+### `pingora-idle-reuse-kernel-check.patch`
+
+Fork commit `79bf391` moved HTTP/1 idle connections into a shared `IdlePool` checked by
+`test_reusable_stream` (`stream.read().now_or_never()`). Each Pingora worker runs its own
+no-steal Tokio runtime and epoll reactor, while `PollEvented` readiness on the inner socket
+only updates when the owning runtime polls `epoll_wait`. Another worker picking up an idle
+socket from `IdlePool` could therefore see `Poll::Pending` after the backend had already closed
+it (`FIN`/`RST`) if the owning runtime had not polled yet, handing a closed connection to a
+non-idempotent request such as `POST` (502). On Unix OS sockets, when non-blocking
+`stream.read().now_or_never()` returns `None`, `test_reusable_stream` now peeks the kernel
+socket (`recv(..., MSG_PEEK | MSG_DONTWAIT)`, and `poll` hangup/error checks when TLS bytes
+are buffered) so closed or chatty idle sockets are rejected across runtimes. Tests:
+`test_reused_stream_detects_peer_close_across_runtimes` and
+`test_reused_stream_detects_unexpected_data_and_allows_live_across_runtimes` in `pingora-core`,
+conduit's e2e `upstream_flapping`.
 
 ### Known gap: the CA is not in `HttpPeer`'s reuse key
 
