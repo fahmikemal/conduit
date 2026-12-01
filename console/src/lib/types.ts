@@ -129,6 +129,21 @@ export interface Summary {
   points: Point[];
   current: Point | null;
   blocked: { by: string; count: number }[];
+  /** Per site over up to the last hour, busiest first (`-`: no site matched the host). */
+  sites?: SiteTraffic[];
+}
+
+export interface SiteTraffic {
+  site: string;
+  requests: number;
+  errors_5xx: number;
+  /** Requests in the newest minute. */
+  per_min: number;
+  p99_ms: number | null;
+  p99_over: boolean;
+  /** Requests per minute, oldest first. */
+  trend: number[];
+  window_seconds: number;
 }
 
 export interface Revision {

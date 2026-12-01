@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from "../components/Icon.svelte";
   import Loadable from "../components/Loadable.svelte";
-  import RouteMap from "../components/RouteMap.svelte";
+  import SiteTraffic from "../components/SiteTraffic.svelte";
   import Segbar from "../components/Segbar.svelte";
   import Trend from "../components/Trend.svelte";
   import { clock, count, decimal, plural, span } from "../lib/format";
@@ -138,10 +138,10 @@
 
 <section class="box" aria-labelledby="h-map">
   <div class="box-h">
-    <h2 id="h-map">Route map</h2>
+    <div class="h-with"><h2 id="h-map">Traffic per site</h2><span class="xs muted">last {windowMin} min</span></div>
     {#if health.total}
       <div class="map-meta">
-        <!-- Backend health in the map is a shape alone; this says what each shape means. -->
+        <!-- Backend health in the table is a shape alone; this says what each shape means. -->
         <ul class="legend" aria-label="Health legend">
           {#each LEGEND as l (l.tone)}<li><span class="g g-{l.tone}" aria-hidden="true"></span>{l.word}</li>{/each}
         </ul>
@@ -149,12 +149,17 @@
       </div>
     {/if}
   </div>
-  <Loadable data={s.data} error={s.error} loading={s.loading} retry={s.refresh} empty={!s.data?.sites.length} emptyText="No sites configured">
-    {#snippet children(st)}<RouteMap status={st} />{/snippet}
+  <Loadable data={m.data} error={m.error} loading={m.loading} retry={m.refresh} empty={!m.data?.sites?.length} emptyText="No traffic measured yet">
+    {#snippet children(sum)}<SiteTraffic traffic={sum.sites ?? []} status={s.data} />{/snippet}
   </Loadable>
 </section>
 
 <style>
+  .h-with {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
   .map-meta {
     display: flex;
     flex-wrap: wrap;

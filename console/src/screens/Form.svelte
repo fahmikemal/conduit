@@ -12,6 +12,7 @@
   import { failure } from "../lib/actions";
   import { ApiError, get, newKey, send } from "../lib/api";
   import { parse } from "../lib/diff";
+  import { siteIdFrom } from "../lib/forward";
   import { getIn, itemPath, namedPoolNames, plan, poolValue, STRUCTURED, toInput, type Field, type Op, type Schema, type Section, type UpstreamTarget } from "../lib/form";
   import { groups, shows } from "../lib/formLayout";
   import BackendRows from "../components/fields/BackendRows.svelte";
@@ -125,6 +126,29 @@
 
   const title = $derived(section ? (section.single ? section.title : creating ? `New ${section.title.toLowerCase()}` : `${section.title} ${id}`) : "Edit");
   const pools = $derived(namedPoolNames((st.data?.upstreams ?? []).map((p) => p.name)));
+
+  // A new site's id follows its first host name until someone types one of their own.
+  let autoId = "";
+  $effect(() => {
+    if (!creating || section?.id !== "site") return;
+    const hosts = inputs["hosts"] ?? "";
+    const cur = inputs["id"] ?? "";
+    if (cur !== "" && cur !== autoId) return;
+    const next = siteIdFrom(hosts, (st.data?.sites ?? []).map((x) => x.id));
+    autoId = next;
+    if (next !== cur) inputs["id"] = next;
+  });
+  /** What the site's upstream control is set to: own backends need at least one. */
+  let upMode = $state<"pool" | "own" | "none">("none");
+
+  // The block_exploits plugin as a switch, beside the full plugin list.
+  const isExploits = (p: unknown) => p === "block_exploits" || (!!p && typeof p === "object" && !Array.isArray(p) && "block_exploits" in p);
+  const blocksExploits = $derived(Array.isArray(json("plugins")) && (json("plugins") as unknown[]).some(isExploits));
+  function setExploits(on: boolean): void {
+    const cur = Array.isArray(json("plugins")) ? (json("plugins") as unknown[]) : [];
+    if (on && !cur.some(isExploits)) setJson("plugins", withPlugin(cur, "block_exploits") ?? cur);
+    if (!on) setJson("plugins", cur.filter((p) => !isExploits(p)));
+  }
   const strictTarget = $derived(target?.kind === "rule" || (!!target && typeof original === "string"));
   const certs = $derived((st.data?.certificates ?? []).map((x) => x.name));
 
@@ -199,6 +223,9 @@
     reviewed = snapshot();
     const p = plan(section, creating ? null : original, inputs, name.trim(), target?.path);
     errors = p.errors;
+    if (section.id === "site" && upMode === "own" && !(inputs["upstream"] ?? "").trim()) {
+      errors = { ...errors, upstream: "Enter the backend's host name or IP and port, choose a shared pool, or pick None for a site that only serves files" };
+    }
     if (Object.keys(p.errors).length) {
       queueMicrotask(() => document.querySelector<HTMLElement>("[aria-invalid='true']")?.focus());
       return;
@@ -338,12 +365,19 @@
     {:else if f.type === "cert"}
       <Select full id={fid} value={inputs[f.key] ?? ""} invalid={!!err} describedby={desc} onchange={(v) => (inputs[f.key] = v)} options={[{ value: "", label: "Automatic (by host name)" }, ...certChoices(inputs[f.key] ?? "").map((x) => ({ value: x, label: x }))]} />
     {:else if f.type === "upstream"}
-      <UpstreamField id={fid} value={inputs[f.key] ?? ""} pools={pools} siteId={creating ? "" : id} invalid={!!err} describedby={desc} onchange={(v) => (inputs[f.key] = v)} />
+      <UpstreamField id={fid} value={inputs[f.key] ?? ""} pools={pools} siteId={creating ? "" : id} fresh={creating} onmode={(m) => (upMode = m)} invalid={!!err} describedby={desc} onchange={(v) => (inputs[f.key] = v)} />
     {:else if f.type === "backends"}
       <BackendRows id={fid} value={inputs[f.key] ?? ""} invalid={!!err} describedby={desc} onchange={(v) => (inputs[f.key] = v)} />
     {:else if f.type === "list"}
       <List id={fid} label={f.label} items={lines(inputs[f.key])} placeholder={f.example.replace(/^\[|\]$/g, "").split(", ")[0] ?? ""} onchange={(v) => (inputs[f.key] = v.join("\n"))} />
     {:else if f.type === "plugins"}
+      {#if section?.id === "site"}
+        <div class="quick">
+          <span class="lab">Block common exploits</span>
+          <Seg label="Block common exploits" value={blocksExploits ? "true" : ""} options={[{ value: "", label: "Off" }, { value: "true", label: "On" }]} onchange={(v) => setExploits(v === "true")} />
+          <span class="hint">Path traversal, dotfiles, SQL injection, XSS and other payloads; the block_exploits plugin below</span>
+        </div>
+      {/if}
       <PluginsEditor id={fid} value={json(f.key)} pools={pools} siteId={creating ? (inputs["id"] ?? "") : id} initialOpen={addedPlugin === null ? [] : [addedPlugin]} onchange={(v) => setJson(f.key, v)} />
     {:else if f.type === "files"}
       <FilesEditor id={fid} value={json(f.key)} onchange={(v) => setJson(f.key, v)} />
@@ -394,10 +428,12 @@
             </div>
           {/if}
           {#each groups(s) as g (g.group.title)}
-            <details class="fgroup" open={openGroups[g.group.title] ?? !g.group.folded}>
-              <summary><span class="fg-t">{g.group.title}</span>{#if g.group.about}<span class="fg-a">{g.group.about}</span>{/if}<Icon name="down" cls="ico fg-i" /></summary>
+            {@const isOpen = openGroups[g.group.title] ?? !g.group.folded}
+            {@const setHere = g.fields.filter((f) => (inputs[f.key] ?? "").trim() !== "").length}
+            <details class="fgroup" open={isOpen} ontoggle={(e) => (openGroups[g.group.title] = e.currentTarget.open)}>
+              <summary><span class="fg-t">{g.group.title}</span>{#if g.group.about}<span class="fg-a">{g.group.about}</span>{/if}{#if !isOpen && setHere}<span class="tag t-mute">{setHere} set</span>{/if}<span class="fg-btn" aria-hidden="true"><Icon name="down" cls="ico fg-i" /></span></summary>
               <div class="fields">
-                {#each g.fields.filter((f) => shows(f.key, inputs)) as f (f.key)}{@render field(f, f.label === g.group.title)}{/each}
+                {#each g.fields.filter((f) => shows(f.key, inputs)) as f (f.key)}{@render field(f, f.label === g.group.title || f.type === "upstream")}{/each}
               </div>
             </details>
           {/each}
@@ -461,5 +497,11 @@
     justify-content: space-between;
     padding-top: 6px;
     border-top: 1px solid var(--line);
+  }
+  .quick {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
   }
 </style>

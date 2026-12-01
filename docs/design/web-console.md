@@ -57,7 +57,7 @@ are hidden **and** refused by the backend.
 
 | Destination | Role | Content |
 |---|---|---|
-| Overview | viewer | The route map (below), configuration state, alerts that need action (unhealthy backends, certificates under 14 days, failed reload, drift) |
+| Overview | viewer | Traffic per site (below), configuration state, alerts that need action (unhealthy backends, certificates under 14 days, failed reload, drift) |
 | Sites | viewer | Table: id, hosts, target (upstream or files), plugins, cache, mTLS; detail panel per site |
 | Upstreams | viewer | Pools and backends: health, ejection, in flight, configured HTTP policy next to the protocol actually negotiated |
 | Certificates | viewer | Name, hosts, expiry, ACME state, renew time, last error |
@@ -68,9 +68,9 @@ are hidden **and** refused by the backend.
 | Access | admin | Users and API tokens |
 | Account | any | Password, own sessions, sign out |
 
-**Signature** (Hallmark: the one object the tool is known by): the **route map**, a live
-table-graph of host names → sites → pools → backends with health and in-flight counts, on the
-Overview. It is the routing the operator configured, drawn from `/status`; nothing on it is
+**Signature** (Hallmark: the one object the tool is known by): **traffic per site**, a live
+table of every site's last hour (requests with a trend, the newest minute, 5xx, p99) and the
+health of its backends, busiest first, on the Overview. It is the routing the operator configured, drawn from `/status`; nothing on it is
 decorative.
 
 ## Core workflows
@@ -313,7 +313,7 @@ tests in `console/tests/` and its steps in `console/e2e/`):
   backends; an upstream is edited where its configuration lives (a named pool or a site's
   inline one).
 - **Overview.** Traffic tiles with a trend line per figure; health of many backends as one
-  proportional bar; the route map.
+  proportional bar; traffic per site.
 - **Security** is four tabs. *Access*: active CrowdSec decisions, ban and unban (sent to the
   Local API as an alert), the allowlist file. *Threats*: `block_exploits` detections by
   category and the latest events, as a table or as cards. *Rate limiting*: every

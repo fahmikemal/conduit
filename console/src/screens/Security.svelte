@@ -120,6 +120,10 @@
   const catPeak = $derived(
     Math.max(1, ...(threatsData?.stats?.categories ?? []).map((c) => c.total))
   );
+  // Most hits first; ties (mostly zeros) keep the server's fixed order.
+  const sortedCategories = $derived(
+    [...(threatsData?.stats?.categories ?? [])].sort((a, b) => b.total - a.total)
+  );
 
   async function banThreatIp(targetIp: string, cat: string, rule: string): Promise<void> {
     try {
@@ -918,7 +922,7 @@
         </div>
         <div class="box-b sec-flush">
           <div class="threat-bars">
-            {#each (threatsData?.stats?.categories ?? []) as cat (cat.category)}
+            {#each sortedCategories as cat (cat.category)}
               {@const meta = CATEGORY_META[cat.category] ?? { label: cat.category, tone: "plain" }}
               <span class="id small" title={meta.label}>{meta.label}</span>
               <Meter value={cat.total} max={catPeak} tone={cat.blocked > 0 ? "bad" : "plain"} />
@@ -974,6 +978,8 @@
   .sec-bar {
     padding-bottom: 0.5rem;
     display: flex;
+    /* .box-b stacks its children; this bar is a row: search on the left, the rest at the end. */
+    flex-direction: row;
     justify-content: space-between;
     align-items: center;
     flex-wrap: wrap;

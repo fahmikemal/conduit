@@ -91,7 +91,7 @@ the favicon is the Conduit mark without a tile, in the brand's light colours (In
 dark ones (Cream, Ember Bright) as the browser's colour scheme says (both changed 12 November 2026).
 | Tables become stacked rows | Box 640px and under |
 | Figure strip: four across | Box 700px and up; two by two below |
-| Route map: one row per backend (sites → upstream → backend, aligned with subgrid) | Box 940px and up; stacked per upstream below, with In flight and Protocol from 600px |
+| Traffic per site: a table, busiest first | Stacked rows at 640px and under, without the trend |
 
 Focus (changed 12 November 2026): a focused field shows one stronger border in `--ember-text`
 (the border plus a 1px ring of the same colour, no gap), not a second outline around it; the
@@ -137,12 +137,13 @@ Nothing scrolls sideways except code and diffs.
   latest minute marked, a start time and "now" under it, and a crosshair that reads any
   minute on hover or with the arrow keys; error and blocked trends turn the failed colour
   (changed 26 November 2026).
-- **Route map**: one row per backend: its sites (host names under each) → upstream → backend,
-  joined by short lanes. A backend's health is its shape alone (name in its tooltip and for
-  screen readers), explained once by a legend in the box header, beside the health bar; a down
-  backend's protocol is a dash. Column names are bold; Health is the last column; rows keep
-  the order of the configuration. The
-  console's signature; it draws only what `/status` reports (changed 27 November 2026).
+- **Traffic per site** (replaced the route map, 30 November 2026): one row per site, busiest
+  first over the summary's window: requests with a per-minute trend, the newest minute, 5xx
+  (red from 1 %), p99, and each backend's health as its shape, explained once by a legend in
+  the box header. Requests no site matched are not a site: one line under the table says how many. The ten busiest show, the
+  rest behind "Show all"; a click anywhere on a row opens the site. The route map drew one
+  row per backend and repeated a site for every backend of its pool, and where requests go
+  is on the Sites page already.
 - **Attention row** (`.arow`): shape, object, one-line reason, time, chevron. The whole row
   is the link.
 - **Code and diff** (`.code`, `.ln`): line number, a `+`, `−` or `~` marker, then the text;
@@ -155,7 +156,7 @@ Nothing scrolls sideways except code and diffs.
 ## Rules
 
 1. Ember marks the primary action, the current selection and nothing else. Links inside the
-   route map are ink-coloured.
+   traffic-per-site table are ink-coloured.
 2. A screen says things once, in a word or a number. No explanatory paragraphs; the page
    title carries counts as chips.
 3. A destructive action is confirmed in place with the object's name on the button

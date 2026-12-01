@@ -25,6 +25,22 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   `conduit_tls_handshake_failures_total{reason}` (`closed`, `incompatible`, `not_tls`,
   `timeout`, `other`) and logged at debug.
 
+### Web console
+- Adding a site asks what Nginx Proxy Manager asks: host names, then the backend's scheme,
+  host and port (a pasted URL or `host:port` is taken apart). The id follows the first host
+  name until edited. A new site forwards to backends of its own by default; their balancing,
+  health check, retries, protocol and certificate check are set in the same form, and a
+  shared pool is still one choice away. Block exploits is a switch beside the plugin list;
+  upstream host, upgrades and X-Forwarded-For moved to a folded "Headers and upgrades" group.
+- Overview: traffic per site replaces the route map: every site's last hour, busiest first
+  (requests with a trend, the newest minute, 5xx, p99, the health of its backends), and the
+  requests no site matched as one line under the table. `GET /api/v1/metrics/summary` has `sites` for it, sampled once a
+  minute from the per-site counters the proxy already keeps.
+- Every form's group headings show they open: the whole row lights up under the pointer, a
+  round chevron sits on the right, and a folded group says how many of its fields are set.
+- Security: the Access Management search bar sits on the left, the count or filter on the
+  right; Attack Categories are ordered by hits.
+
 ## 0.2.0 (27 November 2026)
 
 ### Management and web console

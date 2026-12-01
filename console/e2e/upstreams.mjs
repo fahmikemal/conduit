@@ -188,8 +188,11 @@ try {
   await form("inline.test", "site");
   const refs = await page.$$eval("#dl-pools option", (es) => es.map((e) => e.value));
   assert.deepEqual(refs, ["api.v1"]);
-  // The site's own backends are rows; adding one keeps the pool's other settings.
-  assert.equal(await page.$eval("#f-upstream", (e) => e.value), url);
+  // The site's own backends are rows of scheme, host and port; adding one keeps the pool's
+  // other settings. A whole URL typed into a host box is taken apart when the box is left.
+  const own = new URL(url);
+  assert.equal(await page.$eval("#f-upstream", (e) => e.value), own.hostname);
+  assert.equal(await page.$eval('input[aria-label="Backend 1 port"]', (e) => e.value), own.port);
   await click("Add backend");
   await page.keyboard.type(url.replace("127.0.0.1", "127.0.0.2"));
   await apply();

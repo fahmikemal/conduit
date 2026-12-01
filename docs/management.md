@@ -507,7 +507,7 @@ admin:
 Open `http://127.0.0.1:9180/` (it redirects to `/console/`) and sign in with a management
 account. The console shows traffic for the last hour, what needs attention (down or ejected
 backends, expiring certificates and failing renewals, failed reloads, drift, pending
-restarts, CrowdSec failures) and the route map (host names → sites → upstreams → backends);
+restarts, CrowdSec failures) and traffic per site (requests, 5xx, p99 and backend health, busiest first);
 sites, upstreams, certificates and ACME, security (CrowdSec, AppSec, refusals per plugin) and
 the cache with purge; the configuration state and every revision with its redacted diff and a
 version-checked rollback; forms for sites, upstream pools and certificate files, and a YAML
@@ -573,7 +573,7 @@ listener. Request bodies are JSON (`Content-Type: application/json`), at most 16
 | `GET /auth/sessions` | session | your live sessions: address, browser, start, expiry, `current` |
 | `DELETE /auth/sessions/{id}` | session | end one of your other sessions (`409` for the one in use: log out) |
 | `GET /status` | viewer | `/status` as JSON with host names, certificate and settings per site, pool and backend detail; `ETag`, `304` on `If-None-Match` |
-| `GET /metrics/summary` | viewer | last hour per minute: requests, 5xx, p99 (`p99_over: true` when above the last bound), in flight, open streams (`streams_open`), refusals; refusals per plugin (empty unless `console: true`) |
+| `GET /metrics/summary` | viewer | last hour per minute: requests, 5xx, p99 (`p99_over: true` when above the last bound), in flight, open streams (`streams_open`), refusals; refusals per plugin (empty unless `console: true`); `sites`: per site (`-` for no site matched), busiest first, the window's `requests`, `errors_5xx` and `p99_ms`, `per_min` (newest minute) and `trend` (per minute) |
 | `GET /config` | viewer | latest/active revision, file fingerprint, `in_sync`, `drift`, `pending_restart`, redacted `document` |
 | `POST /config/validate` | viewer | `{base_revision, document}` → diff, `secrets_changed`, warnings, `pending_restart` |
 | `GET /config/schema` | viewer | the fields the forms edit: sections `site`, `upstream`, `certificate` with key, type, default, choices, help |
@@ -630,7 +630,8 @@ curl -s -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
 
 - Single node. Sharing or copying the SQLite file between hosts is not high availability.
 - The forms cover sites (with their plugins, rules, file serving, mTLS, cache and client
-  address), upstream pools (backends as rows, health check on or off) and certificate files;
+  address; a new site forwards to backends of its own, given as scheme, host and port, with
+  their balancing, health check, retries and TLS check in the same form), upstream pools (backends as rows, health check on or off) and certificate files;
   the global sections (server, listeners, defaults, crowdsec, cache size) are edited in the
   document editor or with `config edit`. A value the forms write replaces a block map or
   list in block style, and a long new value gets lines of its own, so a file written by hand

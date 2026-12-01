@@ -252,14 +252,20 @@ button.chip { background: none; font: inherit; font-size: 13px; cursor: pointer;
 /* Groups of a form: a heading that folds; a hairline between groups, never a box in a box. */
 .fgroup { border-top: 1px solid var(--line); padding-top: 4px; }
 .form > .fgroup:first-of-type { border-top: 0; padding-top: 0; }
-.fgroup > summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; padding: 12px 0; cursor: pointer; list-style: none; }
+/* The whole heading is the button: it lights up under the pointer, and the round chevron on
+   the right says it opens. A folded group says how many of its fields are set. */
+.fgroup > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 0 -10px; padding: 10px; border-radius: 8px; cursor: pointer; list-style: none; }
 .fgroup > summary::-webkit-details-marker { display: none; }
+.fgroup > summary:hover { background: var(--sunk); }
+.fgroup > summary:focus-visible { outline: 2px solid var(--ember-text); outline-offset: -2px; }
 .fg-t { font-size: 16px; font-weight: 650; }
 .fg-a { font-size: 13px; color: var(--muted); }
-.fgroup > summary .fg-i { margin-left: auto; align-self: center; color: var(--muted); transition: transform 120ms ease-out; }
+.fg-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; margin-left: auto; border: 1px solid var(--line-2); border-radius: 50%; background: var(--surface); color: var(--ink); }
+.fgroup > summary:hover .fg-btn { border-color: var(--muted); }
+.fg-btn .fg-i { width: 16px; height: 16px; transition: transform 120ms ease-out; }
 .fgroup:not([open]) > summary .fg-i { transform: rotate(-90deg); }
 .fgroup > .fields { padding-bottom: 16px; }
-@media (prefers-reduced-motion: reduce) { .fgroup > summary .fg-i { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .fg-btn .fg-i { transition: none; } }
 
 /* Editors inside a field. */
 .sub-form, .upf { display: flex; flex-direction: column; gap: 10px; min-width: 0; }

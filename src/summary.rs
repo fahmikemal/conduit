@@ -1,13 +1,13 @@
 //! A bounded, in-memory traffic summary for the web console: the last hour of request
 //! rate, 5xx rate, p99 latency, requests in flight and refusals per plugin, one point per
-//! minute.
+//! minute, and per site the hour's requests, 5xx, p99 and requests per minute.
 //!
 //! A sampler reads the process's own Prometheus counters every [STEP] and keeps the last
 //! hour of samples (about 70 KiB). Nothing on the request path changes; the summary is
 //! derived from counters the proxy already keeps. It is an at-a-glance view, not a metrics
 //! store: it starts empty with the process and Prometheus remains the source for history.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,27 @@ struct Sample {
 }
 
 static RING: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
+
+/// One site's counters at one instant.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SiteCounts {
+    requests: u64,
+    errors: u64,
+    /// Cumulative request-duration bucket counts, one per upper bound, then +Inf.
+    latency: Vec<u64>,
+}
+
+/// Every site's counters at one instant, by site id (`-` for requests no site matched).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SiteSample {
+    at: u64,
+    sites: BTreeMap<String, SiteCounts>,
+}
+
+/// Per-site snapshots, one a minute for the last hour: a minute is enough for a per-site
+/// trend, and it keeps the memory to about 61 × sites × 19 numbers.
+static SITES: Mutex<VecDeque<SiteSample>> = Mutex::new(VecDeque::new());
+const SITE_CAPACITY: usize = POINTS + 1;
 
 fn label<'a>(m: &'a prometheus::proto::Metric, name: &str) -> &'a str {
     m.get_label()
@@ -125,6 +146,43 @@ fn take() -> Sample {
     s
 }
 
+fn take_sites(at: u64) -> SiteSample {
+    let mut out = SiteSample {
+        at,
+        sites: BTreeMap::new(),
+    };
+    counters(&*metrics::REQUESTS, |m, v| {
+        let c = out.sites.entry(label(m, "site").to_owned()).or_default();
+        c.requests += v;
+        if label(m, "code") == "5xx" {
+            c.errors += v;
+        }
+    });
+    for mf in metrics::DURATION.collect() {
+        for m in mf.get_metric() {
+            let h = m.get_histogram();
+            let buckets = h.get_bucket();
+            let c = out.sites.entry(label(m, "site").to_owned()).or_default();
+            c.latency = buckets
+                .iter()
+                .map(|b| b.cumulative_count())
+                .chain([h.get_sample_count()])
+                .collect();
+        }
+    }
+    out
+}
+
+fn record_sites(s: SiteSample) {
+    let mut ring = SITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ring.len() == SITE_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(s);
+}
+
 fn record(s: Sample) {
     let mut ring = RING
         .lock()
@@ -139,10 +197,18 @@ fn record(s: Sample) {
 pub async fn run(mut shutdown: pingora::server::ShutdownWatch) {
     let mut tick = tokio::time::interval(STEP);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut n = 0usize;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
-            _ = tick.tick() => record(take()),
+            _ = tick.tick() => {
+                let s = take();
+                if n.is_multiple_of(PER_POINT) {
+                    record_sites(take_sites(s.at));
+                }
+                record(s);
+                n = n.wrapping_add(1);
+            }
         }
     }
 }
@@ -222,13 +288,75 @@ fn point(new: &Sample, old: &Sample) -> Value {
 }
 
 /// The summary as JSON: `points` oldest first (per-minute rates over a sliding minute
-/// ending at each point), `current` (the newest point), and refusals per plugin over the
-/// covered window. Counters that go down (a reload removed a site's series) count as zero.
+/// ending at each point), `current` (the newest point), refusals per plugin over the
+/// covered window, and `sites` (see [sites]). Counters that go down (a reload removed a
+/// site's series) count as zero.
 pub fn json() -> Value {
-    let ring = RING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    build(ring.iter().collect())
+    let mut v = {
+        let ring = RING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        build(ring.iter().collect())
+    };
+    let sites = {
+        let ring = SITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sites(ring.iter().collect())
+    };
+    v["sites"] = sites;
+    v
+}
+
+/// Per site over the snapshots kept (up to an hour), busiest first: `requests` and
+/// `errors_5xx` in the window, `per_min` over the newest minute, `p99_ms` (and `p99_over`)
+/// over the window, `trend` (requests per minute, oldest first) and `window_seconds`. Only
+/// sites in the newest snapshot are listed; one that appeared later is measured from its
+/// first snapshot.
+fn sites(ring: Vec<&SiteSample>) -> Value {
+    let Some(last) = ring.last() else {
+        return json!([]);
+    };
+    let empty = SiteCounts::default();
+    let mut out: Vec<(u64, Value)> = last
+        .sites
+        .iter()
+        .map(|(id, now)| {
+            let first = ring
+                .iter()
+                .position(|s| s.sites.contains_key(id))
+                .unwrap_or(ring.len() - 1);
+            let at = |i: usize| ring[i].sites.get(id).unwrap_or(&empty);
+            let old = at(first);
+            let window = last.at.saturating_sub(ring[first].at);
+            let requests = now.requests.saturating_sub(old.requests);
+            let errors = now.errors.saturating_sub(old.errors);
+            let trend: Vec<u64> = (first + 1..ring.len())
+                .map(|i| {
+                    let secs = ring[i].at.saturating_sub(ring[i - 1].at).max(1) as f64;
+                    (at(i).requests.saturating_sub(at(i - 1).requests) as f64 * 60.0 / secs).round()
+                        as u64
+                })
+                .collect();
+            let p99 = p99(&now.latency, &old.latency);
+            let v = json!({
+                "site": id,
+                "requests": requests,
+                "errors_5xx": errors,
+                "per_min": trend.last().copied().unwrap_or(0),
+                "p99_ms": p99.map(|p| match p {
+                    P99::Within(ms) | P99::Above(ms) => ms,
+                }),
+                "p99_over": matches!(p99, Some(P99::Above(_))),
+                "trend": trend,
+                "window_seconds": window,
+            });
+            (requests, v)
+        })
+        .collect();
+    // Busiest first; equal ones by id, as the map gives them.
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Value::Array(out.into_iter().map(|(_, v)| v).collect())
 }
 
 fn build(ring: Vec<&Sample>) -> Value {
@@ -371,11 +499,90 @@ mod tests {
         );
     }
 
+    fn site(requests: u64, errors: u64, fast: u64, slow: u64) -> SiteCounts {
+        let s = sample(0, requests, errors, fast, slow);
+        SiteCounts {
+            requests,
+            errors,
+            latency: s.latency,
+        }
+    }
+
+    fn snapshot(at: u64, sites: &[(&str, SiteCounts)]) -> SiteSample {
+        SiteSample {
+            at,
+            sites: sites
+                .iter()
+                .map(|(id, c)| ((*id).to_owned(), c.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn sites_over_the_window_busiest_first() {
+        let a = snapshot(
+            0,
+            &[("app", site(100, 0, 100, 0)), ("api", site(10, 0, 10, 0))],
+        );
+        let b = snapshot(
+            60,
+            &[
+                ("app", site(160, 1, 160, 0)),
+                ("api", site(400, 4, 300, 100)),
+            ],
+        );
+        let c = snapshot(
+            120,
+            &[
+                ("app", site(220, 3, 218, 2)),
+                ("api", site(410, 4, 310, 100)),
+            ],
+        );
+        let v = sites(vec![&a, &b, &c]);
+        let list = v.as_array().unwrap();
+        assert_eq!(list[0]["site"], "api");
+        assert_eq!(list[0]["requests"], 400);
+        assert_eq!(list[0]["errors_5xx"], 4);
+        assert_eq!(list[0]["trend"], json!([390, 10]));
+        assert_eq!(list[0]["per_min"], 10);
+        assert_eq!(list[0]["window_seconds"], 120);
+        let ms = list[0]["p99_ms"].as_f64().unwrap();
+        assert!((100.0..=250.0).contains(&ms), "{ms}");
+        assert_eq!(list[1]["site"], "app");
+        assert_eq!(list[1]["requests"], 120);
+        assert_eq!(list[1]["trend"], json!([60, 60]));
+    }
+
+    #[test]
+    fn a_site_added_later_is_measured_from_its_first_snapshot_and_removed_ones_go() {
+        let a = snapshot(0, &[("old", site(5, 0, 5, 0))]);
+        let b = snapshot(60, &[("new", site(30, 0, 30, 0))]);
+        let c = snapshot(120, &[("new", site(90, 0, 90, 0))]);
+        let v = sites(vec![&a, &b, &c]);
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["site"], "new");
+        assert_eq!(v[0]["requests"], 60);
+        assert_eq!(v[0]["trend"], json!([60]));
+        assert_eq!(v[0]["window_seconds"], 60);
+        // One snapshot: listed, nothing measured yet.
+        let one = sites(vec![&c]);
+        assert_eq!(one[0]["requests"], 0);
+        assert_eq!(one[0]["trend"], json!([]));
+        assert_eq!(one[0]["p99_ms"], Value::Null);
+        assert_eq!(sites(vec![]), json!([]));
+    }
+
     #[test]
     fn take_reads_live_counters() {
         crate::metrics::init();
         let s = take();
         assert!(s.at > 0);
         assert!(s.latency.is_empty() || s.latency.len() == BOUNDS_MS.len() + 1);
+        let m = crate::metrics::SiteMetrics::new("summary-take", false);
+        m.response(502, Duration::from_millis(3), 0);
+        let sites = take_sites(s.at);
+        let c = &sites.sites["summary-take"];
+        assert_eq!((c.requests, c.errors), (1, 1));
+        assert_eq!(c.latency.len(), BOUNDS_MS.len() + 1);
     }
 }
