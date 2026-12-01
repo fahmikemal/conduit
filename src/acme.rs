@@ -41,6 +41,8 @@ use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use rustls_pki_types::Der;
 
+use crate::acme_dns;
+use crate::config::AcmeChallenge;
 use crate::httpc;
 use crate::metrics;
 use crate::proxy::Shared;
@@ -365,9 +367,10 @@ async fn failure_detail(order: &mut instant_acme::Order) -> String {
 async fn order(
     account: &Account,
     site: &AcmeSite,
-    profile: Option<&str>,
+    plan: &AcmePlan,
     replaces: Option<CertificateIdentifier<'static>>,
 ) -> Result<Vec<u8>, String> {
+    let profile = plan.profile.as_deref();
     let ids: Vec<Identifier> = site
         .hosts
         .iter()
@@ -402,6 +405,73 @@ async fn order(
             .map_err(acme_err("new order"))?,
     };
 
+    match site.challenge {
+        AcmeChallenge::Http => validate_http(&mut order).await?,
+        AcmeChallenge::Dns => {
+            let dns = plan
+                .dns
+                .as_ref()
+                .ok_or("acme_challenge: dns without tls.acme.dns")?;
+            let mut records = acme_dns::Records::new(dns);
+            let result = validate_dns(&mut order, &mut records).await;
+            // However the order went, its records go.
+            records.remove().await;
+            result?;
+        }
+    }
+
+    let key = new_key()?;
+    let der = csr(&key, &site.hosts).map_err(|e| format!("CSR: {e}"))?;
+    order
+        .finalize_csr(&der)
+        .await
+        .map_err(acme_err("finalize"))?;
+    let chain = order
+        .poll_certificate(&POLLING)
+        .await
+        .map_err(acme_err("certificate"))?;
+    bundle(&chain, &key, &site.hosts)
+}
+
+const POLLING: RetryPolicy = RetryPolicy::new()
+    .initial_delay(Duration::from_millis(500))
+    .timeout(Duration::from_secs(120));
+
+/// Tell the CA every pending challenge of `kind` is ready (the answers are in place).
+async fn set_ready(order: &mut instant_acme::Order, kind: ChallengeType) -> Result<(), String> {
+    let mut auths = order.authorizations();
+    while let Some(a) = auths.next().await {
+        let mut a = a.map_err(acme_err("authorization"))?;
+        if a.status != AuthorizationStatus::Pending {
+            continue;
+        }
+        let host = a.identifier().to_string();
+        let mut ch = a
+            .challenge(kind.clone())
+            .ok_or_else(|| format!("the CA offers no {kind:?} challenge for {host}"))?;
+        ch.set_ready().await.map_err(acme_err("challenge"))?;
+    }
+    Ok(())
+}
+
+/// Wait for the CA's verdict on the order's challenges.
+async fn poll_ready(order: &mut instant_acme::Order) -> Result<(), String> {
+    let status = match order.poll_ready(&POLLING).await {
+        Ok(s) => s,
+        Err(instant_acme::Error::Api(_)) => OrderStatus::Invalid,
+        Err(e) => return Err(format!("validation: {e}")),
+    };
+    if status != OrderStatus::Ready {
+        return Err(format!(
+            "validation failed: {}",
+            failure_detail(order).await
+        ));
+    }
+    Ok(())
+}
+
+/// HTTP-01: the answers are served from memory while the CA checks them.
+async fn validate_http(order: &mut instant_acme::Order) -> Result<(), String> {
     let mut published = Published::default();
     let mut auths = order.authorizations();
     while let Some(a) = auths.next().await {
@@ -412,39 +482,45 @@ async fn order(
             other => return Err(format!("authorization for {} is {other:?}", a.identifier())),
         }
         let host = a.identifier().to_string();
-        let mut ch = a
+        let ch = a
             .challenge(ChallengeType::Http01)
             .ok_or_else(|| format!("the CA offers no http-01 challenge for {host}"))?;
         published.add(&ch.token, ch.key_authorization().as_str());
-        ch.set_ready().await.map_err(acme_err("challenge"))?;
     }
-    let polling = RetryPolicy::new()
-        .initial_delay(Duration::from_millis(500))
-        .timeout(Duration::from_secs(120));
-    let status = match order.poll_ready(&polling).await {
-        Ok(s) => s,
-        Err(instant_acme::Error::Api(_)) => OrderStatus::Invalid,
-        Err(e) => return Err(format!("validation: {e}")),
-    };
-    if status != OrderStatus::Ready {
-        return Err(format!(
-            "validation failed: {}",
-            failure_detail(&mut order).await
-        ));
-    }
-    drop(published);
+    set_ready(order, ChallengeType::Http01).await?;
+    poll_ready(order).await
+}
 
-    let key = new_key()?;
-    let der = csr(&key, &site.hosts).map_err(|e| format!("CSR: {e}"))?;
-    order
-        .finalize_csr(&der)
-        .await
-        .map_err(acme_err("finalize"))?;
-    let chain = order
-        .poll_certificate(&polling)
-        .await
-        .map_err(acme_err("certificate"))?;
-    bundle(&chain, &key, &site.hosts)
+/// DNS-01: every answer is published and seen on the zone's servers before the CA is told
+/// to look, since it may ask any of them. The caller removes the records.
+async fn validate_dns(
+    order: &mut instant_acme::Order,
+    records: &mut acme_dns::Records<'_>,
+) -> Result<(), String> {
+    let mut answers = Vec::new();
+    let mut auths = order.authorizations();
+    while let Some(a) = auths.next().await {
+        let mut a = a.map_err(acme_err("authorization"))?;
+        match a.status {
+            AuthorizationStatus::Valid => continue,
+            AuthorizationStatus::Pending => {}
+            other => return Err(format!("authorization for {} is {other:?}", a.identifier())),
+        }
+        let host = a.identifier().to_string();
+        let ch = a
+            .challenge(ChallengeType::Dns01)
+            .ok_or_else(|| format!("the CA offers no dns-01 challenge for {host}"))?;
+        answers.push((host, ch.key_authorization().dns_value()));
+    }
+    if answers.is_empty() {
+        return Ok(());
+    }
+    for (host, value) in &answers {
+        records.add(host, value).await?;
+    }
+    records.wait_visible().await?;
+    set_ready(order, ChallengeType::Dns01).await?;
+    poll_ready(order).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -708,7 +784,7 @@ impl Manager {
             site.hosts.join(", ")
         );
         let account = self.account(plan).await?.account.clone();
-        let pem = order(&account, site, plan.profile.as_deref(), replaces).await?;
+        let pem = order(&account, site, plan, replaces).await?;
         write_private(&site.path, &pem).map_err(|e| format!("{}: {e}", site.path.display()))?;
         metrics::ACME_ORDERS.with_label_values(&["success"]).inc();
         let not_after = inspect(&pem).map_or(0, |c| c.not_after);

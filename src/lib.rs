@@ -6,6 +6,7 @@
 
 pub mod accesslog;
 pub mod acme;
+pub mod acme_dns;
 pub mod admin;
 pub mod auth;
 pub mod blockpage;

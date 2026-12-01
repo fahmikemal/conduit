@@ -14,8 +14,8 @@ use http::{HeaderName, HeaderValue};
 use crate::blockpage::{BlockPage, Templates};
 use crate::cache::SiteCache;
 use crate::config::{
-    AcmeSection, CacheSection, CertConfig, Config, ForwardedFor, ServerHeader, SiteConfig,
-    SiteRealIp, UpgradeMode, UpstreamRef,
+    AcmeChallenge, AcmeSection, CacheSection, CertConfig, Config, ForwardedFor, ServerHeader,
+    SiteConfig, SiteRealIp, UpgradeMode, UpstreamRef,
 };
 use crate::crowdsec;
 use crate::files::Files;
@@ -151,6 +151,8 @@ pub struct AcmeSite {
     pub hosts: Vec<String>,
     /// Private key and chain in one PEM file, replaced atomically.
     pub path: PathBuf,
+    /// How the CA validates the names.
+    pub challenge: AcmeChallenge,
 }
 
 /// What the ACME service works on; rebuilt with every reload.
@@ -164,6 +166,8 @@ pub struct AcmePlan {
     pub ca_file: Option<String>,
     pub profile: Option<String>,
     pub renew_before: Option<Duration>,
+    /// `tls.acme.dns`, for sites validated over DNS-01.
+    pub dns: Option<crate::acme_dns::DnsPlan>,
     pub sites: Vec<AcmeSite>,
 }
 
@@ -211,6 +215,7 @@ fn acme_plan(a: &AcmeSection) -> Result<AcmePlan, String> {
         ca_file: a.ca_file.clone(),
         profile: a.profile.clone(),
         renew_before: a.renew_before.map(|d| d.0),
+        dns: a.dns.as_ref().map(crate::acme_dns::plan).transpose()?,
         sites: Vec::new(),
     })
 }
@@ -230,19 +235,42 @@ fn acme_site(
     if sc.cert.is_some() {
         return Err("cert and acme cannot both be set".into());
     }
-    if cfg.listen.http.is_empty() {
-        return Err("acme needs listen.http: the CA validates over HTTP on port 80".into());
-    }
     let mut hosts = Vec::with_capacity(sc.hosts.len());
     for h in &sc.hosts {
-        let h = normalize_host(h)?;
-        if h.starts_with("*.") {
+        hosts.push(normalize_host(h)?);
+    }
+    let wildcard = hosts.iter().find(|h| h.starts_with("*."));
+    let challenge = sc.acme_challenge.unwrap_or(if wildcard.is_some() {
+        AcmeChallenge::Dns
+    } else {
+        AcmeChallenge::Http
+    });
+    match challenge {
+        AcmeChallenge::Http => {
+            if let Some(h) = wildcard {
+                return Err(format!(
+                    "{h}: HTTP-01 cannot prove a wildcard; use acme_challenge: dns \
+                     (with tls.acme.dns) or a certificate file"
+                ));
+            }
+            if cfg.listen.http.is_empty() {
+                return Err(
+                    "acme needs listen.http: the CA validates over HTTP on port 80 \
+                     (or use acme_challenge: dns)"
+                        .into(),
+                );
+            }
+        }
+        AcmeChallenge::Dns if plan.dns.is_none() => {
             return Err(format!(
-                "{h}: ACME here validates over HTTP, which cannot prove a wildcard; \
-                 use a certificate file for it"
+                "{} needs tls.acme.dns: a DNS provider to publish the answers",
+                match wildcard {
+                    Some(h) => format!("{h} (a wildcard) is validated over DNS-01, which"),
+                    None => "acme_challenge: dns".into(),
+                }
             ));
         }
-        hosts.push(h);
+        AcmeChallenge::Dns => {}
     }
     hosts.sort();
     hosts.dedup();
@@ -275,6 +303,7 @@ fn acme_site(
         id: Arc::from(sc.id.as_str()),
         hosts,
         path,
+        challenge,
     });
     Ok(())
 }
@@ -680,6 +709,12 @@ pub fn build(
         sites.push(site.clone());
         if sc.hosts.is_empty() {
             return Err(format!("site {:?} has no hosts", sc.id));
+        }
+        if sc.acme_challenge.is_some() && !sc.acme {
+            return Err(format!(
+                "site {:?}: acme_challenge without acme: true",
+                sc.id
+            ));
         }
         if sc.acme {
             acme_site(
@@ -1453,7 +1488,16 @@ sites:
                 .unwrap()
         };
         let e = err("hosts: [\"*.a.test\"], acme: true", "");
-        assert!(e.contains("wildcard"), "{e}");
+        assert!(e.contains("wildcard") && e.contains("tls.acme.dns"), "{e}");
+        let e = err(
+            "hosts: [\"*.a.test\"], acme: true, acme_challenge: http",
+            "",
+        );
+        assert!(e.contains("HTTP-01 cannot prove a wildcard"), "{e}");
+        let e = err("hosts: [a.test], acme: true, acme_challenge: dns", "");
+        assert!(e.contains("needs tls.acme.dns"), "{e}");
+        let e = err("hosts: [a.test], acme_challenge: dns", "");
+        assert!(e.contains("without acme: true"), "{e}");
         let e = err("hosts: [a.test], acme: true, cert: x", "");
         assert!(e.contains("cannot both"), "{e}");
         let no_section = "listen: { http: [\"127.0.0.1:0\"] }\nsites:\n  - { id: a, hosts: [a.test], upstream: \"http://127.0.0.1:1\", acme: true }\n";
@@ -1467,6 +1511,47 @@ sites:
             .err()
             .unwrap();
         assert!(e.contains("listen.http"), "{e}");
+        // DNS-01: wildcards, and no listen.http needed.
+        let token = dir.join("cf-token");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&token, "tok\n").unwrap();
+        let with_dns = |site: &str| {
+            yaml(site, "").replace(
+                "directory: \"https://ca.test/dir\" }",
+                &format!(
+                    "directory: \"https://ca.test/dir\", dns: {{ provider: cloudflare, api_token_file: {:?} }} }}",
+                    token.to_string_lossy()
+                ),
+            )
+        };
+        let wild = with_dns("hosts: [\"*.A.test\", a.test], acme: true")
+            .replace("http: [\"127.0.0.1:0\"], ", "");
+        let b = build(&parse(&wild).unwrap(), None, None).unwrap();
+        let plan = b.runtime.acme.as_ref().unwrap();
+        assert_eq!(plan.sites[0].hosts, ["*.a.test", "a.test"]);
+        assert_eq!(plan.sites[0].challenge, AcmeChallenge::Dns);
+        assert_eq!(plan.dns.as_ref().unwrap().token, "tok");
+        let b = build(
+            &parse(&with_dns("hosts: [a.test], acme: true")).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            b.runtime.acme.as_ref().unwrap().sites[0].challenge,
+            AcmeChallenge::Http
+        );
+        // A stored wildcard certificate serves the names below it.
+        let wpath = acme_dir(&dir, "https://ca.test/dir").join("a.pem");
+        let (cert, key) = crate::tls::test_certs::self_signed(&["*.a.test", "a.test"]);
+        std::fs::write(&wpath, [cert, key].concat()).unwrap();
+        let b = build(&parse(&wild).unwrap(), None, None).unwrap();
+        assert_eq!(
+            b.certs.select(Some("x.a.test")).map(|c| c.name.as_str()),
+            Some("acme:a")
+        );
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+        std::fs::remove_file(&wpath).ok();
         let plain =
             yaml("hosts: [a.test], acme: true", "").replace("https://ca.test", "http://ca.test");
         let e = build(&parse(&plain).unwrap(), None, None).err().unwrap();

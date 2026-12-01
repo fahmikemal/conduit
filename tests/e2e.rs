@@ -1446,6 +1446,196 @@ sites:
     assert_eq!(serial, renewed);
 }
 
+/// A POST of `body` (JSON) to pebble-challtestsrv's management API.
+fn challtestsrv(path: &str, body: &str) {
+    let mut s = TcpStream::connect(("127.0.0.1", 8055)).unwrap();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = s.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+}
+
+/// A Cloudflare API for one zone, `acme.test`, that publishes its TXT records through
+/// pebble-challtestsrv's DNS server (Pebble asks that one). Returns its URL and the record
+/// names created and deleted.
+#[allow(clippy::type_complexity)]
+fn cloudflare_for_pebble() -> (String, Arc<Mutex<(Vec<String>, Vec<String>)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let log = seen.clone();
+    thread::spawn(move || {
+        let mut ids: HashMap<String, String> = HashMap::new();
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut parts = line.split_whitespace();
+            let (method, path) = (
+                parts.next().unwrap_or_default().to_string(),
+                parts.next().unwrap_or_default().to_string(),
+            );
+            let (mut len, mut auth) = (0, String::new());
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" {
+                    break;
+                }
+                let lower = h.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if lower.starts_with("authorization:") {
+                    auth = h["authorization:".len()..].trim().to_string();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let ok = |result: serde_json::Value| serde_json::json!({"success": true, "errors": [], "result": result});
+            let answer = if auth != "Bearer pebble-token" {
+                serde_json::json!({"success": false, "errors": [{"code": 9109, "message": "Invalid access token"}]})
+            } else if method == "GET" && path == "/zones?name=acme.test" {
+                ok(serde_json::json!([{"id": "z1", "name": "acme.test", "name_servers": []}]))
+            } else if method == "GET" {
+                ok(serde_json::json!([]))
+            } else if method == "POST" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let name = v["name"].as_str().unwrap().to_string();
+                let value = v["content"].as_str().unwrap().trim_matches('"').to_string();
+                challtestsrv(
+                    "/set-txt",
+                    &serde_json::json!({"host": format!("{name}."), "value": value}).to_string(),
+                );
+                let id = format!("r{}", ids.len() + 1);
+                ids.insert(id.clone(), name.clone());
+                log.lock().unwrap().0.push(name);
+                ok(serde_json::json!({"id": id}))
+            } else {
+                let id = path.rsplit('/').next().unwrap_or_default();
+                let name = ids.get(id).cloned().unwrap_or_default();
+                challtestsrv(
+                    "/clear-txt",
+                    &serde_json::json!({"host": format!("{name}.")}).to_string(),
+                );
+                log.lock().unwrap().1.push(name);
+                ok(serde_json::json!({"id": id}))
+            };
+            let text = answer.to_string();
+            let mut s = stream;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), seen)
+}
+
+/// DNS-01 against Pebble: a wildcard certificate, without listen.http, published through a
+/// Cloudflare-shaped API and checked on the zone's server before the CA is told to look; the
+/// records are gone afterwards. Needs Docker: `mise run test-acme`.
+#[test]
+#[ignore = "needs docker; run with `mise run test-acme`"]
+fn acme_dns_with_pebble() {
+    let dir = test_dir("acme-dns");
+    let _pebble = Pebble::start(&dir);
+    let (upstream, _) = echo_upstream();
+    let (api, seen) = cloudflare_for_pebble();
+    std::fs::write(dir.join("cf-token"), "pebble-token\n").unwrap();
+    let (https_port, admin) = (free_port(), free_port());
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  https: ["127.0.0.1:{https_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+tls:
+  watch_interval: 1s
+  acme:
+    directory: https://localhost:14000/dir
+    ca_file: {d}/pebble.pem
+    storage: {d}/acme
+    dns:
+      provider: cloudflare
+      api_token_file: {d}/cf-token
+      api_url: {api}
+      nameservers: ["127.0.0.1:8053"]
+      propagation_timeout: 30s
+sites:
+  - id: wild
+    hosts: ["*.wild.acme.test", wild.acme.test]
+    upstream: http://127.0.0.1:{upstream}
+    acme: true
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(https_port);
+    let started = Instant::now();
+    let mut first = None;
+    wait_until(
+        "the wildcard ACME certificate",
+        Duration::from_secs(90),
+        || {
+            first = served(https_port, "any.wild.acme.test")
+                .ok()
+                .filter(|(issuer, _, _)| issuer.starts_with("Pebble"));
+            first.is_some()
+        },
+    );
+    let (issuer, _, names) = first.unwrap();
+    eprintln!(
+        "acme dns-01: issued by {issuer:?} in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(names, ["*.wild.acme.test", "wild.acme.test"]);
+    // The bare name and any one label below it, from the same certificate.
+    let (_, _, apex) = served(https_port, "wild.acme.test").unwrap();
+    assert_eq!(apex, names);
+    let (r, _) = https(https_port, "other.wild.acme.test", "/").unwrap();
+    assert_eq!(r.status, 200, "{r:?}");
+    // Both names are proven at _acme-challenge.wild.acme.test (two values), and every
+    // record created was deleted once the order ended.
+    wait_until("the records removed", Duration::from_secs(10), || {
+        let s = seen.lock().unwrap();
+        s.1.len() == s.0.len()
+    });
+    let (mut created, mut deleted) = seen.lock().unwrap().clone();
+    created.sort();
+    deleted.sort();
+    assert_eq!(
+        created,
+        [
+            "_acme-challenge.wild.acme.test",
+            "_acme-challenge.wild.acme.test"
+        ]
+    );
+    assert_eq!(deleted, created);
+    let status = status_json(admin);
+    let site = &status["acme"]["sites"][0];
+    assert!(site["last_error"].is_null(), "{site}");
+}
+
 /// A local CrowdSec (LAPI and AppSec) in Docker, reading conduit's access log with the parser
 /// from `deploy/crowdsec`. AppSec runs the default rules plus a test rule that refuses
 /// bodies containing `conduit-evil-marker`.

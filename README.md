@@ -25,7 +25,8 @@ rather than imitating nginx.
 - Routing by host name (exact and `*.domain`), many hosts per site.
 - TLS with certificate selection per SNI, HTTP/2 to clients, certificates reloaded when the files
   change.
-- Built-in ACME (HTTP-01, ARI renewal windows); no certbot.
+- Built-in ACME (HTTP-01, or DNS-01 through Cloudflare for wildcards and internal hosts; ARI
+  renewal windows); no certbot.
 - Mutual TLS per site, with the client certificate passed to the upstream.
 - PROXY protocol v1 and v2 from layer-4 load balancers (AWS NLB, HAProxy, nginx `stream`,
   Caddy, Cloudflare Spectrum), only from trusted senders.

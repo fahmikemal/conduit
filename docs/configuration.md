@@ -888,6 +888,7 @@ sites:
 | `enabled` | `true` | `false`: the site is parsed but neither validated further nor routed. |
 | `cert` | unset | Name of a `tls.certs` entry for these hosts, when SNI-based selection would pick another. Cannot be combined with `acme`. |
 | `acme` | `false` | Obtain and renew one certificate for all hosts of the site ([section 11](#acme)). |
+| `acme_challenge` | `http`, or `dns` with a wildcard host | How the CA validates the hosts: `http` (HTTP-01 on port 80) or `dns` (DNS-01 through `tls.acme.dns`). Only with `acme: true`. |
 | `force_https` | `false` | Answer plain HTTP requests with a 301 to HTTPS. |
 | `hsts` | unset | `Strict-Transport-Security` value added to every HTTPS response. |
 | `max_body_size` | `defaults.max_body_size` | Largest request body; `0`: unlimited. |
@@ -1980,13 +1981,16 @@ sites:
 | `ca_file` | system store | CA certificate (PEM) trusted for the directory's HTTPS, e.g. a test CA. |
 | `profile` | unset | Certificate profile offered by the CA, e.g. `tlsserver` or `shortlived`. |
 | `renew_before` | a third of the lifetime | Renew this long before expiry when the CA suggests no renewal window; capped at half the lifetime. |
+| `dns` | unset | DNS-01 through a DNS provider, below. |
 
 Enabling it accepts the CA's terms of service. How it works:
 
 - one certificate per site covers all of its hosts (at most 100);
-- validation is HTTP-01, answered by conduit itself from memory on every host, on
-  `listen.http` (required; the CA connects to port 80). Wildcard hosts cannot be validated
-  over HTTP and are refused: use a certificate file for them;
+- validation is HTTP-01 by default, answered by conduit itself from memory on every host, on
+  `listen.http` (required then; the CA connects to port 80). A site with
+  `acme_challenge: dns` is validated over DNS-01 instead (below), which needs no listener
+  and is the only way to prove a wildcard: a site with a `*.` host uses DNS-01 unless it says
+  otherwise, and `acme_challenge: http` with a wildcard is refused;
 - a site with `acme: true` cannot also name a `cert:`;
 - a background service orders a certificate when a site has none or its hosts changed, and
   renews inside the window the CA suggests (ARI, RFC 9773), or when a third of its lifetime
@@ -1998,6 +2002,46 @@ Enabling it accepts the CA's terms of service. How it works:
   `default_cert`);
 - `/status` shows each ACME site's expiry, renewal time, whether the CA set the window, and
   the last error with its retry time; `conduit_acme_orders_total` counts orders.
+
+#### DNS-01 (`tls.acme.dns`)
+
+```yaml
+tls:
+  acme:
+    email: ops@example.com
+    dns:
+      provider: cloudflare
+      api_token_file: /etc/conduit/cloudflare-token
+sites:
+  - id: apps
+    hosts: ["*.apps.example.com", apps.example.com]
+    upstream: http://127.0.0.1:3000
+    acme: true                    # DNS-01: a wildcard host
+  - id: intranet
+    hosts: [wiki.internal.example.com]
+    upstream: http://10.0.0.5:80
+    acme: true
+    acme_challenge: dns           # reachable only inside: the CA cannot fetch over HTTP
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `provider` | required | `cloudflare`. |
+| `api_token_file` | required | A file holding the API token, read at every load (keep it mode 0600, owned by conduit's user). For Cloudflare, a token with **Zone → Zone → Read** and **Zone → DNS → Edit**, limited to the zones conduit needs. |
+| `nameservers` | the zone's own | DNS servers (`ip` or `ip:port`) asked whether a record is visible, instead of the zone's name servers as the provider names them. |
+| `propagation_timeout` | `2m` | How long to wait until every one of them answers the record; at least `5s`. |
+| `api_url` | the provider's | The API's base URL; `https://` (plain `http://` only to a loopback address, for tests). |
+
+For each name still to prove, conduit finds the provider's zone holding it (the longest
+suffix that is a zone of the token's account) and creates a TXT record
+`_acme-challenge.<name>` (TTL 60, a comment saying conduit made it); `*.example.com` and
+`example.com` both answer at `_acme-challenge.example.com`, as two records. It then asks
+each of the zone's name servers directly until all of them answer every record, and only
+then tells the CA to look: a CA may ask any of them, and a record one server does not have
+yet fails the order. When the order ends, however it ends, the records are deleted; a
+deletion that fails is logged as a warning. A failure (wrong token, no zone, a record not
+visible in time, the CA's verdict) is reported like any other in `/status` and the log, and
+retried with the same backoff.
 
 ### Client certificates (mTLS)
 

@@ -17,7 +17,7 @@ const LAYOUT: Record<string, Group[]> = {
     // What a new site needs, in the order Nginx Proxy Manager asks: names, then where to.
     { title: "General", keys: ["hosts", "id", "enabled"] },
     { title: "Forward to", about: "Where requests go", keys: ["upstream"] },
-    { title: "HTTPS", keys: ["force_https", "acme", "hsts", "cert", "mtls"] },
+    { title: "HTTPS", keys: ["force_https", "acme", "acme_challenge", "hsts", "cert", "mtls"] },
     { title: "Plugins", about: "Run in order on every request", keys: ["plugins"] },
     { title: "Headers and upgrades", about: "What reaches the backend", keys: ["upstream_host", "upgrade", "upgrade_idle_timeout", "forwarded_for"], folded: true },
     { title: "Files", about: "Serve requests from a directory", keys: ["files"], folded: true },

@@ -1754,6 +1754,7 @@ mod tests {
                 Reply::ServFail => Reply::ServFail,
                 Reply::Silent => Reply::Silent,
                 Reply::Names(n) => Reply::Names(n.clone()),
+                Reply::Texts(t) => Reply::Texts(t.clone()),
             }
         });
         let resolver = Arc::new(Resolver::Servers {

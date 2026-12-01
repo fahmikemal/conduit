@@ -1495,8 +1495,8 @@ impl Default for TlsSection {
 pub const LETSENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const LETSENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
-/// ACME (RFC 8555) with HTTP-01 validation, answered by conduit itself on `listen.http`.
-/// Enabling it accepts the CA's terms of service.
+/// ACME (RFC 8555): HTTP-01 validation answered by conduit itself on `listen.http`, or DNS-01
+/// through a DNS provider's API (`dns`). Enabling it accepts the CA's terms of service.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct AcmeSection {
@@ -1514,6 +1514,9 @@ pub struct AcmeSection {
     /// Renew this long before expiry when the CA suggests no renewal window (ARI).
     /// Default: when a third of the lifetime is left. Capped at half the lifetime.
     pub renew_before: Option<Dur>,
+    /// DNS-01 validation through a DNS provider, for sites with `acme_challenge: dns` (and
+    /// the only way to prove a wildcard name).
+    pub dns: Option<AcmeDns>,
 }
 
 impl Default for AcmeSection {
@@ -1525,8 +1528,45 @@ impl Default for AcmeSection {
             ca_file: None,
             profile: None,
             renew_before: None,
+            dns: None,
         }
     }
+}
+
+/// The DNS provider that publishes DNS-01 answers (`_acme-challenge` TXT records).
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeDns {
+    /// `cloudflare`, the only one so far.
+    pub provider: String,
+    /// File holding the API token (Cloudflare: Zone → Zone → Read and Zone → DNS → Edit).
+    pub api_token_file: String,
+    /// The provider's API base URL; for tests.
+    #[serde(default)]
+    pub api_url: Option<String>,
+    /// DNS servers (`ip` or `ip:port`) asked whether the record is visible before the CA is
+    /// told to look. Default: the zone's own name servers, as the provider names them.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
+    /// How long to wait for the record to be visible on all of them.
+    #[serde(default = "AcmeDns::default_propagation_timeout")]
+    pub propagation_timeout: Dur,
+}
+
+impl AcmeDns {
+    fn default_propagation_timeout() -> Dur {
+        Dur(Duration::from_secs(120))
+    }
+}
+
+/// How the CA validates a site's names.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AcmeChallenge {
+    /// HTTP-01, answered by conduit on `listen.http`.
+    Http,
+    /// DNS-01, through `tls.acme.dns`.
+    Dns,
 }
 
 impl AcmeSection {
@@ -1665,6 +1705,10 @@ pub struct SiteConfig {
     /// Obtain and renew one certificate for all hosts of this site over ACME (`tls.acme`).
     #[serde(default)]
     pub acme: bool,
+    /// How the CA validates this site's names. Default: `dns` when a host is a wildcard,
+    /// otherwise `http`.
+    #[serde(default)]
+    pub acme_challenge: Option<AcmeChallenge>,
     #[serde(default)]
     pub force_https: bool,
     /// `Strict-Transport-Security` value added to HTTPS responses.
@@ -3264,6 +3308,18 @@ sites:
         assert_eq!(a.renew_before.unwrap().0, Duration::from_secs(30 * 86_400));
         let err = parse("tls: { acme: { emial: a@b.c } }\n").unwrap_err();
         assert!(err.contains("emial"), "{err}");
+        let c = parse(
+            "tls: { acme: { dns: { provider: cloudflare, api_token_file: /t } } }\n\
+             sites:\n  - { id: a, hosts: [\"*.a\"], upstream: x, acme: true, acme_challenge: dns }\n",
+        )
+        .unwrap();
+        let d = c.tls.acme.unwrap().dns.unwrap();
+        assert_eq!(d.propagation_timeout.0, Duration::from_secs(120));
+        assert!(d.nameservers.is_empty() && d.api_url.is_none());
+        assert_eq!(c.sites[0].acme_challenge, Some(AcmeChallenge::Dns));
+        let err = parse("sites:\n  - { id: a, hosts: [a], upstream: x, acme_challenge: tls }\n")
+            .unwrap_err();
+        assert!(err.contains("tls"), "{err}");
     }
 
     #[test]

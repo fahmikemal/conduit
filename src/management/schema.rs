@@ -123,6 +123,16 @@ const SITE: &[Field] = &[
         ),
         "false",
     ),
+    c(
+        f(
+            "acme_challenge",
+            "ACME validation",
+            "enum",
+            "http: the CA fetches a file over port 80; dns: a TXT record through tls.acme.dns, for wildcards and hosts the CA cannot reach. Defaults to dns when a host is a wildcard",
+            "dns",
+        ),
+        &["http", "dns"],
+    ),
     f(
         "max_body_size",
         "Body limit",

@@ -18,6 +18,7 @@ use crate::config::ResolverSection;
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 const TYPE_PTR: u16 = 12;
+const TYPE_TXT: u16 = 16;
 const TYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 /// CNAME links followed within one answer.
@@ -261,7 +262,7 @@ fn check_name(host: &str) -> Result<String, String> {
 enum Answer {
     /// NOERROR (possibly without addresses) or NXDOMAIN: definitive.
     Addresses(Vec<IpAddr>),
-    /// NOERROR to a PTR question: the names (possibly none).
+    /// NOERROR to a PTR question: the names (possibly none); to a TXT question, the texts.
     Names(Vec<String>),
     NxDomain,
     /// Try the next server.
@@ -443,6 +444,32 @@ fn read_name(msg: &[u8], mut at: usize) -> Result<(String, usize), String> {
     }
 }
 
+/// A TXT record's character strings, joined (RFC 7208 §3.3 reads a long value that way).
+fn txt_strings(rdata: &[u8]) -> Result<String, String> {
+    let mut out = Vec::with_capacity(rdata.len());
+    let mut at = 0;
+    while at < rdata.len() {
+        let len = rdata[at] as usize;
+        let s = rdata
+            .get(at + 1..at + 1 + len)
+            .ok_or("TXT string runs past the record")?;
+        out.extend_from_slice(s);
+        at += 1 + len;
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The TXT records of `name` as one server answers them (NXDOMAIN: none). For checking that
+/// an ACME DNS-01 answer has reached a zone's own servers, so each server is asked alone.
+pub fn txt_at(server: SocketAddr, timeout: Duration, name: &str) -> Result<Vec<String>, String> {
+    let name = check_name(name)?;
+    match query(server, timeout, &name, TYPE_TXT) {
+        Answer::Names(texts) => Ok(texts),
+        Answer::Addresses(_) | Answer::NxDomain => Ok(Vec::new()),
+        Answer::Retry(e) => Err(e),
+    }
+}
+
 fn u16_at(msg: &[u8], at: usize) -> Result<u16, String> {
     msg.get(at..at + 2)
         .map(|b| u16::from_be_bytes([b[0], b[1]]))
@@ -506,6 +533,7 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
                 (TYPE_PTR, _) if qtype == TYPE_PTR => {
                     ptrs.push((owner, read_name(msg, rdata_at)?.0));
                 }
+                (TYPE_TXT, _) if qtype == TYPE_TXT => ptrs.push((owner, txt_strings(rdata)?)),
                 _ => {}
             }
         }
@@ -520,7 +548,7 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
             _ => break,
         }
     }
-    if qtype == TYPE_PTR {
+    if qtype == TYPE_PTR || qtype == TYPE_TXT {
         let mut out: Vec<String> = ptrs
             .into_iter()
             .filter(|(o, _)| names.contains(o))
@@ -546,6 +574,8 @@ pub(crate) mod testserver {
         Ips(Vec<IpAddr>),
         /// PTR names, for reverse questions.
         Names(Vec<String>),
+        /// TXT records, one string each.
+        Texts(Vec<String>),
         NxDomain,
         ServFail,
         /// Say nothing.
@@ -562,8 +592,37 @@ pub(crate) mod testserver {
             Reply::Silent => return None,
             Reply::NxDomain => 3,
             Reply::ServFail => 2,
-            Reply::Ips(_) | Reply::Names(_) => 0,
+            Reply::Ips(_) | Reply::Names(_) | Reply::Texts(_) => 0,
         };
+        if let Reply::Texts(texts) = reply {
+            let texts: Vec<&String> = if qtype == TYPE_TXT {
+                texts.iter().collect()
+            } else {
+                Vec::new()
+            };
+            let mut m = Vec::new();
+            m.extend_from_slice(&query[0..2]);
+            m.extend_from_slice(&[0x81, 0x80]);
+            m.extend_from_slice(&[0, 1]);
+            m.extend_from_slice(&(texts.len() as u16).to_be_bytes());
+            m.extend_from_slice(&[0, 0, 0, 0]);
+            m.extend_from_slice(&query[12..next + 4]);
+            for t in texts {
+                // Split as a server does past 255 bytes.
+                let mut data = Vec::new();
+                for chunk in t.as_bytes().chunks(255) {
+                    data.push(chunk.len() as u8);
+                    data.extend_from_slice(chunk);
+                }
+                m.extend_from_slice(&[0xc0, 12]);
+                m.extend_from_slice(&TYPE_TXT.to_be_bytes());
+                m.extend_from_slice(&CLASS_IN.to_be_bytes());
+                m.extend_from_slice(&5u32.to_be_bytes());
+                m.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                m.extend_from_slice(&data);
+            }
+            return Some(m);
+        }
         if let Reply::Names(names) = reply {
             let names: Vec<&String> = if qtype == TYPE_PTR {
                 names.iter().collect()
@@ -880,5 +939,39 @@ mod tests {
         // The system resolver answers for loopback from /etc/hosts or not at all; either way
         // it answers without panicking.
         let _ = Resolver::System.reverse("127.0.0.1".parse().unwrap());
+    }
+
+    #[test]
+    fn txt_records_of_one_server() {
+        let long = "x".repeat(300);
+        let l = long.clone();
+        let server = spawn(move |name| match name {
+            "_acme-challenge.a.test" => Reply::Texts(vec!["one".into(), l.clone()]),
+            "_acme-challenge.none.test" => Reply::NxDomain,
+            "_acme-challenge.ip.test" => Reply::Ips(vec!["192.0.2.1".parse().unwrap()]),
+            _ => Reply::ServFail,
+        });
+        let t = Duration::from_millis(500);
+        // A value longer than one string comes back whole.
+        assert_eq!(
+            txt_at(server, t, "_acme-challenge.A.test.").unwrap(),
+            ["one".to_string(), long]
+        );
+        assert!(
+            txt_at(server, t, "_acme-challenge.none.test")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            txt_at(server, t, "_acme-challenge.ip.test")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            txt_at(server, t, "_acme-challenge.fail.test")
+                .unwrap_err()
+                .contains("SERVFAIL")
+        );
+        assert!(txt_at(server, t, "bad name").is_err());
     }
 }

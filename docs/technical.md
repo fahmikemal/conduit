@@ -129,8 +129,12 @@ scope.
   up to 6 hours (Let's Encrypt allows 5 failed validations per host per hour).
 - Requests to the CA go through the same Pingora HTTP connector and OpenSSL as the proxy. The
   `instant-acme` library is used only for the protocol, so there is no second TLS stack.
-- Limits: wildcards need DNS-01, which is not supported yet, so use certificate files for them.
-  Port 80 (`listen.http`) must be reachable by the CA.
+- DNS-01 (`tls.acme.dns`, Cloudflare): the TXT records are created through the provider's
+  API, conduit waits until every name server of the zone answers them (asking each one
+  directly), then tells the CA to look, and deletes the records however the order ends.
+  Wildcard hosts are validated this way, and so can hosts the CA cannot reach over HTTP.
+- Limits: HTTP-01 needs port 80 (`listen.http`) reachable by the CA. DNS-01 knows one
+  provider, Cloudflare.
 
 **Built-in CrowdSec** (the `crowdsec:` section and the `crowdsec` plugin per site), no separate
 bouncer
@@ -1117,7 +1121,7 @@ are implemented: see the [management guide](management.md), its
   Safari and a screen-reader pass for the console, request buffering (not in
   Pingora 0.9.1; upstream has it unreleased as `early_body_buffer`).
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,
-  CrowdSec captcha, DNS-01. CrowdSec and AppSec are not developed
+  CrowdSec captcha, DNS providers besides Cloudflare. CrowdSec and AppSec are not developed
   further; what exists stays, and is optional during migration. Distribution packages
   (`.deb` and runnable containers) remain separate from the current source and documentation validation.
 - **Optional:** an HTTP/1→HTTP/1 fast path in the Pingora fork, in case parity with nginx is ever

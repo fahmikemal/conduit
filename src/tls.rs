@@ -184,7 +184,13 @@ impl CertStore {
         let mut missing = Vec::new();
         for h in hosts {
             if ck.dns_names.iter().any(|n| n == h) {
-                self.overrides.insert(h.clone(), ck.clone());
+                // A wildcard name (DNS-01) is kept under its parent, as `add_override` does.
+                match h.strip_prefix("*.") {
+                    Some(parent) => self
+                        .wildcard_overrides
+                        .insert(parent.to_owned(), ck.clone()),
+                    None => self.overrides.insert(h.clone(), ck.clone()),
+                };
             } else {
                 missing.push(h.clone());
             }
