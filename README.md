@@ -13,9 +13,11 @@ The design follows Pingora's own model (`ProxyHttp` hooks, load balancer, backgr
 rather than imitating nginx.
 
 > **Status:** pre-1.0, used in production since November 2026.
-> The current source passes 231 unit, 45 end-to-end and 32 management integration tests
-> (plus the ignored ACME, CrowdSec, slowloris and H2 soak runs), and its release passed the
-> seven-minute soak, 18 of 18 checks ([record](docs/audit/SOAK_LOCAL_20261127.md)). The last
+> The current source passes 247 unit, 47 end-to-end and 32 management integration tests
+> (plus the ignored ACME runs against Pebble, for HTTP-01 and DNS-01 through Cloudflare,
+> RFC 2136 to BIND and a command, and the CrowdSec, slowloris and H2 soak runs). The
+> 27 November release passed the seven-minute soak, 18 of 18 checks
+> ([record](docs/audit/SOAK_LOCAL_20261127.md)). The last
 > 24-hour soak is for the 15 November release; fuzzing and parity results apply to their
 > documented builds. Expect configuration changes before 1.0.
 
@@ -212,7 +214,9 @@ suite on every push to `main` and on pull requests (`.github/workflows/rust.yml`
 console's build, browser flows and visual comparison (`.github/workflows/console.yml`).
 
 `mise run test` runs the default suite. ACME, CrowdSec, slowloris and the 120-second H2 soak
-are ignored by default and must be selected explicitly. For a native Cargo checkout, prepare
+are ignored by default and must be selected explicitly; `mise run test-acme` runs the ACME
+ones (they need Docker, and one at a time: they share Pebble's ports). Every conduit a test
+starts dies with the test process, so an interrupted run leaves none behind on its ports. For a native Cargo checkout, prepare
 the vendor patch first, including after resetting the submodule:
 
 ```sh

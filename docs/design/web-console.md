@@ -311,9 +311,14 @@ tests in `console/tests/` and its steps in `console/e2e/`):
 - **Forms.** Plugin forms (`console/src/components/fields/PluginsEditor.svelte`) for every
   plugin, presets for common rate limits, match conditions, `real_ip`, mTLS, files and
   backends; an upstream is edited where its configuration lives (a named pool or a site's
-  inline one).
+  inline one). Adding a site asks what Nginx Proxy Manager asks (host names, then the
+  backend's scheme, host and port, `console/src/components/fields/ForwardRows.svelte`), with
+  balancing, health check, retries and protocol folded in the same field; group headings are
+  whole clickable rows with a count of the fields set; the HTTPS group has the ACME
+  validation choice (`acme_challenge`).
 - **Overview.** Traffic tiles with a trend line per figure; health of many backends as one
-  proportional bar; traffic per site.
+  proportional bar; traffic per site (`SiteTraffic.svelte`, replacing the route map): each
+  site's last hour, busiest first, and the requests no site matched as one line under it.
 - **Security** is four tabs. *Access*: active CrowdSec decisions, ban and unban (sent to the
   Local API as an alert), the allowlist file. *Threats*: `block_exploits` detections by
   category and the latest events, as a table or as cards. *Rate limiting*: every
@@ -333,6 +338,11 @@ Rust 231 unit, 45 end-to-end and 32 management tests. Visual baselines were not 
 for the new screens. `.github/workflows/console.yml` ran in CI for the first time and passed
 (flows and screens in Chrome and Firefox, the visual set written as the CI baselines), once its
 audit fixture was keyed by the page size the screen now asks for.
+
+Verification on 1 December: `bun test` 75, `svelte-check` with no warnings, and
+`scripts/console-check.sh` passes in full (flows and screens in Chromium and Firefox, the 88
+visual baselines refreshed after the Overview, form and Security changes and compared);
+Rust 247 unit, 47 end-to-end and 32 management tests.
 
 ## Decisions to make before 5a
 

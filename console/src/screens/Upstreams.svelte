@@ -38,7 +38,7 @@
     void filter;
     page = 1;
   });
-  // Links from older pages and the route map used #<pool>; they open the same sheet.
+  // Links from older pages used #<pool>; they open the same sheet.
   $effect(() => {
     if (!location.hash || route.query.get("p")) return;
     const name = decodeURIComponent(location.hash.slice(1));

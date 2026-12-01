@@ -536,11 +536,13 @@ mutation checks and, where it applies, interop and gateway evidence.
 | 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
-On 27 November the source passed 231 unit tests (2 measurements ignored), 45 end-to-end
+On 1 December the source passed 247 unit tests (2 measurements ignored), 47 end-to-end
 tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
-integration tests; clippy `-D warnings` and rustfmt clean. The console passes `bun test`
-(69), `svelte-check` with no warnings, its browser flows and the screen captures (axe-core,
-CSP, overflow). The 24-hour soak host was retired on 23 November; releases now pass the
+integration tests; clippy `-D warnings` and rustfmt clean. The four ACME runs against Pebble
+pass: HTTP-01 with renewal under load, and DNS-01 through a Cloudflare-shaped API, through
+RFC 2136 to BIND 9.20 with a TSIG key, and through a command. The console passes `bun test`
+(75), `svelte-check` with no warnings, its browser flows and the screen captures (axe-core,
+CSP, overflow) in Chromium and Firefox, and the visual comparison. The 24-hour soak host was retired on 23 November; releases now pass the
 seven-minute run of the same harness locally ([`scripts/soak/local.sh`](../scripts/soak/local.sh)).
 
 ## Current local validation
