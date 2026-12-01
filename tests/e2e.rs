@@ -25,6 +25,28 @@ use openssl::x509::extension::{
 };
 use openssl::x509::{X509, X509Builder, X509NameBuilder};
 
+/// A conduit a test starts ends with the test process, even when that is killed (an
+/// interrupted run, a cancelled CI job) and no `Drop` runs. One left behind keeps its ports,
+/// and a later run that picks the same port range talks to it: the "flaky" failures where a
+/// test's own conduit was running but not listening, its port answered by an orphan.
+trait DieWithTests {
+    fn die_with_tests(&mut self) -> &mut Self;
+}
+
+impl DieWithTests for Command {
+    fn die_with_tests(&mut self) -> &mut Self {
+        // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(self, || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
 /// A port for conduit to listen on. Not from `bind(0)`: that port is released before conduit
 /// binds it, sits in the kernel's ephemeral range (32768 and up) where the client sockets of
 /// all tests running in parallel take their source ports, and `bind(0)` in another test can
@@ -295,6 +317,51 @@ struct Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        // On a failure, say whether conduit was still running (a timing flake) or had exited
+        // (a crash, or a listener it could not bind), with the tail of its logs: on CI the
+        // test directory is gone with the runner.
+        if thread::panicking() {
+            let state = match self.child.try_wait() {
+                Ok(None) => "still running".to_string(),
+                Ok(Some(status)) => format!("exited: {status}"),
+                Err(e) => format!("unknown: {e}"),
+            };
+            eprintln!(
+                "conduit {} in {}: {state}",
+                self.child.id(),
+                self.dir.display()
+            );
+            if let Ok(out) = Command::new("ss").args(["-ltnpH"]).output() {
+                let pid = format!("pid={},", self.child.id());
+                let mine: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|l| l.contains(&pid))
+                    .map(|l| l.split_whitespace().nth(3).unwrap_or("").to_string())
+                    .collect();
+                eprintln!("listening on: {mine:?}");
+                // Who else holds the ports this configuration listens on.
+                let cfg =
+                    std::fs::read_to_string(self.dir.join("conduit.yaml")).unwrap_or_default();
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let local = line.split_whitespace().nth(3).unwrap_or("");
+                    let Some(port) = local.rsplit(':').next() else {
+                        continue;
+                    };
+                    if cfg.contains(&format!(":{port}\"")) && !line.contains(&pid) {
+                        eprintln!("other listener on a configured port: {line}");
+                    }
+                }
+            }
+            for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "log") {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let lines: Vec<&str> = text.lines().collect();
+                    let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+                    eprintln!("--- {} (last 20 lines)\n{tail}", path.display());
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         if !thread::panicking() {
@@ -312,6 +379,7 @@ fn test_dir(name: &str) -> PathBuf {
 fn spawn(cfg_path: &Path, extra: &[&str], stderr: &str) -> Child {
     let stderr = std::fs::File::create(cfg_path.with_file_name(stderr)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["run", "-c"])
         .arg(cfg_path)
         .args(extra)
@@ -4711,7 +4779,9 @@ sites:
     )
     .unwrap();
     let stderr = std::fs::File::create(dir.join("conduit.log")).unwrap();
+    // The limit is set by a shell that then becomes conduit (exec keeps the death signal).
     let child = Command::new("sh")
+        .die_with_tests()
         .arg("-c")
         .arg(format!(
             "ulimit -n 128 && exec '{}' run -c '{}'",
@@ -5404,6 +5474,7 @@ sites:
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_conduit"));
     command
+        .die_with_tests()
         .args(["run", "-c"])
         .arg(&cfg)
         .stderr(std::fs::File::create(dir.join("stderr")).unwrap());
@@ -5618,6 +5689,7 @@ sites: [{{ id: app, hosts: [app.test], upstream: "http://127.0.0.1:{upstream}" }
     wait_for_port(admin);
     std::fs::write(&cfg, format!("{valid}\n{bad_section}\n")).unwrap();
     let check = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["check", "-c"])
         .arg(&cfg)
         .output()
@@ -5791,6 +5863,7 @@ sites:
     // Without an override, the valid wildcard SAN must not produce a false warning.
     std::fs::write(&cfg, text.replace("cert: chosen }", "force_https: true }")).unwrap();
     let check = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["check", "-c"])
         .arg(&cfg)
         .output()
@@ -6016,6 +6089,7 @@ fn admin_client_ca_is_checked() {
         )
         .unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["check", "-c"])
             .arg(&cfg_path)
             .output()
@@ -6371,6 +6445,7 @@ fn proxy_protocol_settings_are_checked() {
         )
         .unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["check", "-c"])
             .arg(&cfg)
             .output()
@@ -7233,7 +7308,7 @@ sites:
         let (t, n) = closed_after(sent);
         assert!(
             t >= Duration::from_millis(900) && t < Duration::from_secs(3),
-            "{t:?}"
+            "{t:?} on port {port}, {n} bytes"
         );
         assert_eq!(n, 0);
     }
@@ -7859,6 +7934,7 @@ sites:
     let check = |text: &str| {
         std::fs::write(&cfg, text).unwrap();
         Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["check", "-c"])
             .arg(&cfg)
             .output()

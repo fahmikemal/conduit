@@ -18,6 +18,28 @@ use conduit::management::store::{self, Actor, NewOperation, OpState, OpUpdate, S
 const ADMIN_PW: &str = "admin password 1";
 const VIEWER_PW: &str = "viewer password 1";
 
+/// A conduit a test starts ends with the test process, even when that is killed (an
+/// interrupted run, a cancelled CI job) and no `Drop` runs. One left behind keeps its ports,
+/// and a later run that picks the same port range talks to it: the "flaky" failures where a
+/// test's own conduit was running but not listening, its port answered by an orphan.
+trait DieWithTests {
+    fn die_with_tests(&mut self) -> &mut Self;
+}
+
+impl DieWithTests for Command {
+    fn die_with_tests(&mut self) -> &mut Self {
+        // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(self, || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     // Away from tests/e2e.rs's range (10000 + pid%20*1000, 1000 wide).
@@ -127,6 +149,7 @@ sites:
     fn start(&mut self) {
         let stderr = std::fs::File::create(self.dir.join("stderr.log")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["run", "-c"])
             .arg(&self.cfg)
             .stdout(Stdio::null())
@@ -152,6 +175,7 @@ sites:
 
     fn manage(&self, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["manage", "-c"])
             .arg(&self.cfg)
             .args(args)
@@ -424,6 +448,7 @@ fn headless_conduit_is_unchanged() {
     std::fs::write(&env.cfg, text).unwrap();
     let mut env = env;
     let child = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["run", "-c"])
         .arg(&env.cfg)
         .stdout(Stdio::null())
@@ -455,6 +480,7 @@ fn check_refuses_unencrypted_remote_management() {
     );
     std::fs::write(&env.cfg, &open).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["check", "-c"])
         .arg(&env.cfg)
         .output()
@@ -470,6 +496,7 @@ fn check_refuses_unencrypted_remote_management() {
     );
     std::fs::write(&env.cfg, allowed).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["check", "-c"])
         .arg(&env.cfg)
         .output()
@@ -1180,6 +1207,7 @@ fn storage_outage_keeps_the_proxy_serving() {
     let stderr = std::fs::File::create(env.dir.join("stderr.log")).unwrap();
     env.child = Some(
         Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["run", "-c"])
             .arg(&env.cfg)
             .stdout(Stdio::null())
@@ -1256,6 +1284,7 @@ fn admin_tls_uses_secure_host_cookie() {
     let stderr = std::fs::File::create(env.dir.join("stderr.log")).unwrap();
     env.child = Some(
         Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["run", "-c"])
             .arg(&env.cfg)
             .stdout(Stdio::null())
@@ -1418,6 +1447,7 @@ fn graceful_upgrade_keeps_sessions_and_revisions() {
     let mut old = env.child.take().unwrap();
     let stderr = std::fs::File::create(env.dir.join("new.log")).unwrap();
     let new = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .die_with_tests()
         .args(["run", "--upgrade", "-c"])
         .arg(&env.cfg)
         .stdout(Stdio::null())
@@ -1475,6 +1505,7 @@ fn crash_at_each_transition_recovers() {
         let stderr = std::fs::File::create(env.dir.join("stderr.log")).unwrap();
         env.child = Some(
             Command::new(env!("CARGO_BIN_EXE_conduit"))
+                .die_with_tests()
                 .args(["run", "-c"])
                 .arg(&env.cfg)
                 .env("CONDUIT_FAILPOINT", point)
@@ -2318,6 +2349,7 @@ fn password_sign_in_can_be_turned_off_or_limited_to_loopback() {
     let check = |text: String| {
         std::fs::write(&env.cfg, text).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+            .die_with_tests()
             .args(["check", "-c"])
             .arg(&env.cfg)
             .output()
