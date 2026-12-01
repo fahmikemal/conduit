@@ -6512,6 +6512,107 @@ sites:
     drop(hold);
 }
 
+/// An HTTP/2 client may end a request body with an empty DATA frame carrying END_STREAM after
+/// the last bytes (browsers do for fetch bodies). It only ends the body: with a Content-Length
+/// it was a WARN line per request ("Upstream body is already finished", about 560 an hour in
+/// production), and on a chunked body it wrote the last chunk twice, so the upstream saw a
+/// stray "0\r\n\r\n" and its connection could not be reused.
+#[test]
+fn h2_empty_end_of_body_is_not_a_warning() {
+    let dir = test_dir("h2-empty-end");
+    let (up, accepted) = echo_upstream();
+    let http_port = free_port();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server:
+  threads: 1
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+  h2c: true
+sites:
+  - id: a
+    hosts: [a.test]
+    upstream: http://127.0.0.1:{up}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let child = spawn(&cfg, &[], "stderr.log");
+    let _p = Proxy {
+        child,
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let answers = rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+            .await
+            .unwrap();
+        let (h2, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut answers = Vec::new();
+        // With a length, then without one (chunked to the upstream), alternating, so each
+        // request after the first reuses the upstream connection of the one before.
+        for i in 0..4 {
+            let mut h2 = h2.clone().ready().await.unwrap();
+            let mut req = http::Request::builder()
+                .method("POST")
+                .uri(format!("http://a.test:{http_port}/post{i}"));
+            if i % 2 == 0 {
+                req = req.header("content-length", "5");
+            }
+            let req = req.body(()).unwrap();
+            let (resp, mut send) = h2.send_request(req, false).unwrap();
+            send.send_data(bytes::Bytes::from_static(b"hello"), false)
+                .unwrap();
+            // Let the body reach the upstream on its own before the empty end.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send.send_data(bytes::Bytes::new(), true).unwrap();
+            let resp = resp.await.unwrap();
+            let (parts, mut body) = resp.into_parts();
+            let mut data = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                let _ = body.flow_control().release_capacity(chunk.len());
+                data.extend_from_slice(&chunk);
+            }
+            answers.push((
+                parts.status.as_u16(),
+                String::from_utf8_lossy(&data).into_owned(),
+            ));
+            // Time for the upstream connection to return to the pool.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        answers
+    });
+    for (i, (status, body)) in answers.iter().enumerate() {
+        assert_eq!(*status, 200, "{body}");
+        assert!(
+            body.starts_with(&format!("post /post{i} http/1.1")),
+            "{body}"
+        );
+        assert!(body.ends_with("hello"), "{body}");
+    }
+    let log = std::fs::read_to_string(dir.join("stderr.log")).unwrap();
+    assert!(!log.contains("already finished"), "{log}");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the upstream connection was not reused"
+    );
+}
+
 /// An HTTPS backend that requires a client certificate from `client_ca` and answers every
 /// request with the common name of the certificate it was shown (`cn=<name>`).
 fn mtls_backend(cert: &(X509, PKey<Private>), client_ca: &X509) -> u16 {

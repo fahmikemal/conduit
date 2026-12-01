@@ -14,6 +14,11 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   for the bare address. Also in the console's Unknown hosts settings.
 
 ### Fixed
+- An HTTP/2 request body that ends with an empty frame (browsers send one after a `fetch`
+  body) no longer logs `WARN Upstream body is already finished` (about 560 lines an hour in
+  production, one per such POST), and on a chunked upstream body no longer writes the last
+  chunk twice, which cost the upstream connection its reuse. A client that fails the HTTP/2
+  handshake (closes before its preface) is logged at debug, not as an ERROR.
 - A client that hangs up while conduit writes a local answer (a block page, a redirect, a
   file) is logged as its own doing: 499, or the status already sent, instead of a 500 and
   an ERROR line in the journal. Seen in production with banned scanners that reset the

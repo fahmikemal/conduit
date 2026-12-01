@@ -1,0 +1,122 @@
+diff --git a/pingora-core/src/apps/mod.rs b/pingora-core/src/apps/mod.rs
+index 0f7878f..f060b14 100644
+--- a/pingora-core/src/apps/mod.rs
++++ b/pingora-core/src/apps/mod.rs
+@@ -19,7 +19,7 @@ pub mod http_app;
+ use crate::server::ShutdownWatch;
+ use async_trait::async_trait;
+ use bytes::BytesMut;
+-use log::{debug, error};
++use log::debug;
+ use std::any::Any;
+ use std::sync::Arc;
+ use std::time::Duration;
+@@ -316,7 +316,9 @@ where
+             let h2_options = self.h2_options();
+             let h2_conn = match server::handshake(stream, h2_options).await {
+                 Err(e) => {
+-                    error!("H2 handshake error {e}");
++                    // The client's doing (closed before its preface, a protocol error), like a
++                    // failed TLS handshake: not an error of this server.
++                    debug!("H2 handshake error {e}");
+                     return None;
+                 }
+                 Ok(c) => c,
+diff --git a/pingora-proxy/src/proxy_h1.rs b/pingora-proxy/src/proxy_h1.rs
+index 2f884bc..75ca6d1 100644
+--- a/pingora-proxy/src/proxy_h1.rs
++++ b/pingora-proxy/src/proxy_h1.rs
+@@ -1092,7 +1092,11 @@ pub(crate) async fn send_body_to1(
+                 // marking the upgraded request tunnel done.
+                 body_done = end;
+                 send_done = !client_session.was_upgraded();
+-                if let Some(d) = data {
++                // An empty end (an HTTP/2 client's last DATA frame with END_STREAM and no
++                // bytes) only ends the body, which finish_body() does below. Writing it would
++                // be a WARN when a Content-Length is already met, and an early last chunk on a
++                // chunked body.
++                if let Some(d) = data.filter(|d| !d.is_empty()) {
+                     let m = client_session.write_body(&d).await;
+                     match m {
+                         Ok(m) => match m {
+@@ -1113,7 +1117,7 @@ pub(crate) async fn send_body_to1(
+                 client_session.maybe_upgrade_body_writer();
+ 
+                 body_done = end;
+-                if let Some(d) = data {
++                if let Some(d) = data.filter(|d| !d.is_empty()) {
+                     let m = client_session.write_body(&d).await;
+                     match m {
+                         Ok(m) => {
+@@ -1340,4 +1344,71 @@ mod tests {
+         .await
+         .unwrap());
+     }
++
++    #[tokio::test]
++    async fn send_body_to1_empty_end_only_ends_the_body() {
++        use tokio::io::AsyncReadExt;
++
++        // A chunked body: the empty end must not be written as a chunk of its own, which
++        // would be a second last chunk after finish_body() writes the real one.
++        let (client_io, mut upstream_io) = tokio::io::duplex(4096);
++        let mut client_session =
++            HttpSessionV1::new(Box::new(client_io) as pingora_core::protocols::Stream);
++        let mut req = RequestHeader::build("POST", b"/", None).unwrap();
++        req.insert_header(http::header::HOST, "example.com")
++            .unwrap();
++        req.insert_header(http::header::TRANSFER_ENCODING, "chunked")
++            .unwrap();
++        client_session
++            .write_request_header(Box::new(req))
++            .await
++            .unwrap();
++        assert!(!send_body_to1(
++            &mut client_session,
++            Some(HttpTask::Body(Some(Bytes::from_static(b"hello")), false)),
++        )
++        .await
++        .unwrap());
++        assert!(send_body_to1(
++            &mut client_session,
++            Some(HttpTask::Body(Some(Bytes::new()), true)),
++        )
++        .await
++        .unwrap());
++        drop(client_session);
++        let mut wire = Vec::new();
++        upstream_io.read_to_end(&mut wire).await.unwrap();
++        let wire = String::from_utf8(wire).unwrap();
++        assert!(wire.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{wire:?}");
++
++        // A Content-Length body already complete: the empty end finishes it.
++        let (client_io, mut upstream_io) = tokio::io::duplex(4096);
++        let mut client_session =
++            HttpSessionV1::new(Box::new(client_io) as pingora_core::protocols::Stream);
++        let mut req = RequestHeader::build("POST", b"/", None).unwrap();
++        req.insert_header(http::header::HOST, "example.com")
++            .unwrap();
++        req.insert_header(http::header::CONTENT_LENGTH, "5")
++            .unwrap();
++        client_session
++            .write_request_header(Box::new(req))
++            .await
++            .unwrap();
++        assert!(!send_body_to1(
++            &mut client_session,
++            Some(HttpTask::Body(Some(Bytes::from_static(b"hello")), false)),
++        )
++        .await
++        .unwrap());
++        assert!(send_body_to1(
++            &mut client_session,
++            Some(HttpTask::Body(Some(Bytes::new()), true)),
++        )
++        .await
++        .unwrap());
++        drop(client_session);
++        let mut wire = Vec::new();
++        upstream_io.read_to_end(&mut wire).await.unwrap();
++        assert!(wire.ends_with(b"\r\n\r\nhello"), "{:?}", String::from_utf8_lossy(&wire));
++    }
+ }

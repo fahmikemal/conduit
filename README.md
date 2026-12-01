@@ -234,13 +234,14 @@ in [`vendor/pingora`](vendor/README.md) (branch `conduit`, one commit per patch)
 through `[patch.crates-io]`. Together with conduit-side work, the patches cut CPU per HTTP/1.1
 request by about a quarter. One bounds the time for a whole request header (slowloris), one
 makes the `Server` header of Pingora's own error responses configurable, and one backports an
-unreleased upstream fix that ends brotli streams properly. Six more are checked-in patch files
+unreleased upstream fix that ends brotli streams properly. Seven more are checked-in patch files
 that `scripts/prepare-vendor.sh` applies over the pinned submodule: the HTTP/2 pool fix
 ([`pingora-h2-reuse.patch`](vendor/pingora-h2-reuse.patch), no duplicate pool entries holding
 idle sockets), the PROXY protocol callback on plaintext listeners, a flush after every
 compressed chunk (so Server-Sent Events are not held back), a separate HTTP/1 header timeout
-(`server.client_header_timeout`), an HTTP/1 upgrade body-end race fix, and a kernel socket
-check when reusing pooled idle connections across workers. A modified submodule after
+(`server.client_header_timeout`), an HTTP/1 upgrade body-end race fix, a kernel socket
+check when reusing pooled idle connections across workers, and an HTTP/2 client's empty end
+of a request body that only ends the upstream body. A modified submodule after
 preparation is expected. Each patch, its measured effect, and how each one stands against
 upstream are listed in [`vendor/README.md`](vendor/README.md).
 

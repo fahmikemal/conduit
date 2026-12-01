@@ -28,11 +28,11 @@ the earlier fork patches; the new H2 change and its validation are documented se
 - The `Dockerfile` copies `vendor/` into the release build. `.dockerignore` drops `.git` and
   `target` inside it.
 - `.graphifyignore` excludes `vendor/pingora/` from the graph. This file stays in.
-- Besides the fork commits, `scripts/prepare-vendor.sh` applies six checked-in patches over
+- Besides the fork commits, `scripts/prepare-vendor.sh` applies seven checked-in patches over
   the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below),
   `pingora-pre-handshake-plaintext.patch`, `pingora-compression-flush.patch`,
-  `pingora-h1-header-timeout.patch`, `pingora-h1-upgrade-body-race.patch` and
-  `pingora-idle-reuse-kernel-check.patch` (below).
+  `pingora-h1-header-timeout.patch`, `pingora-h1-upgrade-body-race.patch`,
+  `pingora-idle-reuse-kernel-check.patch` and `pingora-h1-empty-body-end.patch` (below).
 
 ## Patches
 
@@ -176,6 +176,27 @@ are buffered) so closed or chatty idle sockets are rejected across runtimes. Tes
 `test_reused_stream_detects_peer_close_across_runtimes` and
 `test_reused_stream_detects_unexpected_data_and_allows_live_across_runtimes` in `pingora-core`,
 conduit's e2e `upstream_flapping`.
+
+### `pingora-h1-empty-body-end.patch`
+
+An HTTP/2 client may end a request body with an empty DATA frame that carries END_STREAM after
+the last bytes (browsers do for `fetch` bodies). Pingora hands it to the HTTP/1 upstream as
+`HttpTask::Body(Some(b""), true)`, and `send_body_to1` wrote it before finishing the body:
+
+- with a Content-Length already met, `write_body` returned `None` and logged
+  `WARN Upstream body is already finished. Nothing to write`, one line per such request
+  (about 560 an hour on the production gateway, nearly one per HTTP/2 POST or PATCH);
+- on a chunked body, the empty write is itself a last chunk (`0\r\n\r\n`), and
+  `finish_body()` then wrote a second one. The upstream saw stray bytes after the request, so
+  its connection was not reused (the idle reuse check above discards it; without that check
+  the next request on it would have read a stray answer).
+
+An empty body task now only ends the body (for `UpgradedBody` too). The same patch logs a
+failed HTTP/2 handshake with a client (closed before its preface, a protocol error) at debug
+instead of ERROR: it is the client's doing, like a failed TLS handshake. Tests:
+`send_body_to1_empty_end_only_ends_the_body` in `pingora-proxy` (fails without the patch: two
+last chunks), conduit's e2e `h2_empty_end_of_body_is_not_a_warning` (fails without it: the
+WARN, and a second upstream connection after the chunked request).
 
 ### Known gap: the CA is not in `HttpPeer`'s reuse key
 

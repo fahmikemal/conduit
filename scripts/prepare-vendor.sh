@@ -10,7 +10,10 @@
 # - pingora-h1-upgrade-body-race.patch: keeps upgraded HTTP/1.1 tunnels open when a pre-upgrade
 #   body-end task reaches send_body_to1 after upstream 101 Switching Protocols;
 # - pingora-idle-reuse-kernel-check.patch: peeks idle Unix sockets directly so peer close or
-#   unexpected data is detected even before the owning worker runtime polls its epoll reactor.
+#   unexpected data is detected even before the owning worker runtime polls its epoll reactor;
+# - pingora-h1-empty-body-end.patch: an HTTP/2 client's empty end of a request body only ends
+#   the HTTP/1 upstream body (no WARN, no second last chunk); a failed client H2 handshake is
+#   logged at debug.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,7 +24,8 @@ if [ ! -f "$tree/pingora-core/src/connectors/http/v2.rs" ]; then
 fi
 for p in vendor/pingora-h2-reuse.patch vendor/pingora-pre-handshake-plaintext.patch \
   vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch \
-  vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch; do
+  vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch \
+  vendor/pingora-h1-empty-body-end.patch; do
   if patch --batch --forward --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then
     patch --batch --forward -p1 -d "$tree" < "$p"
   elif patch --batch --reverse --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then

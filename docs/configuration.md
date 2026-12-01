@@ -787,8 +787,8 @@ effect on reload; incompatible pooled connections are isolated. `/status` expose
 backend's configured `http_version` (`auto` reports the policy, not the negotiated result).
 
 gRPC request/response streaming and response trailers pass through HTTP/2. Clients must
-also connect to conduit using HTTP/2 over TLS for native gRPC; cleartext HTTP/2 on the
-client-facing listener is not implemented. Ordinary HTTP/1 clients can still use HTTP/2
+also connect to conduit using HTTP/2 for native gRPC: over TLS, or in cleartext with prior
+knowledge when [`listen.h2c`](#listen) is on. Ordinary HTTP/1 clients can still use HTTP/2
 backends for regular HTTP requests.
 
 HTTP/1 upgrades such as WebSocket require an HTTP/1 upstream connection. `auto` chooses
