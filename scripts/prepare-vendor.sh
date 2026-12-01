@@ -22,13 +22,49 @@ if [ ! -f "$tree/pingora-core/src/connectors/http/v2.rs" ]; then
   echo 'Pingora source missing; run git submodule update --init --recursive.' >&2
   exit 1
 fi
-for p in vendor/pingora-h2-reuse.patch vendor/pingora-pre-handshake-plaintext.patch \
-  vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch \
-  vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch \
-  vendor/pingora-h1-empty-body-end.patch; do
+patches=(
+  vendor/pingora-h2-reuse.patch vendor/pingora-pre-handshake-plaintext.patch
+  vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch
+  vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch
+  vendor/pingora-h1-empty-body-end.patch
+)
+
+# Whether the whole series is already applied: undone last patch first, on a copy of the
+# files it touches, it gives back the submodule's own files exactly. Applied patches cannot
+# be checked one at a time: once a later patch changes lines an earlier one uses as context
+# (pingora-h1-empty-body-end over pingora-h1-upgrade-body-race), the earlier one no longer
+# reverses on its own.
+series_applied() (
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  files=$(sed -n 's|^+++ b/||p' "${patches[@]}" | sort -u)
+  for f in $files; do
+    [ -f "$tree/$f" ] || exit 1
+    mkdir -p "$tmp/$(dirname "$f")"
+    cp "$tree/$f" "$tmp/$f"
+  done
+  for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+    patch --batch --reverse --silent --no-backup-if-mismatch -p1 -d "$tmp" \
+      < "${patches[$i]}" >/dev/null 2>&1 || exit 1
+  done
+  for f in $files; do
+    if git -C "$tree" cat-file -e "HEAD:$f" 2>/dev/null; then
+      git -C "$tree" show "HEAD:$f" | cmp -s - "$tmp/$f" || exit 1
+    elif [ -s "$tmp/$f" ]; then
+      exit 1
+    fi
+  done
+)
+
+if series_applied; then
+  exit 0 # Already prepared.
+fi
+for p in "${patches[@]}"; do
   if patch --batch --forward --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then
     patch --batch --forward -p1 -d "$tree" < "$p"
-  elif patch --batch --reverse --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then
+  # --force, not --batch: --batch takes a patch that looks reversed as reversed and would call
+  # a patch applied to only some of its files "already applied".
+  elif patch --force --reverse --dry-run -p1 -d "$tree" < "$p" >/dev/null 2>&1; then
     : # Already applied.
   else
     echo "Pingora patch $p does not match this source; inspect it." >&2
