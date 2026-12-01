@@ -8,11 +8,12 @@ and the validation records in [docs/audit/](docs/audit/README.md).
 ## Unreleased
 
 ### Added
-- ACME DNS-01 through Cloudflare (`tls.acme.dns`): wildcard certificates, and certificates
-  for hosts the CA cannot reach over HTTP (`acme_challenge: dns`), with no `listen.http`
-  needed. The TXT records are checked on every name server of the zone before the CA looks,
-  and deleted when the order ends. The token is read from a file. Tested end to end against
-  Pebble (a wildcard certificate in about a second).
+- ACME DNS-01 (`tls.acme.dns`): wildcard certificates, and certificates for hosts the CA
+  cannot reach over HTTP (`acme_challenge: dns`), with no `listen.http` needed. Providers:
+  `cloudflare` (API token from a file), `rfc2136` (DNS UPDATE to the zone's primary, signed
+  with TSIG; tested against BIND) and `exec` (a command of yours, for any other provider).
+  The TXT records are checked on every server of the zone before the CA looks, and removed
+  when the order ends. Tested end to end against Pebble for all three.
 - `default_site.hosts`: the default page (or 404) only for these host names (`*.example.com`
   for subdomains); every other host no site serves gets no answer (444). A page made for
   your own names is then not shown under a domain someone else points at your address, nor

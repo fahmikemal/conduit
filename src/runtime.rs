@@ -1530,7 +1530,10 @@ sites:
         let plan = b.runtime.acme.as_ref().unwrap();
         assert_eq!(plan.sites[0].hosts, ["*.a.test", "a.test"]);
         assert_eq!(plan.sites[0].challenge, AcmeChallenge::Dns);
-        assert_eq!(plan.dns.as_ref().unwrap().token, "tok");
+        assert!(matches!(
+            &plan.dns.as_ref().unwrap().provider,
+            crate::acme_dns::Provider::Cloudflare { token, .. } if token == "tok"
+        ));
         let b = build(
             &parse(&with_dns("hosts: [a.test], acme: true")).unwrap(),
             None,

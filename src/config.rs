@@ -1533,17 +1533,38 @@ impl Default for AcmeSection {
     }
 }
 
-/// The DNS provider that publishes DNS-01 answers (`_acme-challenge` TXT records).
+/// How DNS-01 answers (`_acme-challenge` TXT records) are published.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AcmeDns {
-    /// `cloudflare`, the only one so far.
+    /// `cloudflare` (its API), `rfc2136` (DNS UPDATE to a primary server, signed with TSIG)
+    /// or `exec` (a command of yours adds and removes the record).
     pub provider: String,
-    /// File holding the API token (Cloudflare: Zone → Zone → Read and Zone → DNS → Edit).
-    pub api_token_file: String,
-    /// The provider's API base URL; for tests.
+    /// cloudflare: file holding the API token (Zone → Zone → Read and Zone → DNS → Edit).
+    #[serde(default)]
+    pub api_token_file: Option<String>,
+    /// cloudflare: the API base URL; for tests.
     #[serde(default)]
     pub api_url: Option<String>,
+    /// rfc2136: the primary server taking the updates (`ip` or `ip:port`).
+    #[serde(default)]
+    pub server: Option<String>,
+    /// rfc2136: the zone to update. Default: found by asking `server` for SOA records.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// rfc2136: TSIG key name; the updates are unsigned without one.
+    #[serde(default)]
+    pub tsig_key: Option<String>,
+    /// rfc2136: `hmac-sha256` (default), `hmac-sha384` or `hmac-sha512`.
+    #[serde(default)]
+    pub tsig_algorithm: Option<String>,
+    /// rfc2136: file holding the key's secret in base64 (as in BIND's `key` statement).
+    #[serde(default)]
+    pub tsig_secret_file: Option<String>,
+    /// exec: the command and its first arguments; conduit appends `add` or `remove`, the
+    /// record name and its value.
+    #[serde(default)]
+    pub command: Vec<String>,
     /// DNS servers (`ip` or `ip:port`) asked whether the record is visible before the CA is
     /// told to look. Default: the zone's own name servers, as the provider names them.
     #[serde(default)]

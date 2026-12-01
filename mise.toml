@@ -10,7 +10,7 @@ run = "bash scripts/prepare-vendor.sh && cargo test --all-targets"
 
 [tasks.test-acme]
 description = "ACME end to end against Pebble, Let's Encrypt's test CA: HTTP-01 and DNS-01 (needs docker)"
-run = "bash scripts/prepare-vendor.sh && cargo test --test e2e with_pebble -- --ignored --nocapture"
+run = "bash scripts/prepare-vendor.sh && cargo test --test e2e with_pebble -- --ignored --nocapture --test-threads=1"
 
 [tasks.test-crowdsec]
 description = "CrowdSec bouncer, AppSec and the access log parser against a real CrowdSec (needs docker)"

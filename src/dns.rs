@@ -18,9 +18,10 @@ use crate::config::ResolverSection;
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 const TYPE_PTR: u16 = 12;
+const TYPE_SOA: u16 = 6;
 const TYPE_TXT: u16 = 16;
 const TYPE_AAAA: u16 = 28;
-const CLASS_IN: u16 = 1;
+pub(crate) const CLASS_IN: u16 = 1;
 /// CNAME links followed within one answer.
 const MAX_CNAME: usize = 8;
 
@@ -367,7 +368,7 @@ fn udp(server: SocketAddr, timeout: Duration, q: &[u8], id: u16) -> Result<Vec<u
     }
 }
 
-fn tcp(server: SocketAddr, timeout: Duration, q: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn tcp(server: SocketAddr, timeout: Duration, q: &[u8]) -> Result<Vec<u8>, String> {
     let mut s = TcpStream::connect_timeout(&server, timeout).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
@@ -405,7 +406,7 @@ enum Parsed {
 }
 
 /// Read a (possibly compressed) name at `at`; returns it and the offset after it.
-fn read_name(msg: &[u8], mut at: usize) -> Result<(String, usize), String> {
+pub(crate) fn read_name(msg: &[u8], mut at: usize) -> Result<(String, usize), String> {
     let mut name = String::new();
     let mut end = None;
     let mut jumps = 0;
@@ -470,7 +471,18 @@ pub fn txt_at(server: SocketAddr, timeout: Duration, name: &str) -> Result<Vec<S
     }
 }
 
-fn u16_at(msg: &[u8], at: usize) -> Result<u16, String> {
+/// Whether `server` holds a zone whose apex is `name`: an SOA record for the name itself in
+/// the answer (below an apex the SOA comes in the authority section, which is not read).
+pub fn is_zone_at(server: SocketAddr, timeout: Duration, name: &str) -> Result<bool, String> {
+    let name = check_name(name)?;
+    match query(server, timeout, &name, TYPE_SOA) {
+        Answer::Names(owners) => Ok(!owners.is_empty()),
+        Answer::Addresses(_) | Answer::NxDomain => Ok(false),
+        Answer::Retry(e) => Err(e),
+    }
+}
+
+pub(crate) fn u16_at(msg: &[u8], at: usize) -> Result<u16, String> {
     msg.get(at..at + 2)
         .map(|b| u16::from_be_bytes([b[0], b[1]]))
         .ok_or_else(|| "message too short".into())
@@ -534,6 +546,7 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
                     ptrs.push((owner, read_name(msg, rdata_at)?.0));
                 }
                 (TYPE_TXT, _) if qtype == TYPE_TXT => ptrs.push((owner, txt_strings(rdata)?)),
+                (TYPE_SOA, _) if qtype == TYPE_SOA => ptrs.push((owner.clone(), owner)),
                 _ => {}
             }
         }
@@ -548,7 +561,7 @@ fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Parsed, String> 
             _ => break,
         }
     }
-    if qtype == TYPE_PTR || qtype == TYPE_TXT {
+    if qtype == TYPE_PTR || qtype == TYPE_TXT || qtype == TYPE_SOA {
         let mut out: Vec<String> = ptrs
             .into_iter()
             .filter(|(o, _)| names.contains(o))

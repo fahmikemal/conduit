@@ -1139,6 +1139,11 @@ fn docker(args: &[&str]) -> String {
 
 impl Pebble {
     fn start(dir: &Path) -> Pebble {
+        Pebble::start_with_dns(dir, "127.0.0.1:8053")
+    }
+
+    /// Pebble asking `dns` for the records it validates (challtestsrv runs either way).
+    fn start_with_dns(dir: &Path, resolver: &str) -> Pebble {
         let id = std::process::id();
         let dns = format!("conduit-test-challtestsrv-{id}");
         let ca = format!("conduit-test-pebble-{id}");
@@ -1185,7 +1190,7 @@ impl Pebble {
             "PEBBLE_WFE_NONCEREJECT=0",
             &ca_image,
             "-dnsserver",
-            "127.0.0.1:8053",
+            resolver,
         ]);
         let root = dir.join("pebble.pem");
         docker(&[
@@ -1444,6 +1449,278 @@ sites:
     assert_eq!(orders("failure"), 1.0);
     let (_, serial, _) = served(https_port, "shop.acme.test").unwrap();
     assert_eq!(serial, renewed);
+}
+
+/// BIND 9 on 127.0.0.1:10053, primary for `bind.test`, taking TXT updates below it signed
+/// with `conduit-key` (HMAC-SHA256, secret `secret`). Removed on drop.
+struct Bind(String);
+
+const BIND_SECRET: &str = "c2VjcmV0LWZvci1jb25kdWl0LXRlc3RzLTMyYnl0ZXMh";
+
+impl Bind {
+    fn start(dir: &Path) -> Bind {
+        let conf = dir.join("bind");
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(
+            conf.join("named.conf"),
+            format!(
+                r#"options {{
+  directory "/etc/bind";
+  listen-on port 10053 {{ 127.0.0.1; }};
+  listen-on-v6 {{ none; }};
+  recursion no;
+  dnssec-validation no;
+  allow-query {{ any; }};
+  pid-file none;
+}};
+key "conduit-key" {{ algorithm hmac-sha256; secret "{BIND_SECRET}"; }};
+zone "bind.test" {{
+  type primary;
+  file "/etc/bind/bind.test.zone";
+  update-policy {{ grant conduit-key zonesub TXT; }};
+}};
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("bind.test.zone"),
+            "$TTL 60\n@ IN SOA ns.bind.test. admin.bind.test. 1 60 60 600 60\n@ IN NS ns.bind.test.\nns IN A 127.0.0.1\n",
+        )
+        .unwrap();
+        // named runs as its own user and writes a journal beside the zone.
+        for p in [
+            conf.clone(),
+            conf.join("named.conf"),
+            conf.join("bind.test.zone"),
+        ] {
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+                .unwrap();
+        }
+        let name = format!("conduit-test-bind-{}", std::process::id());
+        docker(&[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "--network",
+            "host",
+            "-v",
+            &format!("{}:/etc/bind", conf.display()),
+            "docker.io/internetsystemsconsortium/bind9:9.20",
+            "-g",
+            "-c",
+            "/etc/bind/named.conf",
+        ]);
+        let bind = Bind(name);
+        wait_until("BIND to answer", Duration::from_secs(30), || {
+            conduit::dns::is_zone_at(
+                "127.0.0.1:10053".parse().unwrap(),
+                Duration::from_millis(500),
+                "bind.test",
+            )
+            .unwrap_or(false)
+        });
+        bind
+    }
+}
+
+impl Drop for Bind {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+    }
+}
+
+/// DNS-01 through RFC 2136 against a real BIND, which Pebble asks: a wildcard certificate
+/// with the zone found by SOA, TSIG-signed updates BIND accepts (and a wrong secret it
+/// refuses), the server's signed answers checked, the records deleted afterwards. Needs
+/// Docker: `mise run test-acme`.
+#[test]
+#[ignore = "needs docker; run with `mise run test-acme`"]
+fn acme_rfc2136_with_pebble_and_bind() {
+    let dir = test_dir("acme-rfc2136");
+    let _bind = Bind::start(&dir);
+    let _pebble = Pebble::start_with_dns(&dir, "127.0.0.1:10053");
+    let server: std::net::SocketAddr = "127.0.0.1:10053".parse().unwrap();
+    let txt = |name: &str| conduit::dns::txt_at(server, Duration::from_secs(1), name).unwrap();
+
+    // A wrong secret: BIND refuses the update and says why.
+    let wrong = conduit::acme_dns::rfc2136::TsigKey {
+        name: "conduit-key".into(),
+        alg: conduit::acme_dns::rfc2136::Alg::Sha256,
+        secret: b"not the secret".to_vec(),
+    };
+    let e = conduit::acme_dns::rfc2136::update(
+        server,
+        Some(&wrong),
+        "bind.test",
+        "_acme-challenge.x.bind.test",
+        "v",
+        true,
+    )
+    .unwrap_err();
+    assert!(e.contains("BADSIG"), "{e}");
+    assert!(txt("_acme-challenge.x.bind.test").is_empty());
+
+    std::fs::write(dir.join("tsig-secret"), format!("{BIND_SECRET}\n")).unwrap();
+    let (upstream, _) = echo_upstream();
+    let (https_port, admin) = (free_port(), free_port());
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  https: ["127.0.0.1:{https_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+tls:
+  watch_interval: 1s
+  acme:
+    directory: https://localhost:14000/dir
+    ca_file: {d}/pebble.pem
+    storage: {d}/acme
+    dns:
+      provider: rfc2136
+      server: 127.0.0.1:10053
+      tsig_key: conduit-key
+      tsig_secret_file: {d}/tsig-secret
+      propagation_timeout: 30s
+sites:
+  - id: wild
+    hosts: ["*.bind.test", bind.test]
+    upstream: http://127.0.0.1:{upstream}
+    acme: true
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(https_port);
+    let started = Instant::now();
+    let mut first = None;
+    wait_until(
+        "the wildcard certificate over RFC 2136",
+        Duration::from_secs(90),
+        || {
+            first = served(https_port, "app.bind.test")
+                .ok()
+                .filter(|(issuer, _, _)| issuer.starts_with("Pebble"));
+            first.is_some()
+        },
+    );
+    let (issuer, _, names) = first.unwrap();
+    eprintln!(
+        "acme rfc2136: issued by {issuer:?} in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(names, ["*.bind.test", "bind.test"]);
+    wait_until("the records removed", Duration::from_secs(10), || {
+        txt("_acme-challenge.bind.test").is_empty()
+    });
+    let status = status_json(admin);
+    assert!(
+        status["acme"]["sites"][0]["last_error"].is_null(),
+        "{status}"
+    );
+    let log = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(
+        log.contains("added to zone bind.test at 127.0.0.1:10053"),
+        "{log}"
+    );
+    assert!(!log.contains("could not remove"), "{log}");
+}
+
+/// DNS-01 through an operator's command (`exec`): a script that publishes into
+/// pebble-challtestsrv, called with add and remove. Needs Docker: `mise run test-acme`.
+#[test]
+#[ignore = "needs docker; run with `mise run test-acme`"]
+fn acme_exec_with_pebble() {
+    let dir = test_dir("acme-exec");
+    let _pebble = Pebble::start(&dir);
+    let calls = dir.join("calls");
+    let hook = dir.join("hook.sh");
+    std::fs::write(
+        &hook,
+        format!(
+            r#"#!/bin/sh
+echo "$1 $2" >> {calls}
+case "$1" in
+  add) body="{{\"host\": \"$2.\", \"value\": \"$3\"}}"; path=set-txt ;;
+  remove) body="{{\"host\": \"$2.\"}}"; path=clear-txt ;;
+  *) exit 2 ;;
+esac
+curl -fsS -X POST -d "$body" http://127.0.0.1:8055/$path
+"#,
+            calls = calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (upstream, _) = echo_upstream();
+    let https_port = free_port();
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  https: ["127.0.0.1:{https_port}"]
+tls:
+  watch_interval: 1s
+  acme:
+    directory: https://localhost:14000/dir
+    ca_file: {d}/pebble.pem
+    storage: {d}/acme
+    dns:
+      provider: exec
+      command: ["{hook}"]
+      nameservers: ["127.0.0.1:8053"]
+      propagation_timeout: 30s
+sites:
+  - id: intranet
+    hosts: [wiki.intranet.test]
+    upstream: http://127.0.0.1:{upstream}
+    acme: true
+    acme_challenge: dns
+"#,
+            d = dir.display(),
+            hook = hook.display()
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(https_port);
+    wait_until("the certificate over exec", Duration::from_secs(90), || {
+        served(https_port, "wiki.intranet.test").is_ok_and(|(issuer, _, names)| {
+            issuer.starts_with("Pebble") && names == ["wiki.intranet.test"]
+        })
+    });
+    wait_until("the remove call", Duration::from_secs(10), || {
+        std::fs::read_to_string(&calls).is_ok_and(|c| c.contains("remove"))
+    });
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "add _acme-challenge.wiki.intranet.test\nremove _acme-challenge.wiki.intranet.test\n"
+    );
 }
 
 /// A POST of `body` (JSON) to pebble-challtestsrv's management API.

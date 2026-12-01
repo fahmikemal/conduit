@@ -2024,24 +2024,36 @@ sites:
     acme_challenge: dns           # reachable only inside: the CA cannot fetch over HTTP
 ```
 
+The answer to each challenge is a TXT record `_acme-challenge.<name>`; `*.example.com` and
+`example.com` both answer at `_acme-challenge.example.com`, as two records. A provider
+publishes them:
+
+| `provider` | How | Keys |
+|---|---|---|
+| `cloudflare` | Cloudflare's API | `api_token_file` (required): a token with **Zone → Zone → Read** and **Zone → DNS → Edit**, limited to the zones conduit needs. `api_url`: the API's base URL (`https://`; plain `http://` only to a loopback address, for tests). |
+| `rfc2136` | DNS UPDATE (RFC 2136) to the zone's primary server, as `nsupdate` sends it: BIND, Knot, PowerDNS, Technitium and most authoritative servers | `server` (required): the primary, `ip` or `ip:port`. `zone`: the zone to update; by default the longest suffix of the name that `server` answers an SOA for. `tsig_key`, `tsig_secret_file` (the secret in base64, as in BIND's `key` statement) and `tsig_algorithm` (`hmac-sha256` by default, `hmac-sha384`, `hmac-sha512`): sign the updates (RFC 8945); without them the updates are unsigned, for a server that trusts conduit's address. |
+| `exec` | A command of yours, for any other provider | `command` (required): the program and its first arguments; conduit appends `add` or `remove`, the record name (without a trailing dot) and the value. Exit 0 on success; stderr's last lines go into the error. At most 60 seconds per call. `nameservers` is required. |
+
+Common keys:
+
 | Key | Default | Description |
 |-----|---------|-------------|
-| `provider` | required | `cloudflare`. |
-| `api_token_file` | required | A file holding the API token, read at every load (keep it mode 0600, owned by conduit's user). For Cloudflare, a token with **Zone → Zone → Read** and **Zone → DNS → Edit**, limited to the zones conduit needs. |
-| `nameservers` | the zone's own | DNS servers (`ip` or `ip:port`) asked whether a record is visible, instead of the zone's name servers as the provider names them. |
-| `propagation_timeout` | `2m` | How long to wait until every one of them answers the record; at least `5s`. |
-| `api_url` | the provider's | The API's base URL; `https://` (plain `http://` only to a loopback address, for tests). |
+| `nameservers` | cloudflare: the zone's own; rfc2136: `server` | DNS servers (`ip` or `ip:port`) asked whether a record is visible. With RFC 2136, list the secondaries too to wait for them. |
+| `propagation_timeout` | `2m` | How long to wait until every one of them answers every record; at least `5s`. |
 
-For each name still to prove, conduit finds the provider's zone holding it (the longest
-suffix that is a zone of the token's account) and creates a TXT record
-`_acme-challenge.<name>` (TTL 60, a comment saying conduit made it); `*.example.com` and
-`example.com` both answer at `_acme-challenge.example.com`, as two records. It then asks
-each of the zone's name servers directly until all of them answer every record, and only
-then tells the CA to look: a CA may ask any of them, and a record one server does not have
-yet fails the order. When the order ends, however it ends, the records are deleted; a
-deletion that fails is logged as a warning. A failure (wrong token, no zone, a record not
-visible in time, the CA's verdict) is reported like any other in `/status` and the log, and
-retried with the same backoff.
+Files (`api_token_file`, `tsig_secret_file`) are read at every load: keep them mode 0600,
+owned by conduit's user. Settings of another provider are refused rather than ignored.
+
+For each name still to prove, conduit publishes the record (Cloudflare: in the zone of the
+token's account holding the name, with TTL 60 and a comment saying conduit made it;
+RFC 2136: TTL 60, and the server's signed answer is checked too), asks each of the servers
+above directly until all of them answer every record, and only then tells the CA to look: a
+CA may ask any of the zone's servers, and one that does not have the record yet fails the
+order. When the order ends, however it ends, the records are removed (Cloudflare: deleted;
+RFC 2136: exactly that record deleted; exec: `remove`); a removal that fails is logged as a
+warning. A failure (a wrong token or key, which RFC 2136 reports as BADSIG or BADKEY, no
+zone, a record not visible in time, the CA's verdict) is reported like any other in
+`/status` and the log, and retried with the same backoff.
 
 ### Client certificates (mTLS)
 
