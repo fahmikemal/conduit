@@ -4354,11 +4354,23 @@ sites:
             .map(|r| (r.start, r.end, r.backend))
             .collect::<Vec<_>>()
     );
+    let slow_while_down: Vec<_> = recs
+        .iter()
+        .filter(|r| r.start >= all_down_start && r.end <= all_down_end)
+        .filter(|r| r.end - r.start >= 100_000)
+        .map(|r| {
+            format!(
+                "kind {} status {} {}..{} ms",
+                r.kind,
+                r.status,
+                r.start / 1000,
+                r.end / 1000
+            )
+        })
+        .collect();
     assert!(
-        recs.iter()
-            .filter(|r| r.start >= all_down_start && r.end <= all_down_end)
-            .all(|r| r.end - r.start < 100_000),
-        "with every backend down, requests should fail at once"
+        slow_while_down.is_empty(),
+        "with every backend down, requests should fail at once: {slow_while_down:?}"
     );
     // Every backend is back in rotation once the flapping stops.
     for f in &backends {
@@ -7232,6 +7244,54 @@ sites:
     });
 }
 
+/// `default_site.hosts`: the default page only for the host names listed; every other host
+/// no site serves (a domain someone else pointed here, a bare address) gets no answer.
+#[test]
+fn default_site_hosts_closes_the_others() {
+    let (up, _) = echo_upstream();
+    let dir = test_dir("default-hosts");
+    let port = free_port();
+    let page = dir.join("default.html");
+    std::fs::write(&page, "<p>internal only</p>").unwrap();
+    let cfg = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+server: {{ threads: 1, shutdown_grace: 1s, pid_file: {d}/conduit.pid, upgrade_sock: {d}/upgrade.sock }}
+listen: {{ http: ["127.0.0.1:{port}"] }}
+default_site: {{ page: {p}, hosts: [intra.test, "*.corp.test"] }}
+sites:
+  - id: s
+    hosts: [s.test]
+    upstream: "http://127.0.0.1:{up}"
+"#,
+            d = dir.display(),
+            p = page.display()
+        ),
+    )
+    .unwrap();
+    let _p = Proxy {
+        child: spawn(&cfg, &[], "stderr.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(port);
+    for host in ["intra.test", "ticket.corp.test"] {
+        let r = http(port, host, "/", &[]);
+        assert_eq!(
+            (r.status, r.body.contains("internal only")),
+            (200, true),
+            "{host}"
+        );
+    }
+    for host in ["foreign.example", "corp.test", "127.0.0.1"] {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request("/", host, &[]).as_bytes()).unwrap();
+        assert_eq!(read_all(&mut s), b"", "{host}");
+    }
+    assert_eq!(http(port, "s.test", "/ok", &[]).status, 200);
+}
 #[test]
 fn block_page_tells_the_client_why() {
     let (up, _) = echo_upstream();

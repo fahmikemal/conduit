@@ -557,7 +557,7 @@ pub(crate) fn decide(
 
     let Some(site) = site else {
         let get = req.method == Method::GET || req.method == Method::HEAD;
-        if rt.default_close {
+        if rt.closes_unknown(&request_host(req)) {
             return Step::Answer(Local::status(444));
         }
         return Step::Answer(match (&rt.default_page, get) {
@@ -2056,6 +2056,43 @@ sites:
         assert_eq!(run(&rt, &big, true).unwrap().status, 413);
         let unknown = req("GET", "/", &[("host", "nope.example.org")]);
         assert_eq!(run(&rt, &unknown, true).unwrap().status, 404);
+    }
+
+    #[test]
+    fn default_site_hosts_answer_only_listed_unknown_hosts() {
+        let page =
+            std::env::temp_dir().join(format!("conduit-default-{}.html", std::process::id()));
+        std::fs::write(&page, "<p>internal only</p>").unwrap();
+        let yaml = format!(
+            "{BASE}default_site: {{ page: {:?}, hosts: [intra.example.com, \"*.corp.example.com\"] }}\n",
+            page.to_string_lossy()
+        );
+        let rt = runtime(&yaml);
+        let status = |host: &str| {
+            run(&rt, &req("GET", "/", &[("host", host)]), true)
+                .unwrap()
+                .status
+        };
+        // Listed: the page. A subdomain of a wildcard, not the name itself.
+        assert_eq!(status("intra.example.com"), 200);
+        assert_eq!(status("Ticket.Corp.Example.com:80"), 200);
+        assert_eq!(status("corp.example.com"), 444);
+        // Anything else no site serves, a bare address or no Host at all: no answer.
+        assert_eq!(status("foreign.example.net"), 444);
+        assert_eq!(status("203.0.113.9"), 444);
+        // A host a site serves is not affected: it goes to its upstream.
+        assert!(run(&rt, &req("GET", "/", &[("host", "pb.example.com")]), true).is_none());
+        // ACME challenges are still answered on any host.
+        let mut published = crate::acme::Published::default();
+        published.add("dflt-tok_1", "dflt-tok_1.thumb");
+        let acme = req(
+            "GET",
+            "/.well-known/acme-challenge/dflt-tok_1",
+            &[("host", "foreign.example.net")],
+        );
+        assert_eq!(run(&rt, &acme, false).unwrap().status, 200);
+        drop(published);
+        std::fs::remove_file(&page).ok();
     }
 
     #[test]

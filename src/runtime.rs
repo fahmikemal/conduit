@@ -287,6 +287,49 @@ pub struct Router {
     wildcard: Vec<(String, Arc<Site>)>,
 }
 
+/// Host names, exact or `*.example.com` (its subdomains, not the name itself).
+#[derive(Debug, Default)]
+pub struct HostSet {
+    exact: std::collections::HashSet<String>,
+    /// ".example.com".
+    suffixes: Vec<String>,
+}
+
+impl HostSet {
+    pub fn new(names: &[String]) -> Result<HostSet, String> {
+        let mut set = HostSet::default();
+        for n in names {
+            let h = normalize_host(n)?;
+            match h.strip_prefix('*') {
+                Some(suffix) => set.suffixes.push(suffix.to_owned()),
+                None => {
+                    set.exact.insert(h);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    pub fn contains(&self, host: &str) -> bool {
+        self.exact.contains(host)
+            || self
+                .suffixes
+                .iter()
+                .any(|s| host.len() > s.len() && host.ends_with(s.as_str()))
+    }
+}
+
+impl Runtime {
+    /// Whether a request for `host`, which no site serves, gets no answer at all.
+    pub fn closes_unknown(&self, host: &str) -> bool {
+        self.default_close
+            || self
+                .default_hosts
+                .as_ref()
+                .is_some_and(|h| !h.contains(host))
+    }
+}
+
 impl Router {
     pub fn lookup(&self, host: &str) -> Option<&Arc<Site>> {
         self.exact.get(host).or_else(|| {
@@ -323,6 +366,8 @@ pub struct Runtime {
     pub default_page: Option<Bytes>,
     /// `default_site.close`: unknown hosts get no answer (444).
     pub default_close: bool,
+    /// `default_site.hosts`: the unknown hosts that still get the page (or 404); others 444.
+    pub default_hosts: Option<HostSet>,
     /// `defaults.block_page`, for hosts that match no site.
     pub block_page: Arc<BlockPage>,
     /// Requests for hosts that match no site.
@@ -726,6 +771,19 @@ pub fn build(
     if cfg.default_site.close && cfg.default_site.page.is_some() {
         return Err("default_site: page and close exclude each other; keep one".into());
     }
+    if cfg.default_site.close && !cfg.default_site.hosts.is_empty() {
+        return Err(
+            "default_site: close already refuses every unknown host; drop hosts or close".into(),
+        );
+    }
+    let default_hosts = if cfg.default_site.hosts.is_empty() {
+        None
+    } else {
+        Some(
+            HostSet::new(&cfg.default_site.hosts)
+                .map_err(|e| format!("default_site.hosts: {e}"))?,
+        )
+    };
     let default_page = match &cfg.default_site.page {
         Some(p) => {
             watched.push(PathBuf::from(p));
@@ -773,6 +831,7 @@ pub fn build(
             trusted_proxies,
             default_page,
             default_close: cfg.default_site.close,
+            default_hosts,
             block_page: default_block_page,
             default_metrics: SiteMetrics::new("-", false),
             acme_webroot,
@@ -845,6 +904,36 @@ mod tests {
             let e = rt(&format!("server_header: {bad}")).unwrap_err();
             assert!(e.contains("defaults.server_header"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn default_site_hosts_are_checked() {
+        let build_with = |default_site: &str| {
+            let cfg = parse(&format!(
+                "listen: {{ http: [\"127.0.0.1:0\"] }}\ndefault_site: {{ {default_site} }}\n"
+            ))
+            .unwrap();
+            build(&cfg, None, None).map(|b| b.runtime)
+        };
+        let rt = build_with("hosts: [Intra.Example.com, \"*.corp.example.com\"]").unwrap();
+        assert!(!rt.closes_unknown("intra.example.com"));
+        assert!(!rt.closes_unknown("a.b.corp.example.com"));
+        assert!(rt.closes_unknown("corp.example.com"));
+        assert!(rt.closes_unknown("other.example.net"));
+        assert!(rt.closes_unknown(""));
+        // Without hosts nothing changes: every unknown host gets the page or 404.
+        assert!(!build_with("").unwrap().closes_unknown("other.example.net"));
+        assert!(
+            build_with("close: true")
+                .unwrap()
+                .closes_unknown("other.example.net")
+        );
+        let e = build_with("close: true, hosts: [a.example.com]")
+            .err()
+            .unwrap();
+        assert!(e.contains("drop hosts or close"), "{e}");
+        let e = build_with("hosts: [\"bad host\"]").err().unwrap();
+        assert!(e.contains("default_site.hosts"), "{e}");
     }
 
     #[test]

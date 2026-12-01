@@ -7,6 +7,12 @@ and the validation records in [docs/audit/](docs/audit/README.md).
 
 ## Unreleased
 
+### Added
+- `default_site.hosts`: the default page (or 404) only for these host names (`*.example.com`
+  for subdomains); every other host no site serves gets no answer (444). A page made for
+  your own names is then not shown under a domain someone else points at your address, nor
+  for the bare address. Also in the console's Unknown hosts settings.
+
 ### Fixed
 - A client that hangs up while conduit writes a local answer (a block page, a redirect, a
   file) is logged as its own doing: 499, or the status already sent, instead of a 500 and

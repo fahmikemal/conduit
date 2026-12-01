@@ -1641,6 +1641,9 @@ pub struct DefaultSite {
     /// Close connections for unknown hosts without an answer, as nginx's
     /// `server_name _; return 444;`. ACME challenges are still answered.
     pub close: bool,
+    /// When set, only these host names (exact, or `*.example.com` for its subdomains) get
+    /// the page or the 404; any other host no site serves gets no answer, as with `close`.
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

@@ -140,7 +140,8 @@ itself, which ends it.
    before anything below (including `force_https`): first from conduit's own ACME orders,
    then from `tls.acme_webroot` when it is set.
 5. **Unknown host.** No site for the host: `default_site.page` with 200 for GET and HEAD,
-   404 otherwise.
+   404 otherwise; no answer at all with `default_site.close`, or for a host not in
+   `default_site.hosts` when that is set.
 6. **`force_https`.** On a plain HTTP connection, a 301 to `https://<host><original target>`.
 7. **Client certificate (`mtls`).** A required certificate that is missing or invalid: 403.
 8. **Declared body size.** A `Content-Length` above `max_body_size`: 413.
@@ -543,6 +544,7 @@ and when it is left on the default `X-Real-IP`.
 |-----|---------|-------------|
 | `page` | unset | HTML file returned with 200 for GET and HEAD on hosts that match no site. Other methods, and every request without a page, get 404. Read at load and watched. |
 | `close` | `false` | `true`: requests for hosts that match no site get no answer at all, as nginx's `server_name _; return 444;` ([444](#deny)). ACME challenges on port 80 are still answered. Excludes `page`. HTTPS connections whose SNI matches no certificate are refused during the handshake either way. |
+| `hosts` | `[]` | When set, only these host names (exact, or `*.example.com` for its subdomains, not the name itself) get `page` (or the 404); every other host that matches no site gets no answer, as with `close`. For a page meant for your own names: a domain someone else points at your address, or a request for the bare address, then sees nothing of it. ACME challenges are still answered. Excludes `close`. |
 
 ### `crowdsec`
 

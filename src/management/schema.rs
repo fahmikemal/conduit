@@ -1085,6 +1085,13 @@ const SINGLES: &[Single] = &[
                 ),
                 "false",
             ),
+            f(
+                "hosts",
+                "Only for these hosts",
+                "list",
+                "Only these get the page (exact, or *.example.com for subdomains); other unknown hosts get no answer, as with close",
+                "[intra.example.com, \"*.example.com\"]",
+            ),
         ],
     },
     Single {
