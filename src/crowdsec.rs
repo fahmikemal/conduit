@@ -1590,6 +1590,11 @@ impl AppSec {
             .unwrap_or(0)
     }
 
+    /// Whether a body of `len` bytes, already read, goes to AppSec with the headers.
+    pub fn body_fits(&self, len: usize) -> bool {
+        len <= self.body_limit
+    }
+
     pub async fn inspect(
         &self,
         req: &RequestHeader,

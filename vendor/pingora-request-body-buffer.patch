@@ -1,0 +1,152 @@
+--- a/pingora-proxy/src/lib.rs
++++ b/pingora-proxy/src/lib.rs
+@@ -608,6 +608,9 @@
+     upstream_write_pending_time: Duration,
+     /// Flag that is set when the shutdown process has begun.
+     shutdown_flag: Arc<AtomicBool>,
++    /// A request body the application read before the upstream was chosen
++    /// ([Session::set_buffered_request_body]), and whether it is the whole body.
++    buffered_request_body: Option<(Bytes, bool)>,
+ }
+ 
+ impl Session {
+@@ -635,6 +638,7 @@
+             downstream_task_seen_upgraded: false,
+             upstream_write_pending_time: Duration::ZERO,
+             shutdown_flag,
++            buffered_request_body: None,
+         }
+     }
+ 
+@@ -965,6 +969,39 @@
+         self.upstream_write_pending_time = d;
+     }
+ 
++    /// Hand the proxy request body bytes the application already read from the downstream
++    /// session, for example to read a whole body before an upstream is chosen. Every
++    /// upstream attempt is sent these bytes first (through the request body filters), then
++    /// whatever of the body is still unread is streamed as usual. Call it after the last
++    /// read; calling it again replaces the bytes.
++    ///
++    /// When the body was read to its end, an attempt that fails may be retried with the same
++    /// bytes. When some of it is still unread, a failed attempt is not retried after the
++    /// body started streaming (see [crate::ProxyHttp::error_while_proxy]).
++    pub fn set_buffered_request_body(&mut self, body: Bytes) {
++        let complete = self.downstream_session.is_body_done();
++        self.buffered_request_body = Some((body, complete));
++    }
++
++    /// The bytes given to [Session::set_buffered_request_body], if any.
++    pub fn buffered_request_body(&self) -> Option<Bytes> {
++        self.buffered_request_body.as_ref().map(|(b, _)| b.clone())
++    }
++
++    /// Whether [Session::set_buffered_request_body] was given only the start of the body.
++    pub fn buffered_request_body_partial(&self) -> bool {
++        self.buffered_request_body
++            .as_ref()
++            .is_some_and(|(_, complete)| !complete)
++    }
++
++    /// What an upstream attempt sends before reading the downstream body: the application's
++    /// buffered body, else the retry buffer.
++    pub(crate) fn request_body_to_replay(&mut self) -> Option<Bytes> {
++        self.buffered_request_body()
++            .or_else(|| self.downstream_session.get_retry_buffer())
++    }
++
+     /// Is the proxy process in the process of shutting down (e.g. due to graceful upgrade)?
+     pub fn is_process_shutting_down(&self) -> bool {
+         self.shutdown_flag.load(Ordering::Acquire)
+@@ -2068,6 +2105,45 @@
+     }
+ 
+     #[tokio::test]
++    async fn buffered_request_body_is_replayed_and_partial_bodies_are_not_retried() {
++        // 200 KiB: more than the retry buffer holds, so only the application's bytes replay it.
++        let len = 200 * 1024;
++        let mut request =
++            format!("PUT / HTTP/1.1\r\nHost: example.com\r\nContent-Length: {len}\r\n\r\n")
++                .into_bytes();
++        request.resize(request.len() + len, b'a');
++
++        let mut whole = new_request_session(&request, Arc::new(Mutex::new(Vec::new()))).await;
++        assert_eq!(whole.request_body_to_replay(), None);
++        let mut body = Vec::new();
++        while let Some(chunk) = whole.read_request_body().await.unwrap() {
++            body.extend_from_slice(&chunk);
++        }
++        whole.set_buffered_request_body(Bytes::from(body));
++        assert!(!whole.buffered_request_body_partial());
++        assert_eq!(whole.request_body_to_replay().map(|b| b.len()), Some(len));
++        // Asked twice (a retry), the same bytes again.
++        assert_eq!(whole.request_body_to_replay().map(|b| b.len()), Some(len));
++        assert!(default_policy_would_retry_for_session(
++            &mut whole,
++            RetryType::Decided(true),
++            false,
++        ));
++
++        let mut start = new_request_session(&request, Arc::new(Mutex::new(Vec::new()))).await;
++        let first = start.read_request_body().await.unwrap().unwrap();
++        assert!(first.len() < len);
++        start.set_buffered_request_body(first.clone());
++        assert!(start.buffered_request_body_partial());
++        assert_eq!(start.request_body_to_replay(), Some(first));
++        assert!(!default_policy_would_retry_for_session(
++            &mut start,
++            RetryType::Decided(true),
++            false,
++        ));
++    }
++
++    #[tokio::test]
+     async fn default_retry_policy_requires_an_untruncated_body_buffer() {
+         let mut complete = buffered_put_session(64 * 1024).await;
+         assert!(!complete.retry_buffer_truncated());
+--- a/pingora-proxy/src/proxy_h1.rs
++++ b/pingora-proxy/src/proxy_h1.rs
+@@ -485,7 +485,7 @@
+ 
+         let mut downstream_state = DownstreamStateMachine::new(session.as_mut().is_body_done());
+ 
+-        let buffer = session.as_ref().get_retry_buffer();
++        let buffer = session.request_body_to_replay();
+ 
+         // retry, send buffer if it exists or body empty
+         if buffer.is_some() || session.as_mut().is_body_empty() {
+--- a/pingora-proxy/src/proxy_h2.rs
++++ b/pingora-proxy/src/proxy_h2.rs
+@@ -527,7 +527,7 @@
+         let mut downstream_state = DownstreamStateMachine::new(session.as_mut().is_body_done());
+ 
+         // retry, send buffer if it exists
+-        if let Some(buffer) = session.as_mut().get_retry_buffer() {
++        if let Some(buffer) = session.request_body_to_replay() {
+             self.send_body_to2(
+                 session,
+                 Some(buffer),
+--- a/pingora-proxy/src/proxy_custom.rs
++++ b/pingora-proxy/src/proxy_custom.rs
+@@ -395,7 +395,7 @@
+         let mut downstream_state = DownstreamStateMachine::new(session.as_mut().is_body_done());
+ 
+         // retry, send buffer if it exists
+-        if let Some(buffer) = session.as_mut().get_retry_buffer() {
++        if let Some(buffer) = session.request_body_to_replay() {
+             self.send_body_to_custom(
+                 session,
+                 Some(buffer),
+--- a/pingora-proxy/src/proxy_trait.rs
++++ b/pingora-proxy/src/proxy_trait.rs
+@@ -593,7 +593,9 @@
+         client_reused: bool,
+     ) -> Box<Error> {
+         let mut e = e.more_context(format!("Peer: {}", peer));
+-        if !session.req_header().method.is_idempotent() || session.as_ref().retry_buffer_truncated()
++        if !session.req_header().method.is_idempotent()
++            || session.as_ref().retry_buffer_truncated()
++            || session.buffered_request_body_partial()
+         {
+             e.set_retry(false);
+         } else {

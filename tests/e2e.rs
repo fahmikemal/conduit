@@ -8479,3 +8479,441 @@ sites:
     let log = std::fs::read_to_string(dir.join("stderr.log")).unwrap();
     assert!(log.contains("upstream app: backends now"), "{log}");
 }
+
+/// What `buffering_upstream` saw of one request.
+#[derive(Clone, Debug)]
+struct Seen {
+    host: String,
+    /// When its header was complete.
+    header_at: Instant,
+    expect: bool,
+    len: usize,
+}
+
+/// Reads each request (Content-Length or chunked), notes when its header arrived, and
+/// answers with the body's length and SHA-256.
+fn buffering_upstream() -> (u16, Arc<Mutex<Vec<Seen>>>) {
+    fn serve(stream: TcpStream, seen: &Mutex<Vec<Seen>>) -> Option<()> {
+        let mut r = BufReader::new(stream.try_clone().ok()?);
+        let mut w = stream;
+        loop {
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                head.push(line.to_ascii_lowercase());
+            }
+            let header_at = Instant::now();
+            let header = |name: &str| {
+                head.iter()
+                    .find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()))
+            };
+            let mut body = Vec::new();
+            if header("transfer-encoding:").as_deref() == Some("chunked") {
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).ok()?;
+                    let size = usize::from_str_radix(line.trim().split(';').next()?, 16).ok()?;
+                    let start = body.len();
+                    body.resize(start + size, 0);
+                    r.read_exact(&mut body[start..]).ok()?;
+                    r.read_line(&mut String::new()).ok()?;
+                    if size == 0 {
+                        break;
+                    }
+                }
+            } else if let Some(len) = header("content-length:") {
+                body.resize(len.parse().ok()?, 0);
+                r.read_exact(&mut body).ok()?;
+            }
+            seen.lock().unwrap().push(Seen {
+                // Without the port an HTTP/2 client's :authority brings along.
+                host: header("host:")
+                    .map(|h| h.split(':').next().unwrap_or_default().to_string())
+                    .unwrap_or_default(),
+                header_at,
+                expect: header("expect:").is_some(),
+                len: body.len(),
+            });
+            let answer = format!("{} {}", body.len(), hex(&openssl::sha::sha256(&body)));
+            w.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            )
+            .ok()?;
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let s = s.clone();
+            thread::spawn(move || serve(stream, &s));
+        }
+    });
+    (port, seen)
+}
+
+/// Sends `body` in four pieces 300 ms apart (chunked or with a Content-Length) and returns the
+/// status, the answer, and when the last piece left.
+fn slow_upload(
+    port: u16,
+    host: &str,
+    extra: &str,
+    body: &[u8],
+    chunked: bool,
+) -> (u16, String, Instant) {
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    let framing = if chunked {
+        "Transfer-Encoding: chunked".to_string()
+    } else {
+        format!("Content-Length: {}", body.len())
+    };
+    w.write_all(
+        format!("POST /up HTTP/1.1\r\nHost: {host}\r\n{framing}\r\n{extra}\r\n").as_bytes(),
+    )
+    .unwrap();
+    if extra.to_ascii_lowercase().contains("100-continue") {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 100"), "{host}: {line:?}");
+        r.read_line(&mut line).unwrap();
+    }
+    let mut last = Instant::now();
+    for (i, piece) in body.chunks(body.len().div_ceil(4)).enumerate() {
+        if i > 0 {
+            thread::sleep(Duration::from_millis(300));
+        }
+        last = Instant::now();
+        // A refused body (413) may be cut off by conduit: write errors are left to the status.
+        if chunked {
+            let _ = w.write_all(format!("{:x}\r\n", piece.len()).as_bytes());
+            let _ = w.write_all(piece);
+            let _ = w.write_all(b"\r\n");
+        } else {
+            let _ = w.write_all(piece);
+        }
+    }
+    if chunked {
+        let _ = w.write_all(b"0\r\n\r\n");
+    }
+    let mut status = String::new();
+    if r.read_line(&mut status).is_err() || status.is_empty() {
+        return (0, String::new(), last);
+    }
+    let mut len = 0;
+    loop {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap();
+        }
+    }
+    let mut resp = vec![0; len];
+    r.read_exact(&mut resp).unwrap();
+    let code = status.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, String::from_utf8_lossy(&resp).into_owned(), last)
+}
+
+/// An h2c upstream like `buffering_upstream`: notes when each request's header arrived (host
+/// from `:authority`) and answers with the body's length and SHA-256.
+fn buffering_h2c_upstream(seen: Arc<Mutex<Vec<Seen>>>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    continue;
+                };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let header_at = Instant::now();
+                        let seen = seen.clone();
+                        tokio::spawn(async move {
+                            let host = req.uri().host().unwrap_or_default().to_string();
+                            let expect = req.headers().contains_key("expect");
+                            let mut body = req.into_body();
+                            let mut data = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                data.extend_from_slice(&chunk);
+                            }
+                            seen.lock().unwrap().push(Seen {
+                                host,
+                                header_at,
+                                expect,
+                                len: data.len(),
+                            });
+                            let answer =
+                                format!("{} {}", data.len(), hex(&openssl::sha::sha256(&data)));
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-length", answer.len())
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(bytes::Bytes::from(answer), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+    port
+}
+
+/// `slow_upload` over h2c: the body in four DATA frames 300 ms apart, with or without a
+/// content-length.
+fn slow_upload_h2(port: u16, host: &str, body: &[u8], with_length: bool) -> (u16, String, Instant) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (h2, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut h2 = h2.ready().await.unwrap();
+        let mut req = http::Request::builder()
+            .method("POST")
+            .uri(format!("http://{host}:{port}/up"));
+        if with_length {
+            req = req.header("content-length", body.len().to_string());
+        }
+        let (resp, mut send) = h2.send_request(req.body(()).unwrap(), false).unwrap();
+        let mut last = Instant::now();
+        let pieces: Vec<_> = body.chunks(body.len().div_ceil(4)).collect();
+        for (i, piece) in pieces.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            last = Instant::now();
+            send.reserve_capacity(piece.len());
+            let mut rest = bytes::Bytes::copy_from_slice(piece);
+            while !rest.is_empty() {
+                let cap = std::future::poll_fn(|cx| send.poll_capacity(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let now = rest.split_to(cap.min(rest.len()));
+                send.send_data(now, false).unwrap();
+            }
+        }
+        send.send_data(bytes::Bytes::new(), true).unwrap();
+        let resp = resp.await.unwrap();
+        let (parts, mut body) = resp.into_parts();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        (
+            parts.status.as_u16(),
+            String::from_utf8_lossy(&data).into_owned(),
+            last,
+        )
+    })
+}
+
+/// `request_buffering`: the upstream gets the request only once the body is in (up to the
+/// site's size), with every framing, `Expect: 100-continue` answered by conduit, a dead
+/// backend retried with the buffered body, gRPC and oversized bodies streamed as before; and
+/// the same from an HTTP/2 client, and to an h2c upstream.
+#[test]
+fn request_buffering() {
+    let dir = test_dir("request-buffering");
+    let (up, seen) = buffering_upstream();
+    let up_h2 = buffering_h2c_upstream(seen.clone());
+    let dead = free_port();
+    let http_port = free_port();
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 2
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+  h2c: true
+access_log:
+  path: {d}/access.log
+defaults:
+  request_buffering: 512k
+upstreams:
+  flaky:
+    backends: ["http://127.0.0.1:{dead}", "http://127.0.0.1:{up}"]
+sites:
+  - id: buffered
+    hosts: [buf.test]
+    upstream: http://127.0.0.1:{up}
+  - id: small
+    hosts: [small.test]
+    upstream: http://127.0.0.1:{up}
+    request_buffering: 1k
+  - id: streamed
+    hosts: [stream.test]
+    upstream: http://127.0.0.1:{up}
+    request_buffering: off
+  - id: limited
+    hosts: [limit.test]
+    upstream: http://127.0.0.1:{up}
+    max_body_size: 100k
+  - id: retried
+    hosts: [retry.test]
+    upstream: flaky
+  - id: h2
+    hosts: [h2.test]
+    upstream: h2c://127.0.0.1:{up_h2}
+  - id: h2-streamed
+    hosts: [h2s.test]
+    upstream: h2c://127.0.0.1:{up_h2}
+    request_buffering: off
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    let want = |body: &[u8]| format!("{} {}", body.len(), hex(&openssl::sha::sha256(body)));
+    let last_seen = |host: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.host == host)
+            .cloned()
+            .unwrap()
+    };
+    // 200 KiB: more than Pingora's own 64 KiB retry buffer.
+    let body = noise(200 * 1024, 3);
+
+    // Buffered: the upstream sees the header only after the last piece left the client.
+    for chunked in [false, true] {
+        let (status, answer, last) = slow_upload(http_port, "buf.test", "", &body, chunked);
+        assert_eq!((status, answer), (200, want(&body)), "chunked {chunked}");
+        let s = last_seen("buf.test");
+        assert!(
+            s.header_at >= last,
+            "buffered, chunked {chunked}: header came early"
+        );
+    }
+    // Streamed (off), a declared length over the size, and gRPC: the header comes first.
+    for (host, extra) in [
+        ("stream.test", ""),
+        ("small.test", ""),
+        ("buf.test", "Content-Type: application/grpc\r\n"),
+    ] {
+        let (status, answer, last) = slow_upload(http_port, host, extra, &body, false);
+        assert_eq!((status, answer), (200, want(&body)), "{host} {extra:?}");
+        let s = last_seen(host);
+        assert!(
+            s.header_at < last,
+            "{host} {extra:?}: the body was held back"
+        );
+    }
+    // A chunked body over the size: its start is held, the rest streams.
+    let (status, answer, last) = slow_upload(http_port, "small.test", "", &body, true);
+    assert_eq!((status, answer), (200, want(&body)));
+    assert!(last_seen("small.test").header_at < last);
+
+    // Expect: 100-continue is answered by conduit, and not passed on.
+    let (status, answer, last) = slow_upload(
+        http_port,
+        "buf.test",
+        "Expect: 100-continue\r\n",
+        &body,
+        false,
+    );
+    assert_eq!((status, answer), (200, want(&body)));
+    let s = last_seen("buf.test");
+    assert!(s.header_at >= last && !s.expect, "{s:?}");
+
+    // Over max_body_size while buffering: 413, and the upstream never hears of it.
+    let before = seen.lock().unwrap().len();
+    let (status, _, _) = slow_upload(http_port, "limit.test", "", &body, true);
+    // The 413 may be lost to the reset of a connection whose body was cut off; the access
+    // log has it either way.
+    assert!(status == 413 || status == 0, "{status}");
+    wait_until("the 413 in the access log", Duration::from_secs(5), || {
+        std::fs::read_to_string(dir.join("access.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("\"limit.test\"") && l.contains("\"status\":413"))
+    });
+    assert_eq!(seen.lock().unwrap().len(), before);
+    let journal = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(!journal.contains("ERROR"), "{journal}");
+
+    // From an HTTP/2 client (with and without a content-length), to HTTP/1.1 and h2c upstreams.
+    for host in ["buf.test", "h2.test", "h2s.test"] {
+        for with_length in [true, false] {
+            let (status, answer, last) = slow_upload_h2(http_port, host, &body, with_length);
+            assert_eq!(
+                (status, answer),
+                (200, want(&body)),
+                "{host}, length {with_length}"
+            );
+            let early = last_seen(host).header_at < last;
+            assert_eq!(early, host == "h2s.test", "{host}, length {with_length}");
+        }
+    }
+    // HTTP/1.1 to the h2c upstream, Expect answered by conduit.
+    let (status, answer, last) = slow_upload(
+        http_port,
+        "h2.test",
+        "Expect: 100-continue\r\n",
+        &body,
+        true,
+    );
+    assert_eq!((status, answer), (200, want(&body)));
+    let s = last_seen("h2.test");
+    assert!(s.header_at >= last && !s.expect, "{s:?}");
+
+    // A dead backend: the next one gets the whole buffered body.
+    for i in 0..4 {
+        let body = noise(150 * 1024, 10 + i);
+        let (status, answer, _) = slow_upload(http_port, "retry.test", "", &body, i % 2 == 1);
+        assert_eq!((status, answer), (200, want(&body)), "attempt {i}");
+        assert_eq!(last_seen("retry.test").len, body.len());
+    }
+}

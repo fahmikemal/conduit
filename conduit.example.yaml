@@ -83,6 +83,9 @@ defaults:
   upstream_idle_timeout: 60s        # pooled upstream connection lifetime while idle
   keepalive_timeout: 75s            # idle client connection between requests (as nginx)
   max_body_size: 2000m              # 413 above this
+  # request_buffering: off          # read a request body up to this size (e.g. 1m) before the
+                                    # upstream is connected, in memory (nginx's
+                                    # proxy_request_buffering); larger ones stream. Default off
   compression: true                 # gzip text responses the upstream left uncompressed
                                     # (never text/event-stream; streams flushed per piece)
   # forwarded_for: append           # X-Forwarded-For: append (client's entries + its address,
@@ -458,6 +461,8 @@ sites:
     hosts: [academy.example.com]
     upstream: http://10.0.0.23:80
     max_body_size: 4096m
+    request_buffering: 2m           # PHP gets a form only once it is all in: a slow client
+                                    # holds no PHP worker while it uploads
     read_timeout: 600s
     write_timeout: 600s
     plugins:

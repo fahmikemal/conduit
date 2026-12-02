@@ -18,6 +18,14 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   for subdomains); every other host no site serves gets no answer (444). A page made for
   your own names is then not shown under a domain someone else points at your address, nor
   for the bare address. Also in the console's Unknown hosts settings.
+- `request_buffering: <size>` (per site, or in `defaults`; off by default): the request body
+  is read before the upstream is connected, so a slow upload no longer holds an upstream
+  connection and the application worker behind it (nginx's `proxy_request_buffering`,
+  which NPM has on). In memory, up to the size; a larger body streams from where the reading
+  stopped. `Expect: 100-continue` is answered by conduit, a 60-second pause in the body is
+  408, a body over `max_body_size` is refused before the upstream hears of it, and a dead
+  backend's successor gets the same body. gRPC and upgrades are never buffered. Through a
+  small Pingora patch, since upstream's `early_body_buffer` is not released.
 
 ### Fixed
 - An HTTP/2 request body that ends with an empty frame (browsers send one after a `fetch`

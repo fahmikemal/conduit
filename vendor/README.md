@@ -28,11 +28,14 @@ the earlier fork patches; the new H2 change and its validation are documented se
 - The `Dockerfile` copies `vendor/` into the release build. `.dockerignore` drops `.git` and
   `target` inside it.
 - `.graphifyignore` excludes `vendor/pingora/` from the graph. This file stays in.
-- Besides the fork commits, `scripts/prepare-vendor.sh` applies seven checked-in patches over
+- Besides the fork commits, `scripts/prepare-vendor.sh` applies eight checked-in patches over
   the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below),
   `pingora-pre-handshake-plaintext.patch`, `pingora-compression-flush.patch`,
   `pingora-h1-header-timeout.patch`, `pingora-h1-upgrade-body-race.patch`,
-  `pingora-idle-reuse-kernel-check.patch` and `pingora-h1-empty-body-end.patch` (below).
+  `pingora-idle-reuse-kernel-check.patch`, `pingora-h1-empty-body-end.patch` and
+  `pingora-request-body-buffer.patch` (below). The script recognises the series as applied
+  as a whole (later patches change lines earlier ones use as context), so running it again
+  changes nothing, and it refuses a tree that is only partly patched.
 
 ## Patches
 
@@ -197,6 +200,28 @@ instead of ERROR: it is the client's doing, like a failed TLS handshake. Tests:
 `send_body_to1_empty_end_only_ends_the_body` in `pingora-proxy` (fails without the patch: two
 last chunks), conduit's e2e `h2_empty_end_of_body_is_not_a_warning` (fails without it: the
 WARN, and a second upstream connection after the chunked request).
+
+### `pingora-request-body-buffer.patch`
+
+`Session::set_buffered_request_body(bytes)`: request body bytes the application already read
+from the client, for conduit's `request_buffering` (the body is read before an upstream is
+chosen). Every upstream attempt, HTTP/1.1, HTTP/2 or custom, sends these bytes first, through
+the request body filters, and then streams whatever of the body is still unread. Before, the
+only bytes an attempt could start with were the retry buffer, which holds 64 KiB and drops
+everything when a body is larger, so a body read ahead of time could not be forwarded.
+
+The default retry policy (`error_while_proxy`) also refuses a retry when only the start of the
+body was buffered, since the rest was streamed and cannot be sent again; a whole buffered body
+of an idempotent request may be retried. Test: `buffered_request_body_is_replayed_and_partial_bodies_are_not_retried`
+in `pingora-proxy`; conduit's e2e `request_buffering` fails without the patch (the upstream
+gets no body).
+
+Upstream has a larger feature for the same need, `early_body_buffer` (cloudflare/pingora
+`da2af11`, October 2026, not in a release): a trait hook that buffers before
+`request_filter`, behind a cargo feature, with handling for subrequests, custom upstreams
+and H2 replays that depends on other `main` changes; 16 of its hunks do not apply to 0.9.1.
+This patch takes only what conduit needs. When conduit moves to a Pingora release with
+`early_body_buffer`, `request_buffering` can move onto it and this patch be dropped.
 
 ### Known gap: the CA is not in `HttpPeer`'s reuse key
 

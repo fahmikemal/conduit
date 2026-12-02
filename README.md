@@ -13,7 +13,7 @@ The design follows Pingora's own model (`ProxyHttp` hooks, load balancer, backgr
 rather than imitating nginx.
 
 > **Status:** pre-1.0, used in production since November 2026.
-> The current source passes 247 unit, 47 end-to-end and 32 management integration tests
+> The current source passes 248 unit, 48 end-to-end and 32 management integration tests
 > (plus the ignored ACME runs against Pebble, for HTTP-01 and DNS-01 through Cloudflare,
 > RFC 2136 to BIND and a command, and the CrowdSec, slowloris and H2 soak runs). The
 > 27 November release passed the seven-minute soak, 18 of 18 checks
@@ -34,7 +34,8 @@ rather than imitating nginx.
   Caddy, Cloudflare Spectrum), only from trusted senders.
 - Cleartext HTTP/2 to clients (`listen.h2c`) next to HTTP/1.1, and TCP keepalive on client
   connections.
-- Force HTTPS, HSTS, body size limits and timeouts per site.
+- Force HTTPS, HSTS, body size limits and timeouts per site; optional request buffering, so a
+  slow upload holds no upstream connection (`request_buffering`).
 - WebSocket and other protocol upgrades (`upgrade: websocket | any | off`). `any` covers
   non-WebSocket upgrades such as headscale/Tailscale.
 - Compression of text responses the upstream left uncompressed.

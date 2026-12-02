@@ -32,6 +32,9 @@ pub struct Site {
     pub force_https: bool,
     pub hsts: Option<HeaderValue>,
     pub max_body: Option<u64>,
+    /// `request_buffering`: how much of a request body is read before the upstream is
+    /// connected. `None`: the body streams.
+    pub request_buffering: Option<u64>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
@@ -600,6 +603,7 @@ fn compile_site(
         force_https: sc.force_https,
         hsts: header("hsts", &sc.hsts)?,
         max_body: sc.max_body_size.unwrap_or(d.max_body_size).0,
+        request_buffering: sc.request_buffering.unwrap_or(d.request_buffering).0,
         connect_timeout: sc.connect_timeout.unwrap_or(d.connect_timeout).0,
         read_timeout,
         write_timeout: sc.write_timeout.unwrap_or(d.write_timeout).0,

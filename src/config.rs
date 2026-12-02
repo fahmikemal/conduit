@@ -1267,6 +1267,9 @@ pub struct Defaults {
     /// own `Keep-Alive: timeout=` is not followed.
     pub keepalive_timeout: Dur,
     pub max_body_size: Size,
+    /// How much of a request body conduit reads before it connects to the upstream
+    /// (nginx's `proxy_request_buffering`, held in memory). Default `off`: the body streams.
+    pub request_buffering: RequestBuffering,
     /// gzip text-like responses the upstream left uncompressed.
     pub compression: bool,
     /// `Server` header of every response, sent exactly as written (no version is added). It
@@ -1418,6 +1421,7 @@ impl Default for Defaults {
             upstream_idle_timeout: Dur(Duration::from_secs(60)),
             keepalive_timeout: Dur(Duration::from_secs(75)),
             max_body_size: Size(Some(2000 << 20)),
+            request_buffering: RequestBuffering::default(),
             compression: true,
             server_header: ServerHeader::default(),
             forwarded_for: ForwardedFor::Append,
@@ -1737,6 +1741,9 @@ pub struct SiteConfig {
     pub hsts: Option<String>,
     #[serde(default)]
     pub max_body_size: Option<Size>,
+    /// Overrides `defaults.request_buffering` for this site.
+    #[serde(default)]
+    pub request_buffering: Option<RequestBuffering>,
     #[serde(default)]
     pub connect_timeout: Option<Dur>,
     #[serde(default)]
@@ -1781,6 +1788,36 @@ pub struct SiteConfig {
     /// Keep upstream responses in the shared cache (`cache:` section).
     #[serde(default)]
     pub cache: Option<SiteCacheConfig>,
+}
+
+/// `request_buffering`: `off` (or `false`, `0`), or a size such as `1m`. A request body up to
+/// that size is read whole before the upstream is connected; a larger one is sent from where
+/// the reading stopped, streamed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestBuffering(pub Option<u64>);
+
+impl<'de> Deserialize<'de> for RequestBuffering {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Num(u64),
+            Str(String),
+        }
+        let bytes = match Raw::deserialize(d)? {
+            Raw::Bool(false) => 0,
+            Raw::Bool(true) => {
+                return Err(de::Error::custom(
+                    "request_buffering takes a size such as 1m, or off",
+                ));
+            }
+            Raw::Num(n) => n,
+            Raw::Str(s) if matches!(s.trim(), "off" | "false") => 0,
+            Raw::Str(s) => crate::units::parse_size(&s).map_err(de::Error::custom)?,
+        };
+        Ok(RequestBuffering((bytes != 0).then_some(bytes)))
+    }
 }
 
 /// A site's `upgrade:` setting.
@@ -3159,6 +3196,43 @@ sites:
     }
 
     #[test]
+    fn request_buffering_values() {
+        for (text, want) in [
+            ("off", None),
+            ("false", None),
+            ("0", None),
+            ("1m", Some(1 << 20)),
+            ("512k", Some(512 << 10)),
+            ("4096", Some(4096)),
+        ] {
+            let b: RequestBuffering = yaml(text).unwrap();
+            assert_eq!(b.0, want, "{text}");
+        }
+        for bad in ["true", "on", "1t", "-1"] {
+            assert!(yaml::<RequestBuffering>(bad).is_err(), "{bad}");
+        }
+        let c = parse(
+            r#"
+listen: { http: ["127.0.0.1:8080"] }
+defaults: { request_buffering: 1m }
+sites:
+  - id: a
+    hosts: [a.example.com]
+    upstream: http://127.0.0.1:3000
+  - id: b
+    hosts: [b.example.com]
+    upstream: http://127.0.0.1:3000
+    request_buffering: off
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.defaults.request_buffering.0, Some(1 << 20));
+        assert_eq!(c.sites[0].request_buffering, None);
+        assert_eq!(c.sites[1].request_buffering, Some(RequestBuffering(None)));
+        assert_eq!(Defaults::default().request_buffering.0, None);
+    }
+
+    #[test]
     fn plugins_parse() {
         let c = parse(
             r#"
@@ -3302,6 +3376,9 @@ sites:
         assert_eq!(headscale.upgrade_idle_timeout, Duration::from_secs(900));
         // the default is the site's read_timeout
         assert_eq!(grafana.upgrade_idle_timeout, grafana.read_timeout);
+        let academy = built.runtime.router.lookup("academy.example.com").unwrap();
+        assert_eq!(academy.request_buffering, Some(2 << 20));
+        assert_eq!(grafana.request_buffering, None);
         // 3 named pools, 11 written in sites and 2 in proxy rules
         assert_eq!(built.runtime.pools.len(), 16);
         let w: Vec<_> = built

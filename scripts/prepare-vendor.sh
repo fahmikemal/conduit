@@ -14,6 +14,9 @@
 # - pingora-h1-empty-body-end.patch: an HTTP/2 client's empty end of a request body only ends
 #   the HTTP/1 upstream body (no WARN, no second last chunk); a failed client H2 handshake is
 #   logged at debug.
+# - pingora-request-body-buffer.patch: Session::set_buffered_request_body, a request body the
+#   application read before choosing the upstream, sent first on every attempt (conduit's
+#   request_buffering).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,7 +29,7 @@ patches=(
   vendor/pingora-h2-reuse.patch vendor/pingora-pre-handshake-plaintext.patch
   vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch
   vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch
-  vendor/pingora-h1-empty-body-end.patch
+  vendor/pingora-h1-empty-body-end.patch vendor/pingora-request-body-buffer.patch
 )
 
 # Whether the whole series is already applied: undone last patch first, on a copy of the

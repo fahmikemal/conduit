@@ -141,6 +141,13 @@ const SITE: &[Field] = &[
         "10m",
     ),
     f(
+        "request_buffering",
+        "Request buffering",
+        "size",
+        "Read a request body up to this size before connecting to the upstream (in memory); larger ones stream. 0: off. Default: defaults.request_buffering",
+        "1m",
+    ),
+    f(
         "connect_timeout",
         "Connect timeout",
         "duration",
@@ -640,6 +647,16 @@ const SINGLES: &[Single] = &[
                     "100m",
                 ),
                 "2000m",
+            ),
+            d(
+                f(
+                    "request_buffering",
+                    "Request buffering",
+                    "size",
+                    "Read a request body up to this size before connecting to the upstream (in memory); larger ones stream. 0: off",
+                    "1m",
+                ),
+                "0",
             ),
             d(
                 f(

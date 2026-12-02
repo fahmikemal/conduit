@@ -153,8 +153,10 @@ itself, which ends it.
 10. **File/cache eligibility.** Determine whether to attempt file lookup or enable the
     response cache after the plugin chain. File lookup and serving happen after AppSec
     in step 12.
-11. **CrowdSec AppSec**, for sites with `crowdsec: { appsec: true }`, once every plugin let
-    the request through.
+11. **Request buffering** (`request_buffering`), then **CrowdSec AppSec** for sites with
+    `crowdsec: { appsec: true }`, once every plugin let the request through. With
+    `request_buffering`, the body is read here, before any backend is chosen (see
+    [Request buffering](#request-buffering)); AppSec then gets that body.
 12. **Answer:** a file, or the request is proxied: a backend is chosen from the pool (a
     `proxy` rule's or the site's), the request headers are set, and the request is sent.
     A body larger than `max_body_size` without `Content-Length` (chunked) is cut off with
@@ -332,10 +334,36 @@ Defaults for every site; most can be overridden per site.
 | `upstream_idle_timeout` | `60s` | no | How long an idle upstream connection waits in the pool for reuse. |
 | `keepalive_timeout` | `75s` | no | How long an idle HTTP/1.1 client connection waits for its next request, in whole seconds (at least 1). A client's own `Keep-Alive: timeout=` is not followed. |
 | `max_body_size` | `2000m` | yes | Largest request body. `0`: unlimited. See [step 8 and 12](#2-how-a-request-is-handled). |
+| `request_buffering` | `off` | yes | Read a request body up to this size (e.g. `1m`) before the upstream is connected, in memory. `off`, `false` or `0`: the body streams. See [Request buffering](#request-buffering). |
 | `compression` | `true` | yes | Compress text-like responses the upstream left uncompressed. See [section 14](#14-compression). |
 | `server_header` | `conduit` | no | The `Server` header of every response, sent exactly as written; it replaces the upstream's. `off` (or `false`): conduit sends none, and the upstream's passes through. 1 to 64 printable ASCII characters without surrounding spaces. |
 | `forwarded_for` | `append` | yes | The `X-Forwarded-For` sent upstream. `append`: the client's own entries, then the real client address (nginx's `$proxy_add_x_forwarded_for`). `replace`: the real client address alone (nginx's `$remote_addr`). See [section 12](#12-headers-conduit-adds-and-passes). |
 | `block_page` | on | yes | What a refused client sees: a page with the reason, the URL, the time and the request id, or JSON for API clients. `off` (or `false`): the plain status page. See [Block page](#block-page); a site's `block_page` overrides the keys it sets. |
+
+### Request buffering
+
+By default a request body streams: the upstream gets the request header at once, then the
+body as the client sends it, so a slow upload keeps an upstream connection (and, behind it,
+a PHP worker or an application thread) busy the whole time. With `request_buffering: <size>`
+conduit reads the body first and connects to the upstream only when it is in, which is
+nginx's default `proxy_request_buffering on`:
+
+- A body up to the size is held in memory and sent whole. Every client being buffered at
+  once can hold up to the size each, so keep it modest (`1m` to a few `m`); nginx keeps
+  bodies above `client_body_buffer_size` in temporary files, conduit does not.
+- A body whose `Content-Length` is above the size is not buffered: it streams as before. A
+  body without a length (chunked, or HTTP/2 without `content-length`) is read until the
+  size; if more follows, what was read goes first and the rest streams.
+- `Expect: 100-continue` is answered by conduit, and the header is not passed upstream.
+- A pause of 60 seconds between two pieces of the body ends the request with 408 (nginx's
+  `client_body_timeout`). A body above `max_body_size` is refused with 413 while it is read,
+  and the upstream never sees it.
+- When a backend refuses the connection, the next one gets the same buffered body.
+- Not buffered: gRPC (`application/grpc*`, whose messages the upstream answers while they
+  flow), protocol upgrades, and requests without a body.
+- With AppSec on the site, AppSec gets the buffered body when it is within AppSec's own
+  body limit, also for a chunked body or one sent after `100 Continue`, which AppSec alone
+  never inspects.
 
 ### Block page
 
@@ -892,6 +920,7 @@ sites:
 | `force_https` | `false` | Answer plain HTTP requests with a 301 to HTTPS. |
 | `hsts` | unset | `Strict-Transport-Security` value added to every HTTPS response. |
 | `max_body_size` | `defaults.max_body_size` | Largest request body; `0`: unlimited. |
+| `request_buffering` | `defaults.request_buffering` | Read a request body up to this size before connecting to the upstream; `off`: stream ([Request buffering](#request-buffering)). |
 | `connect_timeout` | `defaults.connect_timeout` | |
 | `read_timeout` | `defaults.read_timeout` | |
 | `write_timeout` | `defaults.write_timeout` | |
@@ -2200,6 +2229,7 @@ too.
 | 404 | unknown host without `default_site.page`; a missing file |
 | 405 | a non-GET/HEAD request to a site that only serves files |
 | 412, 416, 304, 206 | conditional and range requests for files |
+| 408 | a body being buffered (`request_buffering`) paused for 60 seconds |
 | 413 | a body above `max_body_size` |
 | 421 | an mTLS site reached over a connection made for another host |
 | 429 | `rate_limit`, `concurrency` (configurable) |
@@ -2350,6 +2380,7 @@ Metrics:
 | `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | `real_ip` (top level, or per site) |
 | `root`, `alias`, `index`, `try_files`, `autoindex`, `gzip_static` | `files:` (`root`, `strip_prefix`, `index`, `try_files`, `browse`, `precompressed`) |
 | `client_max_body_size` | `max_body_size` |
+| `proxy_request_buffering on;` with `client_body_buffer_size` | `request_buffering: <size>` (memory only); `proxy_request_buffering off;`: the default |
 | `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout` | `connect_timeout`, `read_timeout`, `write_timeout` |
 | `proxy_http_version 1.1; proxy_set_header Upgrade ...` | nothing for WebSocket; `upgrade: any` for other protocols |
 | `gzip on;` | `compression` (on by default). `gzip_types` has no counterpart: the text-like types of [section 14](#14-compression) are compressed, never `text/event-stream`, and streams are flushed piece by piece |
@@ -2369,6 +2400,7 @@ Metrics:
   | | nginx | conduit |
   |---|---|---|
   | request body limit | 1m | 2000m |
+  | request body buffering | on (memory, then temporary files) | off (`request_buffering`, memory only) |
   | connect timeout | 60s | 10s |
   | read / send timeouts | 60s | 90s |
   | `Host` to upstream | `$proxy_host` (the upstream's name) | the client's `Host` |

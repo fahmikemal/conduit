@@ -111,6 +111,8 @@ pub struct Ctx {
     upstream_header: Option<Duration>,
     upstream_status: Option<u16>,
     request_body: u64,
+    /// What `request_buffering` read before the upstream was chosen.
+    buffered: Buffered,
     /// What refused the client, if something did.
     blocked_by: Option<&'static str>,
     /// What plugins left for the request: in-flight counts (`concurrency`, released when
@@ -167,6 +169,7 @@ impl Ctx {
             upstream_header: None,
             upstream_status: None,
             request_body: 0,
+            buffered: Buffered::No,
             blocked_by: None,
             fx: Effects::default(),
             replacing: Vec::new(),
@@ -658,6 +661,103 @@ fn with_view<R>(
     }))
 }
 
+/// What `request_buffering` read of a request body before the upstream was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Buffered {
+    /// Nothing: the body streams, or there is none.
+    No,
+    /// The whole body.
+    Whole(Bytes),
+    /// Its start, up to the site's size; the rest streams.
+    Start,
+}
+
+/// The longest pause between two pieces of a body being buffered: nginx's default
+/// `client_body_timeout`, and Pingora's own HTTP/1 read timeout.
+const BODY_READ_IDLE: Duration = Duration::from_secs(60);
+
+fn content_length(req: &RequestHeader) -> Option<u64> {
+    req.headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn expects_continue(req: &RequestHeader) -> bool {
+    req.headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
+/// gRPC (and gRPC-Web) bodies are message streams the upstream answers while they flow.
+fn is_grpc(req: &RequestHeader) -> bool {
+    req.headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"))
+}
+
+/// `request_buffering`: read the request body, up to the site's size, before an upstream is
+/// connected, so a slow upload holds no upstream connection (nginx's
+/// `proxy_request_buffering`). Pingora sends the bytes first on every attempt and then
+/// streams whatever is still unread. A body whose declared length is over the size, a
+/// protocol upgrade and gRPC are not buffered.
+async fn buffer_body(session: &mut Session, site: &Site) -> Result<Buffered> {
+    let Some(limit) = site.request_buffering else {
+        return Ok(Buffered::No);
+    };
+    let req = session.req_header();
+    let declared = content_length(req);
+    let skip = declared.is_some_and(|n| n > limit) || is_grpc(req);
+    let continue_first = expects_continue(req);
+    if skip || session.is_upgrade_req() || session.is_body_empty() {
+        return Ok(Buffered::No);
+    }
+    if continue_first {
+        // The client waits for this before it sends the body; the upstream will not be asked.
+        session
+            .write_continue_response()
+            .await
+            .map_err(client_gone)?;
+    }
+    let max = site.max_body;
+    let mut buf = Vec::with_capacity(declared.unwrap_or(0).min(limit) as usize);
+    // Each refusal here is the client's doing (too slow, too big, gone): answered and logged
+    // in the access log, not written to the journal as an ERROR.
+    let complete = loop {
+        let chunk = match tokio::time::timeout(BODY_READ_IDLE, session.read_request_body()).await {
+            Ok(chunk) => chunk.map_err(|e| e.into_down())?,
+            Err(_) => {
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(408),
+                    "request body not received in time",
+                )
+                .into_down());
+            }
+        };
+        let Some(chunk) = chunk else {
+            break true;
+        };
+        buf.extend_from_slice(&chunk);
+        if max.is_some_and(|max| buf.len() as u64 > max) {
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(413),
+                "request body larger than max_body_size",
+            )
+            .into_down());
+        }
+        if buf.len() as u64 >= limit {
+            break session.is_body_done();
+        }
+    };
+    let body = Bytes::from(buf);
+    session.set_buffered_request_body(body.clone());
+    Ok(if complete {
+        Buffered::Whole(body)
+    } else {
+        Buffered::Start
+    })
+}
+
 /// CrowdSec AppSec, for sites that ask for it: the request's headers and, when it can be held
 /// and replayed upstream, its body go to AppSec, which may refuse the request.
 async fn appsec(session: &mut Session, ctx: &Ctx) -> Result<Option<Local>> {
@@ -674,7 +774,17 @@ async fn appsec(session: &mut Session, ctx: &Ctx) -> Result<Option<Local>> {
         return Ok(None);
     };
     let len = appsec.body_len(session.req_header());
-    let body = if len > 0 {
+    let body = if let Buffered::Whole(body) = &ctx.buffered {
+        // request_buffering already read it: AppSec gets it within its own body limit.
+        if appsec.body_fits(body.len()) {
+            body.clone()
+        } else {
+            Bytes::new()
+        }
+    } else if ctx.buffered == Buffered::Start {
+        // Only the start was read; the rest streams, so AppSec judges the headers alone.
+        Bytes::new()
+    } else if len > 0 {
         // Pingora sends what was read here to the upstream first (the retry buffer), so the
         // body is read once and forwarded whole.
         session.enable_retry_buffering();
@@ -1134,7 +1244,12 @@ impl ProxyHttp for Conduit {
         ctx.rt = Some(rt);
         let local = match step {
             Step::Answer(local) => Some(local),
-            _ => appsec(session, ctx).await?,
+            _ => {
+                if let Some(site) = ctx.site.clone() {
+                    ctx.buffered = buffer_body(session, &site).await?;
+                }
+                appsec(session, ctx).await?
+            }
         };
         if let Some(local) = local {
             ctx.blocked_by = local.blocked_by;
@@ -1223,6 +1338,8 @@ impl ProxyHttp for Conduit {
             pool.note_retry();
         }
         ctx.attempts += 1;
+        // A retry sends the body again through request_body_filter, which counts it anew.
+        ctx.request_body = 0;
         let t = lease.target();
         let upgrading = forwards_upgrade(site.upgrade, session);
         if upgrading && t.http_version == crate::config::UpstreamHttpVersion::Http2 {
@@ -1330,6 +1447,10 @@ impl ProxyHttp for Conduit {
                 ErrorType::HTTPStatus(502),
                 "upstream did not negotiate HTTP/2",
             ));
+        }
+        if ctx.buffered != Buffered::No && expects_continue(session.req_header()) {
+            // conduit answered `100 Continue` while it buffered the body.
+            up.remove_header(&header::EXPECT);
         }
         if session.is_upgrade_req()
             && ctx
