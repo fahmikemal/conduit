@@ -388,6 +388,10 @@ bouncer
   keeps being served. File stamps are taken before reading, so a key that arrives later triggers
   the next reload.
 - `conduit check` validates a config. Unknown keys are refused, so typos fail in `check`.
+- Packages: `scripts/build-deb.sh` (a `.deb` whose install on a running host is a graceful
+  upgrade; `scripts/deb-check.sh` tests install, upgrade under load, a failed upgrade, remove and
+  purge under systemd on Ubuntu 22.04) and `scripts/build-image.sh` (a container image on
+  `debian:trixie-slim`, unprivileged, ports 80/443 through a file capability).
 - OCSP stapling (`tls.ocsp_stapling`, on by default) for certificates that name a responder:
   answers checked against the issuer, refreshed halfway through their validity
   (`src/ocsp.rs`).
@@ -1157,7 +1161,6 @@ are implemented: see the [management guide](management.md), its
   2 December, is done (`request_buffering`, with nginx's spill to temporary files since
   3 December).
 - **Deferred:** CrowdSec captcha. CrowdSec and AppSec are not developed
-  further; what exists stays, and is optional during migration. Distribution packages
-  (`.deb` and runnable containers) remain separate from the current source and documentation validation.
+  further; what exists stays, and is optional during migration.
 - **Optional:** an HTTP/1→HTTP/1 fast path in the Pingora fork, in case parity with nginx is ever
   needed.

@@ -182,6 +182,41 @@ examples, in the [configuration reference](docs/configuration.md). A systemd uni
 a logrotate file are in [`deploy/`](deploy/), and the CrowdSec parser and scenarios are in
 [`deploy/crowdsec/`](deploy/crowdsec/).
 
+### Packages
+
+`scripts/build-release.sh` builds the release binary (Ubuntu 22.04 base, glibc 2.34 or newer,
+OpenSSL static) into `dist/conduit`; two scripts package it:
+
+```sh
+scripts/build-deb.sh      # dist/conduit_<version>_amd64.deb: /usr/bin/conduit, the systemd unit,
+                          # logrotate, CrowdSec files in /usr/share/conduit/crowdsec
+scripts/build-image.sh    # container image conduit:<version> on debian:trixie-slim
+```
+
+The `.deb` creates the `conduit` user and `/etc/conduit`, enables the unit and starts it once
+`/etc/conduit/conduit.yaml` exists. Installing a newer package on a running host is a graceful
+upgrade (`systemctl reload`): the new process checks the config and takes the listeners over
+without dropping a connection, and TLS sessions resume across it. If the new process cannot
+start, the package is still installed, a warning says so and the old process keeps serving.
+Removing the package stops conduit; `/etc/conduit`, `/var/lib/conduit` (certificates, keys,
+management database) and `/var/log/conduit` are kept, purge included.
+`scripts/deb-check.sh` runs all of that under systemd in an Ubuntu 22.04 container. A host
+installed by hand from `deploy/` moves to the package by installing it, then removing
+`/etc/systemd/system/conduit.service` and `/usr/local/bin/conduit` and running
+`systemctl daemon-reload && systemctl reload conduit`.
+
+The image runs as the unprivileged user `conduit`, binds 80 and 443 through a file capability,
+and keeps its state on a volume:
+
+```sh
+docker run -d --name conduit -p 80:80 -p 443:443 \
+  -v /etc/conduit:/etc/conduit:ro -v conduit-state:/var/lib/conduit conduit:latest
+```
+
+A container is replaced rather than upgraded in place; `docker stop` waits
+`server.shutdown_grace` (60 s by default) for requests in flight, so give it `-t 70`. The TLS
+ticket keys live on the volume, so clients still resume their sessions with the new container.
+
 ### HTTP/2 upstream
 
 HTTP/1.1 remains the upstream default. To connect to a cleartext HTTP/2 service:

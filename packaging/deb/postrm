@@ -1,0 +1,22 @@
+#!/bin/sh
+# conduit: certificates, ACME account, ticket keys and the management database in
+# /var/lib/conduit, and the logs in /var/log/conduit, are kept even on purge.
+set -e
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl disable conduit.service >/dev/null 2>&1 || true
+            systemctl daemon-reload || true
+        fi
+        echo "conduit: /etc/conduit, /var/lib/conduit (certificates, keys, management database)" \
+            "and /var/log/conduit are kept; remove them by hand if they are no longer needed." >&2
+        ;;
+esac
+
+exit 0

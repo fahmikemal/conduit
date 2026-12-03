@@ -30,6 +30,10 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
   cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
   can be buffered too. `conduit_request_bodies_buffered_total{where}`.
+- Packages: `scripts/build-deb.sh` builds a `.deb` (systemd unit, logrotate, CrowdSec files;
+  installing it on a running host reloads gracefully, a failed reload leaves the old process
+  serving) and `scripts/build-image.sh` a container image (`debian:trixie-slim`, unprivileged,
+  ports 80/443). `scripts/deb-check.sh` tests the package under systemd on Ubuntu 22.04.
 - OCSP stapling (`tls.ocsp_stapling`, on by default) for certificates that name an OCSP
   responder: the answer is checked against the issuer, refreshed halfway through its
   validity, and kept on a failed refresh until it expires. `conduit_tls_ocsp_*` metrics.

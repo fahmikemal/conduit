@@ -1,0 +1,14 @@
+#!/bin/sh
+# conduit: stop on removal only. An upgrade keeps the old process serving; postinst of the
+# new package reloads it gracefully.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop conduit.service || true
+        fi
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,33 @@
+# conduit as a container image, from a release binary (scripts/build-image.sh builds it from
+# dist/conduit). Runs as the unprivileged user `conduit`; the binary carries
+# cap_net_bind_service so it binds ports 80 and 443 under Docker and rootless Podman alike
+# (not with --security-opt no-new-privileges, which ignores file capabilities: then listen on
+# ports from 1024 up, or set the sysctl net.ipv4.ip_unprivileged_port_start=0). Mount the config at /etc/conduit/conduit.yaml
+# and keep /var/lib/conduit (ACME account and certificates, TLS ticket keys, management
+# database) on a volume. Graceful upgrades are a systemd/host feature; a container is
+# replaced instead, and docker stop's SIGTERM waits server.shutdown_grace for in-flight
+# requests (give `docker stop -t` more than that).
+FROM docker.io/library/debian:trixie-slim AS caps
+RUN apt-get update && apt-get install -y --no-install-recommends libcap2-bin
+COPY --chmod=0755 conduit /conduit
+RUN setcap cap_net_bind_service=+ep /conduit
+
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --user-group --home-dir /var/lib/conduit --no-create-home \
+    --shell /usr/sbin/nologin conduit \
+ && install -d -m 0700 -o conduit -g conduit /var/lib/conduit \
+ && install -d -m 0750 -o conduit -g conduit /var/log/conduit /run/conduit \
+ && install -d -m 0755 /etc/conduit /usr/share/doc/conduit
+COPY --from=caps /conduit /usr/bin/conduit
+COPY conduit.example.yaml LICENSE NOTICE /usr/share/doc/conduit/
+# Where tls.session_tickets keeps its keys by default (as systemd's StateDirectory= would).
+ENV STATE_DIRECTORY=/var/lib/conduit
+USER conduit
+VOLUME ["/var/lib/conduit"]
+EXPOSE 80 443 443/udp
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/conduit"]
+CMD ["run", "-c", "/etc/conduit/conduit.yaml"]

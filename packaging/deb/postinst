@@ -1,0 +1,43 @@
+#!/bin/sh
+# conduit: create the service user, then start on first install or hand the listeners over
+# to the new binary (systemctl reload: a graceful upgrade, no connection dropped) on upgrade.
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd conduit >/dev/null; then
+        useradd --system --user-group --home-dir /var/lib/conduit --no-create-home \
+            --shell /usr/sbin/nologin --comment "conduit reverse proxy" conduit
+    fi
+    if [ ! -d /etc/conduit ]; then
+        install -d -m 0750 -o root -g conduit /etc/conduit
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        if [ -z "$2" ]; then
+            systemctl enable conduit.service >/dev/null 2>&1 || true
+        fi
+        if [ -e /etc/systemd/system/conduit.service ]; then
+            echo "conduit: /etc/systemd/system/conduit.service overrides the packaged unit" \
+                "(/usr/lib/systemd/system/conduit.service); remove it to use the package's." >&2
+        fi
+        if systemctl is-active --quiet conduit.service; then
+            # The new process checks the config and takes the listeners over; if it cannot,
+            # the reload fails and the old process keeps serving.
+            if ! systemctl reload conduit.service; then
+                echo "conduit: the reload failed and the previous process is still serving;" \
+                    "see 'journalctl -u conduit', fix it, then 'systemctl reload conduit'." >&2
+            fi
+        elif [ -z "$2" ]; then
+            if [ -f /etc/conduit/conduit.yaml ]; then
+                systemctl start conduit.service || \
+                    echo "conduit: not started; see 'journalctl -u conduit'." >&2
+            else
+                echo "conduit: write /etc/conduit/conduit.yaml (example in" \
+                    "/usr/share/doc/conduit/conduit.example.yaml), then 'systemctl start conduit'." >&2
+            fi
+        fi
+    fi
+fi
+
+exit 0
