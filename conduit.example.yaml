@@ -38,6 +38,8 @@ listen:
   # tcp_keepalive: { idle: 60s, interval: 10s, count: 6 }   # notice vanished clients
   # http1_pipelining: true          # answer pipelined HTTP/1.1 requests in order; off, the
                                     # first is answered and the connection closes
+  # h2_websocket: true              # browsers open WebSockets on their HTTP/2 connection
+                                    # (RFC 8441); upstreams still get HTTP/1.1 upgrades
 
 # /metrics (Prometheus), /healthz, /status (JSON) and POST /cache/purge?site=<id>[&prefix=/p]
 # (drops a site's cached responses, or those whose path and query start with the prefix,

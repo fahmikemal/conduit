@@ -30,6 +30,10 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
   cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
   can be buffered too. `conduit_request_bodies_buffered_total{where}`.
+- `listen.h2_websocket` (off by default): WebSocket over HTTP/2 (RFC 8441). Browsers open
+  WebSockets as streams of their HTTP/2 connection instead of new HTTP/1.1 connections;
+  conduit passes each to the upstream as an ordinary HTTP/1.1 upgrade. Tested with Chromium.
+  Through a Pingora patch (`pingora-h2-websocket.patch`).
 - `notify:` messages to a person, POSTed as JSON, to an ntfy topic or to a Slack-style chat
   (Slack, Mattermost, Rocket.Chat, Discord): a backend that fails its health checks or
   recovers, a reload that fails, an ACME order that fails (1st, 2nd, 4th... time in a row), a

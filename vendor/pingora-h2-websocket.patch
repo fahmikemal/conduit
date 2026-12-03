@@ -1,0 +1,144 @@
+--- a/pingora-core/src/protocols/http/v2/server.rs
++++ b/pingora-core/src/protocols/http/v2/server.rs
+@@ -291,6 +291,20 @@
+     pub write_timeout: Option<Duration>,
+     // How long to wait when draining (discarding) request body
+     total_drain_timeout: Option<Duration>,
++    // An extended CONNECT for `:protocol: websocket` (RFC 8441), and whether its upstream
++    // answered 101: the stream then carries the WebSocket bytes both ways.
++    websocket: bool,
++    upgraded: bool,
++}
++
++/// Whether `req` is an RFC 8441 WebSocket: an extended CONNECT with `:protocol: websocket`
++/// (only possible when the server enabled the extended CONNECT protocol setting).
++pub fn is_websocket_connect(req: &RequestHeader) -> bool {
++    req.method == http::Method::CONNECT
++        && req
++            .extensions
++            .get::<h2::ext::Protocol>()
++            .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
+ }
+ 
+ /// The outcome of accepting the next event on an HTTP/2 downstream connection.
+@@ -486,7 +500,10 @@
+             return Ok(Some(H2Accept::Rejected));
+         }
+ 
++        let websocket = is_websocket_connect(&request_header);
+         Ok(Some(H2Accept::Session(HttpSession {
++            websocket,
++            upgraded: false,
+             request_header,
+             request_body_reader,
+             send_response,
+@@ -626,6 +643,17 @@
+             return Ok(());
+         }
+ 
++        if self.websocket
++            && header.status == StatusCode::SWITCHING_PROTOCOLS
++            && self.response_written.is_none()
++        {
++            // RFC 8441 section 5: the upstream's 101 is the extended CONNECT's 2xx. The
++            // HTTP/1 handshake headers have no meaning on an HTTP/2 stream.
++            header.set_status(StatusCode::OK)?;
++            header.remove_header(&HeaderName::from_static("sec-websocket-accept"));
++            self.upgraded = true;
++        }
++
+         if header.status.is_informational() {
+             // ignore informational response 1xx header because send_response() can only be called once
+             // https://github.com/hyperium/h2/issues/167
+@@ -724,6 +752,16 @@
+         self.write_response_header(Box::new(header.clone()), end)
+     }
+ 
++    /// Whether this stream is an RFC 8441 WebSocket (extended CONNECT, `:protocol: websocket`).
++    pub fn is_websocket(&self) -> bool {
++        self.websocket
++    }
++
++    /// Whether the WebSocket was accepted: the upstream's 101 went out as 200.
++    pub fn was_upgraded(&self) -> bool {
++        self.upgraded
++    }
++
+     // TODO: trailer
+ 
+     /// Mark the session end. If no `end` flag is already set before this call, this call will
+@@ -763,6 +801,16 @@
+                     Some(d) => {
+                         if !d.is_empty() {
+                             self.write_body(d, end).await.map_err(|e| e.into_down())?;
++                        }
++                        end
++                    }
++                    None => end,
++                },
++                HttpTask::UpgradedBody(data, end) if self.upgraded => match data {
++                    // An RFC 8441 WebSocket: the upgraded bytes are the stream's DATA.
++                    Some(d) => {
++                        if !d.is_empty() {
++                            self.write_body(d, end).await.map_err(|e| e.into_down())?;
+                         }
+                         end
+                     }
+--- a/pingora-core/src/protocols/http/server.rs
++++ b/pingora-core/src/protocols/http/server.rs
+@@ -791,7 +791,8 @@
+     pub fn is_upgrade_req(&self) -> bool {
+         match self {
+             Self::H1(s) => s.is_upgrade_req(),
+-            Self::H2(_) => false,
++            // An RFC 8441 WebSocket is the HTTP/2 form of an upgrade request.
++            Self::H2(s) => s.is_websocket(),
+             Self::Subrequest(s) => s.is_upgrade_req(),
+             Self::Custom(s) => s.is_upgrade_req(),
+         }
+@@ -805,7 +806,9 @@
+     pub fn is_upgrade(&self, header: &ResponseHeader) -> Option<bool> {
+         match self {
+             Self::H1(s) => s.is_upgrade(header),
+-            Self::H2(_) => None,
++            Self::H2(s) => s
++                .is_websocket()
++                .then(|| super::v1::common::is_upgrade_resp(header)),
+             Self::Subrequest(s) => s.is_upgrade(header),
+             Self::Custom(s) => {
+                 if s.is_upgrade_req() {
+@@ -821,7 +824,7 @@
+     pub fn was_upgraded(&self) -> bool {
+         match self {
+             Self::H1(s) => s.was_upgraded(),
+-            Self::H2(_) => false,
++            Self::H2(s) => s.was_upgraded(),
+             Self::Subrequest(s) => s.was_upgraded(),
+             Self::Custom(s) => s.was_upgraded(),
+         }
+--- a/pingora-proxy/src/lib.rs
++++ b/pingora-proxy/src/lib.rs
+@@ -385,6 +385,9 @@
+             .as_ref()
+             .is_some_and(|opts| opts.allow_connect_method_proxying)
+             && downstream_session.req_header().method == Method::CONNECT
++            // An RFC 8441 WebSocket (extended CONNECT, which the h2 server accepts only when
++            // the application enabled it) is an upgrade, proxied as an HTTP/1 one.
++            && !downstream_session.is_upgrade_req()
+         {
+             downstream_session
+                 .respond_error(405)
+--- a/pingora-proxy/src/proxy_h1.rs
++++ b/pingora-proxy/src/proxy_h1.rs
+@@ -114,7 +114,10 @@
+             }
+         }
+ 
+-        if let Err(e) = finalize_h1_upstream_request_framing(&mut req, !session.is_body_empty()) {
++        // An upgrade request has no HTTP body: what follows a 101 is the upgraded protocol's
++        // (an HTTP/2 WebSocket's stream stays open for it, which is not a body to frame).
++        let has_body = !session.is_body_empty() && !is_h1_upgrade_req(&req);
++        if let Err(e) = finalize_h1_upstream_request_framing(&mut req, has_body) {
+             return (false, true, Some(e));
+         }
+ 

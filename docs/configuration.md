@@ -199,6 +199,7 @@ Process settings, read at start only.
 | `https` | `[]` | Addresses for HTTPS. HTTP/2 is offered over ALPN next to HTTP/1.1. |
 | `h2c` | `false` | Cleartext HTTP/2 on the `http` addresses, with prior knowledge (RFC 9113 §3.3): a connection that opens with the HTTP/2 preface speaks HTTP/2, any other HTTP/1.1. For gRPC or HTTP/2 clients behind a load balancer that ends TLS. There is no `Upgrade: h2c`. |
 | `proxy_protocol` | unset | PROXY protocol from layer-4 load balancers on some addresses; keys below. |
+| `h2_websocket` | `false` | WebSocket over HTTP/2 (RFC 8441): conduit offers the extended CONNECT protocol on HTTP/2 connections (TLS and `h2c`), so a browser opens a WebSocket as one more stream of the connection it already has instead of a new HTTP/1.1 connection with its own TLS handshake. See [section 13](#13-protocol-upgrades-websocket-and-others). |
 | `http1_pipelining` | `false` | HTTP/1.1 pipelining (RFC 9112 §9.3.2): requests a client sends before reading the previous response are answered in order, one after another. Off (Pingora's default), the first request is answered, the connection then closes, and the client sends the rest again on a new connection, which RFC 9112 expects clients to do. Browsers do not pipeline; turn it on for clients that do (some HTTP/1.1 libraries, load testers, IoT devices). |
 | `tcp_keepalive` | unset (system default, usually off) | TCP keepalive on accepted connections, so clients that vanished without closing (a NAT timeout, a lost mobile link) are noticed on idle WebSocket, gRPC or keep-alive connections. Keys below. |
 
@@ -2265,6 +2266,17 @@ Once the upstream answers `101 Switching Protocols`:
   bytes. A connection still open when the process stops or is replaced is logged too.
 
 WebSockets are upgrades of HTTP/1.1 requests; upgraded upstream connections use HTTP/1.1.
+
+With `listen.h2_websocket: true` a client on an HTTP/2 connection may also open a WebSocket as
+an extended CONNECT with `:protocol: websocket` (RFC 8441), which Chrome and Firefox do
+whenever the server offers it. conduit turns each one into the HTTP/1.1 handshake the
+upstream expects (`GET` with `Upgrade: websocket`, `Connection: Upgrade` and a fresh
+`Sec-WebSocket-Key`; `Sec-WebSocket-Version`, `-Protocol` and `-Extensions` as the client sent
+them) and the upstream's `101` into the `200` that opens the stream; after that the
+WebSocket's bytes travel as the stream's DATA frames. Everything above applies the same way;
+the access log line reads `CONNECT` over `HTTP/2`, with status 200 and upstream status 101, and
+`conduit_streams_total{kind="websocket"}` counts it. A site with `upgrade: off` answers 400.
+Upstreams need nothing new. Off, browsers keep opening WebSockets over HTTP/1.1 as before.
 
 ## 14. Compression
 

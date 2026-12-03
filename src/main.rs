@@ -340,6 +340,12 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
     o.h1_header_timeout = Some(cfg.server.client_header_timeout.0);
     if let Some(app) = proxy.app_logic_mut() {
         app.server_options = Some(o);
+        if cfg.listen.h2_websocket {
+            // SETTINGS_ENABLE_CONNECT_PROTOCOL: without it clients never send `:protocol`.
+            let mut h2 = pingora::protocols::http::v2::server::default_h2_options();
+            h2.enable_connect_protocol();
+            app.h2_options = Some(h2);
+        }
     }
     for addr in &cfg.listen.http {
         proxy.add_listener(listener(addr, write_buffer, keepalive));

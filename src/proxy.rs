@@ -356,13 +356,45 @@ fn forwards_upgrade(mode: UpgradeMode, session: &Session) -> bool {
     session.is_upgrade_req()
         && match mode {
             UpgradeMode::Any => true,
-            UpgradeMode::Websocket => session
-                .req_header()
-                .headers
-                .get(header::UPGRADE)
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket")),
+            UpgradeMode::Websocket => is_websocket(session.req_header()),
             UpgradeMode::Off => false,
         }
+}
+
+/// A WebSocket handshake: HTTP/1.1 `Upgrade: websocket`, or its HTTP/2 form (RFC 8441).
+fn is_websocket(req: &RequestHeader) -> bool {
+    h2_websocket(req)
+        || req
+            .headers
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+/// An RFC 8441 WebSocket: an HTTP/2 extended CONNECT with `:protocol: websocket`
+/// (`listen.h2_websocket`). It reaches the upstream as an HTTP/1.1 upgrade.
+fn h2_websocket(req: &RequestHeader) -> bool {
+    pingora::protocols::http::v2::server::is_websocket_connect(req)
+}
+
+/// Turn an RFC 8441 WebSocket into the HTTP/1.1 handshake an upstream expects: `GET` with
+/// `Upgrade: websocket` and a fresh `Sec-WebSocket-Key` (HTTP/2 has none; the upstream's
+/// `Sec-WebSocket-Accept` is dropped on the way back). `Sec-WebSocket-Version`,
+/// `-Protocol` and `-Extensions` pass as the client sent them.
+fn h1_websocket_handshake(up: &mut RequestHeader) -> Result<()> {
+    up.set_method(Method::GET);
+    up.insert_header(header::UPGRADE, "websocket")?;
+    up.insert_header(header::CONNECTION, "Upgrade")?;
+    if !up.headers.contains_key(header::SEC_WEBSOCKET_VERSION) {
+        up.insert_header(header::SEC_WEBSOCKET_VERSION, "13")?;
+    }
+    let mut key = [0u8; 16];
+    openssl::rand::rand_bytes(&mut key)
+        .map_err(|e| Error::because(ErrorType::InternalError, "random WebSocket key", e))?;
+    up.insert_header(
+        header::SEC_WEBSOCKET_KEY,
+        openssl::base64::encode_block(&key),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn has_body(req: &RequestHeader) -> bool {
@@ -1050,12 +1082,7 @@ async fn respond(session: &mut Session, mut local: Local, ctx: &mut Ctx) -> Resu
 /// Events (`text/event-stream`, not to a HEAD request).
 fn stream_kind(req: &RequestHeader, resp: &ResponseHeader) -> Option<metrics::Stream> {
     if resp.status == http::StatusCode::SWITCHING_PROTOCOLS {
-        let websocket = req
-            .headers
-            .get(header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
-        return Some(if websocket {
+        return Some(if is_websocket(req) {
             metrics::Stream::WebSocket
         } else {
             metrics::Stream::Upgrade
@@ -1363,6 +1390,14 @@ impl ProxyHttp for Conduit {
         ctx.request_body = 0;
         let t = lease.target();
         let upgrading = forwards_upgrade(site.upgrade, session);
+        if h2_websocket(session.req_header()) && !upgrading {
+            // A CONNECT has no ordinary-request form to fall back to.
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(400),
+                "WebSocket on a site with upgrade: off",
+            )
+            .into_down());
+        }
         if upgrading && t.http_version == crate::config::UpstreamHttpVersion::Http2 {
             return Err(Error::explain(
                 ErrorType::HTTPStatus(400),
@@ -1472,6 +1507,9 @@ impl ProxyHttp for Conduit {
         if ctx.buffered != Buffered::No && expects_continue(session.req_header()) {
             // conduit answered `100 Continue` while it buffered the body.
             up.remove_header(&header::EXPECT);
+        }
+        if h2_websocket(session.req_header()) {
+            h1_websocket_handshake(up)?;
         }
         if session.is_upgrade_req()
             && ctx

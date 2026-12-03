@@ -46,7 +46,7 @@ const LAYOUT: Record<string, Group[]> = {
   ],
   listen: [
     { title: "Addresses", keys: ["http", "https"] },
-    { title: "HTTP", keys: ["h2c", "http1_pipelining"] },
+    { title: "HTTP", keys: ["h2c", "http1_pipelining", "h2_websocket"] },
     { title: "PROXY protocol", about: "From a layer-4 load balancer; both lists are needed", keys: ["proxy_protocol.listeners", "proxy_protocol.trusted", "proxy_protocol.timeout"], folded: true },
     { title: "TCP keepalive", about: "Probes on idle connections", keys: ["tcp_keepalive.idle", "tcp_keepalive.interval", "tcp_keepalive.count", "tcp_keepalive.user_timeout"], folded: true },
   ],

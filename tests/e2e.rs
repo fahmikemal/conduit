@@ -9333,3 +9333,217 @@ sites:
         "{all:?}"
     );
 }
+
+/// A WebSocket over HTTP/2 (RFC 8441): an extended CONNECT on an h2c connection, answered
+/// 200, then DATA both ways. Returns the response status and its headers, and the stream.
+async fn h2_websocket_open(
+    h2: &mut h2::client::SendRequest<bytes::Bytes>,
+    host: &str,
+) -> (
+    u16,
+    http::HeaderMap,
+    Option<(h2::RecvStream, h2::SendStream<bytes::Bytes>)>,
+) {
+    let req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://{host}/socket"))
+        .extension(h2::ext::Protocol::from("websocket"))
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-protocol", "chat")
+        .body(())
+        .unwrap();
+    let (resp, send) = h2.send_request(req, false).unwrap();
+    let resp = resp.await.unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let open = (status == 200).then(|| (resp.into_body(), send));
+    (status, headers, open)
+}
+
+async fn h2_echo(recv: &mut h2::RecvStream, send: &mut h2::SendStream<bytes::Bytes>, msg: &[u8]) {
+    send.send_data(bytes::Bytes::copy_from_slice(msg), false)
+        .unwrap();
+    let mut got = Vec::new();
+    while got.len() < msg.len() {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), recv.data())
+            .await
+            .expect("echo in time")
+            .expect("stream open")
+            .unwrap();
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        got.extend_from_slice(&chunk);
+    }
+    assert_eq!(got, msg);
+}
+
+#[test]
+fn h2_websocket() {
+    let dir = test_dir("h2-websocket");
+    let (up, heads) = upgrade_upstream();
+    let (http_port, admin, plain_port) = (free_port(), free_port(), free_port());
+    let config = |port: u16, admin: u16, on: bool, name: &str| {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+server:
+  threads: 2
+  pid_file: {d}/{name}.pid
+  upgrade_sock: {d}/{name}.sock
+listen:
+  http: ["127.0.0.1:{port}"]
+  h2c: true
+  h2_websocket: {on}
+admin:
+  listen: "127.0.0.1:{admin}"
+access_log:
+  path: {d}/{name}.access.log
+sites:
+  - id: ws
+    hosts: [ws.test]
+    upstream: http://127.0.0.1:{up}
+  - id: closed
+    hosts: [closed.test]
+    upstream: http://127.0.0.1:{up}
+    upgrade: off
+"#,
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let on = config(http_port, admin, true, "on");
+    let off = config(plain_port, free_port(), false, "off");
+    let _proxy = Proxy {
+        child: spawn(&on, &[], "on.log"),
+        dir: dir.clone(),
+    };
+    let _plain = Proxy {
+        child: spawn(&off, &[], "off.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    wait_for_port(plain_port);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let connect = |port: u16| async move {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let (h2, conn) = h2::client::handshake(tcp).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut h2 = h2.ready().await.unwrap();
+            // The server's SETTINGS have arrived once a first answer has.
+            let (resp, _) = h2
+                .send_request(
+                    http::Request::builder()
+                        .uri("http://ws.test/first")
+                        .body(())
+                        .unwrap(),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(resp.await.unwrap().status(), 200);
+            h2.ready().await.unwrap()
+        };
+        // Without listen.h2_websocket the server does not offer it, so clients never try.
+        let plain = connect(plain_port).await;
+        assert!(!plain.is_extended_connect_protocol_enabled());
+
+        let mut h2 = connect(http_port).await;
+        assert!(h2.is_extended_connect_protocol_enabled());
+        // Two WebSockets at once on the one connection, each echoed on its own.
+        let (status, headers, open) = h2_websocket_open(&mut h2, "ws.test").await;
+        assert_eq!(status, 200);
+        assert!(headers.get("sec-websocket-accept").is_none(), "{headers:?}");
+        let (mut recv1, mut send1) = open.unwrap();
+        let (status, _, open) = h2_websocket_open(&mut h2, "ws.test").await;
+        assert_eq!(status, 200);
+        let (mut recv2, mut send2) = open.unwrap();
+        h2_echo(&mut recv1, &mut send1, b"first socket").await;
+        h2_echo(&mut recv2, &mut send2, b"second socket").await;
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        h2_echo(&mut recv1, &mut send1, &big).await;
+        h2_echo(&mut recv2, &mut send2, b"still here").await;
+        // The client ends its stream: the upstream connection closes, the stream ends.
+        send1.send_data(bytes::Bytes::new(), true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = recv1.data().await {
+                match chunk {
+                    Ok(d) => assert!(d.is_empty(), "data after the end: {d:?}"),
+                    Err(_) => break,
+                }
+            }
+        })
+        .await
+        .expect("the stream ends");
+        h2_echo(&mut recv2, &mut send2, b"unaffected").await;
+        send2.send_data(bytes::Bytes::new(), true).unwrap();
+
+        // A site with upgrade: off has no WebSockets, over HTTP/2 either.
+        let (status, _, _) = h2_websocket_open(&mut h2, "closed.test").await;
+        assert_eq!(status, 400);
+        // Ordinary requests on the same connection are unaffected.
+        let (resp, _) = h2
+            .send_request(
+                http::Request::builder()
+                    .uri("http://ws.test/plain")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(resp.await.unwrap().status(), 200);
+    });
+
+    // The upstream saw ordinary HTTP/1.1 WebSocket handshakes.
+    let heads = heads.lock().unwrap().clone();
+    let ws: Vec<&String> = heads
+        .iter()
+        .filter(|h| h.starts_with("GET /socket "))
+        .collect();
+    assert_eq!(ws.len(), 2, "{heads:?}");
+    for h in ws {
+        assert!(h.starts_with("GET /socket HTTP/1.1\r\n"), "{h}");
+        assert_eq!(head_value(h, "upgrade").as_deref(), Some("websocket"));
+        assert_eq!(head_value(h, "connection").as_deref(), Some("Upgrade"));
+        assert_eq!(
+            head_value(h, "sec-websocket-version").as_deref(),
+            Some("13")
+        );
+        assert_eq!(
+            head_value(h, "sec-websocket-protocol").as_deref(),
+            Some("chat")
+        );
+        assert_eq!(head_value(h, "host").as_deref(), Some("ws.test"));
+        let key = head_value(h, "sec-websocket-key").unwrap();
+        assert_eq!(
+            openssl::base64::decode_block(&key).unwrap().len(),
+            16,
+            "{h}"
+        );
+        assert!(
+            head_value(h, "content-length").is_none()
+                && head_value(h, "transfer-encoding").is_none(),
+            "{h}"
+        );
+    }
+    let keys: BTreeSet<_> = heads
+        .iter()
+        .filter_map(|h| head_value(h, "sec-websocket-key"))
+        .collect();
+    assert_eq!(keys.len(), 2, "a fresh key each");
+    wait_until("both WebSockets counted", Duration::from_secs(5), || {
+        let m = http(admin, "localhost", "/metrics", &[]).body;
+        metric(&m, "conduit_streams_total", &["kind=\"websocket\""]) == Some(2.0)
+    });
+    let journal = std::fs::read_to_string(dir.join("on.log")).unwrap();
+    assert!(!journal.contains("ERROR"), "{journal}");
+}

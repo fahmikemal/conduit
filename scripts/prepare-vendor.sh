@@ -17,6 +17,8 @@
 # - pingora-request-body-buffer.patch: Session::set_buffered_request_body, a request body the
 #   application read before choosing the upstream, sent first on every attempt (conduit's
 #   request_buffering).
+# - pingora-h2-websocket.patch: WebSocket over HTTP/2 (RFC 8441) to HTTP/1.1 upstreams: an
+#   extended CONNECT is an upgrade, its upstream 101 goes out as 200 (listen.h2_websocket).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +32,7 @@ patches=(
   vendor/pingora-compression-flush.patch vendor/pingora-h1-header-timeout.patch
   vendor/pingora-h1-upgrade-body-race.patch vendor/pingora-idle-reuse-kernel-check.patch
   vendor/pingora-h1-empty-body-end.patch vendor/pingora-request-body-buffer.patch
+  vendor/pingora-h2-websocket.patch
 )
 
 # Whether the whole series is already applied: undone last patch first, on a copy of the

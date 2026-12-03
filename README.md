@@ -13,7 +13,7 @@ The design follows Pingora's own model (`ProxyHttp` hooks, load balancer, backgr
 rather than imitating nginx.
 
 > **Status:** pre-1.0, used in production since November 2026.
-> The current source passes 256 unit, 49 end-to-end and 32 management integration tests
+> The current source passes 256 unit, 50 end-to-end and 32 management integration tests
 > (plus the ignored ACME runs against Pebble, for HTTP-01 and DNS-01 through Cloudflare,
 > RFC 2136 to BIND and a command, and the CrowdSec, slowloris and H2 soak runs). The
 > 27 November release passed the seven-minute soak, 18 of 18 checks
@@ -99,6 +99,8 @@ rather than imitating nginx.
 - A JSON access log, one line per request, with upstream timings and request IDs, plus a
   CrowdSec parser for it and scenarios that ban scanners (repeated exploit attempts,
   host names no site serves).
+- WebSocket over HTTP/2 (RFC 8441, `listen.h2_websocket`), passed to upstreams as HTTP/1.1
+  upgrades.
 - `conduit check` validates a config. Unknown keys are errors.
 - Notifications (`notify:`) to a webhook, ntfy or a Slack-style chat: a backend down or back,
   a failed reload, a failed ACME order, a certificate close to expiry.

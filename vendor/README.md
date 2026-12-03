@@ -28,12 +28,12 @@ the earlier fork patches; the new H2 change and its validation are documented se
 - The `Dockerfile` copies `vendor/` into the release build. `.dockerignore` drops `.git` and
   `target` inside it.
 - `.graphifyignore` excludes `vendor/pingora/` from the graph. This file stays in.
-- Besides the fork commits, `scripts/prepare-vendor.sh` applies eight checked-in patches over
+- Besides the fork commits, `scripts/prepare-vendor.sh` applies nine checked-in patches over
   the pinned submodule: `pingora-h2-reuse.patch` (HTTP/2 pool fix, below),
   `pingora-pre-handshake-plaintext.patch`, `pingora-compression-flush.patch`,
   `pingora-h1-header-timeout.patch`, `pingora-h1-upgrade-body-race.patch`,
-  `pingora-idle-reuse-kernel-check.patch`, `pingora-h1-empty-body-end.patch` and
-  `pingora-request-body-buffer.patch` (below). The script recognises the series as applied
+  `pingora-idle-reuse-kernel-check.patch`, `pingora-h1-empty-body-end.patch`,
+  `pingora-request-body-buffer.patch` and `pingora-h2-websocket.patch` (below). The script recognises the series as applied
   as a whole (later patches change lines earlier ones use as context), so running it again
   changes nothing, and it refuses a tree that is only partly patched.
 
@@ -222,6 +222,31 @@ Upstream has a larger feature for the same need, `early_body_buffer` (cloudflare
 and H2 replays that depends on other `main` changes; 16 of its hunks do not apply to 0.9.1.
 This patch takes only what conduit needs. When conduit moves to a Pingora release with
 `early_body_buffer`, `request_buffering` can move onto it and this patch be dropped.
+
+### `pingora-h2-websocket.patch`
+
+WebSocket over HTTP/2 (RFC 8441) to HTTP/1.1 upstreams. Pingora 0.9.1 already validates an
+extended CONNECT's `:path` but refuses the method with 405, and an HTTP/2 downstream can
+neither take a `101` nor carry upgraded bytes. The patch:
+
+- `v2::server::HttpSession` notes an extended CONNECT with `:protocol: websocket`
+  (`is_websocket_connect`, `is_websocket()`); a `101` written to such a stream goes out as
+  `200` without `Sec-WebSocket-Accept` and marks it upgraded (`was_upgraded()`), after which
+  upgraded body tasks are written as DATA frames;
+- `ServerSession::is_upgrade_req`, `is_upgrade` and `was_upgraded` report the stream as an
+  upgrade, so the proxy's upgrade bookkeeping (the 101 consistency check, the upgraded body
+  tasks both ways, the end of the tunnel when either side ends) runs unchanged;
+- the CONNECT refusal lets the extended form through;
+- an HTTP/1 upstream request that is an upgrade gets no body framing (an HTTP/2 stream left
+  open for the WebSocket is not a body to send chunked).
+
+The server only accepts `:protocol` when the application enables it
+(`H2Options::enable_connect_protocol()`; conduit's `listen.h2_websocket`), so nothing changes
+otherwise. The application turns the request into an HTTP/1.1 handshake (conduit does it in
+`upstream_request_filter`: method, `Upgrade`, `Connection`, a fresh `Sec-WebSocket-Key`).
+Tests: conduit's e2e `h2_websocket` (two WebSockets and ordinary requests on one connection,
+200 KB echoed, ends, `upgrade: off`), and Chromium against a Bun WebSocket server: with the
+setting it opens `CONNECT /socket` over HTTP/2, without it `GET /socket` over HTTP/1.1.
 
 ### Known gap: the CA is not in `HttpPeer`'s reuse key
 

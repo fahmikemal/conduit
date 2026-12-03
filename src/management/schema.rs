@@ -794,6 +794,16 @@ const SINGLES: &[Single] = &[
                 ),
                 "false",
             ),
+            d(
+                f(
+                    "h2_websocket",
+                    "WebSocket over HTTP/2",
+                    "bool",
+                    "Browsers open WebSockets as streams of their HTTP/2 connection (RFC 8441); upstreams still get HTTP/1.1 upgrades",
+                    "true",
+                ),
+                "false",
+            ),
             f(
                 "proxy_protocol.listeners",
                 "PROXY protocol on",

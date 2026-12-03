@@ -562,6 +562,10 @@ pub struct ListenSection {
     /// response, in order. Off (Pingora's default): the first is answered, the connection
     /// closes and the client resends the rest on a new one.
     pub http1_pipelining: bool,
+    /// WebSocket over HTTP/2 (RFC 8441): browsers on an HTTP/2 connection open WebSockets as
+    /// streams on it (an extended CONNECT) instead of new HTTP/1.1 connections. conduit
+    /// passes each one to the upstream as an ordinary HTTP/1.1 WebSocket upgrade.
+    pub h2_websocket: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]

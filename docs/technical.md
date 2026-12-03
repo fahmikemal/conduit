@@ -100,7 +100,10 @@ scope.
 - One access log line per connection, written when the connection closes, with status 101, the
   duration of the whole session, and the bytes the client sent. The `concurrency` plugin holds
   its slot while the connection is open; `rate_limit` counts only the handshake.
-- Extended CONNECT/WebSocket over HTTP/2 (RFC 8441) is not implemented by this conduit build.
+- WebSocket over HTTP/2 (RFC 8441, `listen.h2_websocket`, off by default): an extended
+  CONNECT with `:protocol: websocket` becomes an HTTP/1.1 handshake to the upstream, whose
+  101 goes back as 200; then the stream's DATA frames carry the WebSocket
+  (`pingora-h2-websocket.patch`). Chromium uses it as soon as it is offered.
   Forwarded HTTP/1 upgrades use HTTP/1.1 upstream: `auto` selects H1, required H2 rejects the
   upgrade with 400. `upgrade: off` still removes the upgrade before that policy is applied.
 
@@ -550,7 +553,7 @@ mutation checks and, where it applies, interop and gateway evidence.
 | 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
-On 3 December the source passed 256 unit tests (2 measurements ignored), 49 end-to-end
+On 3 December the source passed 256 unit tests (2 measurements ignored), 50 end-to-end
 tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
 integration tests, and the fork's `pingora-proxy` its 68 unit tests; clippy `-D warnings` and rustfmt clean. The four ACME runs against Pebble
 pass: HTTP-01 with renewal under load, and DNS-01 through a Cloudflare-shaped API, through
