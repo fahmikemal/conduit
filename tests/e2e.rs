@@ -8837,7 +8837,8 @@ fn request_buffering() {
     let (up, seen) = buffering_upstream();
     let up_h2 = buffering_h2c_upstream(seen.clone());
     let dead = free_port();
-    let http_port = free_port();
+    let (http_port, admin) = (free_port(), free_port());
+    std::fs::create_dir_all(dir.join("body")).unwrap();
     let cfg_path = dir.join("conduit.yaml");
     std::fs::write(
         &cfg_path,
@@ -8850,10 +8851,13 @@ server:
 listen:
   http: ["127.0.0.1:{http_port}"]
   h2c: true
+admin:
+  listen: "127.0.0.1:{admin}"
 access_log:
   path: {d}/access.log
 defaults:
   request_buffering: 512k
+  request_body_temp_dir: {d}/body
 upstreams:
   flaky:
     backends: ["http://127.0.0.1:{dead}", "http://127.0.0.1:{up}"]
@@ -8876,6 +8880,18 @@ sites:
   - id: retried
     hosts: [retry.test]
     upstream: flaky
+  - id: spilled
+    hosts: [spill.test]
+    upstream: http://127.0.0.1:{up}
+    request_body_memory: 16k
+  - id: spilled-retried
+    hosts: [retry-spill.test]
+    upstream: flaky
+    request_body_memory: 16k
+  - id: spilled-h2
+    hosts: [h2-spill.test]
+    upstream: h2c://127.0.0.1:{up_h2}
+    request_body_memory: 16k
   - id: h2
     hosts: [h2.test]
     upstream: h2c://127.0.0.1:{up_h2}
@@ -8995,6 +9011,59 @@ sites:
         assert_eq!((status, answer), (200, want(&body)), "attempt {i}");
         assert_eq!(last_seen("retry.test").len, body.len());
     }
+
+    // Past request_body_memory the body goes to a file in request_body_temp_dir: the same
+    // behaviour (whole body, header after the last piece), over HTTP/1 and HTTP/2, to HTTP/1
+    // and h2c upstreams, and again to the next backend after a dead one.
+    let metric_of = |place: &str| {
+        let m = http(admin, "localhost", "/metrics", &[]).body;
+        metric(
+            &m,
+            "conduit_request_bodies_buffered_total",
+            &[&format!("where=\"{place}\"")],
+        )
+        .unwrap_or(0.0)
+    };
+    let in_memory = metric_of("memory");
+    assert!(in_memory >= 10.0, "{in_memory}");
+    assert_eq!(metric_of("file"), 0.0);
+    for chunked in [false, true] {
+        for host in ["spill.test", "h2-spill.test"] {
+            let (status, answer, last) = slow_upload(http_port, host, "", &body, chunked);
+            assert_eq!(
+                (status, answer),
+                (200, want(&body)),
+                "{host} chunked {chunked}"
+            );
+            let s = last_seen(host);
+            assert!(s.header_at >= last && s.len == body.len(), "{host}: {s:?}");
+        }
+    }
+    for with_length in [true, false] {
+        let (status, answer, last) = slow_upload_h2(http_port, "spill.test", &body, with_length);
+        assert_eq!(
+            (status, answer),
+            (200, want(&body)),
+            "h2, length {with_length}"
+        );
+        assert!(last_seen("spill.test").header_at >= last);
+    }
+    for i in 0..4 {
+        let body = noise(300 * 1024, 20 + i);
+        let (status, answer, _) = slow_upload(http_port, "retry-spill.test", "", &body, i % 2 == 1);
+        assert_eq!((status, answer), (200, want(&body)), "spilled attempt {i}");
+        assert_eq!(last_seen("retry-spill.test").len, body.len());
+    }
+    // A body under the memory size stays in memory on the same site.
+    let small = noise(8 * 1024, 30);
+    let (status, answer, _) = slow_upload(http_port, "spill.test", "", &small, false);
+    assert_eq!((status, answer), (200, want(&small)));
+    assert_eq!(metric_of("file"), 10.0);
+    assert_eq!(metric_of("memory"), in_memory + 1.0);
+    // The files have no name: nothing is ever left in the directory.
+    assert_eq!(std::fs::read_dir(dir.join("body")).unwrap().count(), 0);
+    let journal = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(!journal.contains("ERROR"), "{journal}");
 }
 
 /// One request a notify target received: its path, headers (lower-case names) and body.

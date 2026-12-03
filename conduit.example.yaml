@@ -84,8 +84,10 @@ defaults:
   keepalive_timeout: 75s            # idle client connection between requests (as nginx)
   max_body_size: 2000m              # 413 above this
   # request_buffering: off          # read a request body up to this size (e.g. 1m) before the
-                                    # upstream is connected, in memory (nginx's
+                                    # upstream is connected (nginx's
                                     # proxy_request_buffering); larger ones stream. Default off
+  # request_body_memory: 1m         # past this a buffered body goes to a file without a name
+  # request_body_temp_dir: /var/lib/conduit/body   # on a disk; default $TMPDIR or /tmp
   compression: true                 # gzip text responses the upstream left uncompressed
                                     # (never text/event-stream; streams flushed per piece)
   # forwarded_for: append           # X-Forwarded-For: append (client's entries + its address,

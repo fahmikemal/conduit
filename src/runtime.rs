@@ -4,7 +4,7 @@
 //! flight keep the snapshot they started with.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -25,6 +25,22 @@ use crate::realip::{Cidr, RealIp};
 use crate::tls::{CertKey, CertStore, ClientTrust};
 use crate::upstream::{BuildEnv, Pool, TlsSwap};
 
+/// `request_buffering` of a site: up to `size` is read before the upstream is connected, in
+/// memory up to `memory`, beyond that in an unnamed file in `temp_dir`.
+#[derive(Debug, Clone)]
+pub struct BodyBuffering {
+    pub size: u64,
+    pub memory: Option<u64>,
+    pub temp_dir: Arc<Path>,
+}
+
+impl BodyBuffering {
+    /// Whether a body can outgrow memory and need the directory.
+    pub fn spills(&self) -> bool {
+        self.memory.is_some_and(|m| m < self.size)
+    }
+}
+
 pub struct Site {
     pub id: Arc<str>,
     /// `None` for a site that only serves files.
@@ -33,8 +49,8 @@ pub struct Site {
     pub hsts: Option<HeaderValue>,
     pub max_body: Option<u64>,
     /// `request_buffering`: how much of a request body is read before the upstream is
-    /// connected. `None`: the body streams.
-    pub request_buffering: Option<u64>,
+    /// connected, and where it is held. `None`: the body streams.
+    pub request_buffering: Option<BodyBuffering>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
@@ -519,6 +535,12 @@ fn compile_site(
     pages: &mut Templates,
 ) -> Result<Site, String> {
     let d = &cfg.defaults;
+    let body_temp_dir: Arc<Path> = Arc::from(
+        d.request_body_temp_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir),
+    );
     if !valid_id(&sc.id) {
         return Err(format!(
             "site id {:?} must be letters, digits, '.', '-' or '_'",
@@ -599,13 +621,32 @@ fn compile_site(
         BlockPage::build(&sc.block_page.over(&d.block_page), pages, watched)
             .map_err(|e| e.to_string())?,
     );
+    let request_buffering = sc
+        .request_buffering
+        .unwrap_or(d.request_buffering)
+        .0
+        .map(|size| BodyBuffering {
+            size,
+            memory: sc.request_body_memory.unwrap_or(d.request_body_memory).0,
+            temp_dir: body_temp_dir,
+        });
+    if let Some(b) = &request_buffering
+        && b.spills()
+        && !b.temp_dir.is_dir()
+    {
+        return Err(format!(
+            "site {:?}: request_body_temp_dir {} is not a directory",
+            sc.id,
+            b.temp_dir.display()
+        ));
+    }
     Ok(Site {
         id: Arc::from(sc.id.as_str()),
         pool,
         force_https: sc.force_https,
         hsts: header("hsts", &sc.hsts)?,
         max_body: sc.max_body_size.unwrap_or(d.max_body_size).0,
-        request_buffering: sc.request_buffering.unwrap_or(d.request_buffering).0,
+        request_buffering,
         connect_timeout: sc.connect_timeout.unwrap_or(d.connect_timeout).0,
         read_timeout,
         write_timeout: sc.write_timeout.unwrap_or(d.write_timeout).0,

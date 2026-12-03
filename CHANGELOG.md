@@ -21,11 +21,15 @@ and the validation records in [docs/audit/](docs/audit/README.md).
 - `request_buffering: <size>` (per site, or in `defaults`; off by default): the request body
   is read before the upstream is connected, so a slow upload no longer holds an upstream
   connection and the application worker behind it (nginx's `proxy_request_buffering`,
-  which NPM has on). In memory, up to the size; a larger body streams from where the reading
+  which NPM has on). Up to the size; a larger body streams from where the reading
   stopped. `Expect: 100-continue` is answered by conduit, a 60-second pause in the body is
   408, a body over `max_body_size` is refused before the upstream hears of it, and a dead
   backend's successor gets the same body. gRPC and upgrades are never buffered. Through a
   small Pingora patch, since upstream's `early_body_buffer` is not released.
+- `request_body_memory` (default `1m`) and `request_body_temp_dir`: a buffered body larger
+  than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
+  cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
+  can be buffered too. `conduit_request_bodies_buffered_total{where}`.
 - `notify:` messages to a person, POSTed as JSON, to an ntfy topic or to a Slack-style chat
   (Slack, Mattermost, Rocket.Chat, Discord): a backend that fails its health checks or
   recovers, a reload that fails, an ACME order that fails (1st, 2nd, 4th... time in a row), a

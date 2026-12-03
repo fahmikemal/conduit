@@ -130,6 +130,12 @@ lazy!(CERT_EXPIRY: IntGaugeVec = register_int_gauge_vec!(
     "notAfter of each configured certificate",
     &["name"]
 ));
+lazy!(BODIES_BUFFERED: IntCounterVec = register_int_counter_vec!(
+    "conduit_request_bodies_buffered_total",
+    "Request bodies read before the upstream was connected (request_buffering), by where \
+     they were held: memory, or file (past request_body_memory)",
+    &["where"]
+));
 lazy!(NOTIFY_MESSAGES: IntCounterVec = register_int_counter_vec!(
     "conduit_notify_messages_total",
     "Messages to notify targets: sent, failed (after three tries), dropped (the queue was full)",

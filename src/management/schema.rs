@@ -144,7 +144,14 @@ const SITE: &[Field] = &[
         "request_buffering",
         "Request buffering",
         "size",
-        "Read a request body up to this size before connecting to the upstream (in memory); larger ones stream. 0: off. Default: defaults.request_buffering",
+        "Read a request body up to this size before connecting to the upstream; larger ones stream. 0: off. Default: defaults.request_buffering",
+        "1m",
+    ),
+    f(
+        "request_body_memory",
+        "Buffer in memory",
+        "size",
+        "A buffered body larger than this goes to a temporary file. 0: always memory. Default: defaults.request_body_memory",
         "1m",
     ),
     f(
@@ -653,10 +660,27 @@ const SINGLES: &[Single] = &[
                     "request_buffering",
                     "Request buffering",
                     "size",
-                    "Read a request body up to this size before connecting to the upstream (in memory); larger ones stream. 0: off",
+                    "Read a request body up to this size before connecting to the upstream; larger ones stream. 0: off",
                     "1m",
                 ),
                 "0",
+            ),
+            d(
+                f(
+                    "request_body_memory",
+                    "Buffer in memory",
+                    "size",
+                    "A buffered body larger than this goes to a temporary file. 0: always memory",
+                    "1m",
+                ),
+                "1m",
+            ),
+            f(
+                "request_body_temp_dir",
+                "Buffer directory",
+                "path",
+                "Where buffered bodies past the memory size go, as files without a name. Default: $TMPDIR or /tmp",
+                "/var/lib/conduit/body",
             ),
             d(
                 f(

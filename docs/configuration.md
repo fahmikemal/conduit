@@ -334,7 +334,9 @@ Defaults for every site; most can be overridden per site.
 | `upstream_idle_timeout` | `60s` | no | How long an idle upstream connection waits in the pool for reuse. |
 | `keepalive_timeout` | `75s` | no | How long an idle HTTP/1.1 client connection waits for its next request, in whole seconds (at least 1). A client's own `Keep-Alive: timeout=` is not followed. |
 | `max_body_size` | `2000m` | yes | Largest request body. `0`: unlimited. See [step 8 and 12](#2-how-a-request-is-handled). |
-| `request_buffering` | `off` | yes | Read a request body up to this size (e.g. `1m`) before the upstream is connected, in memory. `off`, `false` or `0`: the body streams. See [Request buffering](#request-buffering). |
+| `request_buffering` | `off` | yes | Read a request body up to this size (e.g. `1m`) before the upstream is connected. `off`, `false` or `0`: the body streams. See [Request buffering](#request-buffering). |
+| `request_body_memory` | `1m` | yes | A buffered body larger than this goes to a temporary file instead of memory (nginx's `client_body_buffer_size`). `0`: always memory. |
+| `request_body_temp_dir` | `$TMPDIR`, else `/tmp` | | Where those files go (nginx's `client_body_temp_path`). Must exist when a site can spill; checked at load. |
 | `compression` | `true` | yes | Compress text-like responses the upstream left uncompressed. See [section 14](#14-compression). |
 | `server_header` | `conduit` | no | The `Server` header of every response, sent exactly as written; it replaces the upstream's. `off` (or `false`): conduit sends none, and the upstream's passes through. 1 to 64 printable ASCII characters without surrounding spaces. |
 | `forwarded_for` | `append` | yes | The `X-Forwarded-For` sent upstream. `append`: the client's own entries, then the real client address (nginx's `$proxy_add_x_forwarded_for`). `replace`: the real client address alone (nginx's `$remote_addr`). See [section 12](#12-headers-conduit-adds-and-passes). |
@@ -348,9 +350,16 @@ a PHP worker or an application thread) busy the whole time. With `request_buffer
 conduit reads the body first and connects to the upstream only when it is in, which is
 nginx's default `proxy_request_buffering on`:
 
-- A body up to the size is held in memory and sent whole. Every client being buffered at
-  once can hold up to the size each, so keep it modest (`1m` to a few `m`); nginx keeps
-  bodies above `client_body_buffer_size` in temporary files, conduit does not.
+- A body up to the size is read whole and sent whole. Up to `request_body_memory` (`1m`)
+  it is held in memory; past that it goes to a file in `request_body_temp_dir`, as nginx
+  does past `client_body_buffer_size`. The file has no name (`O_TMPFILE`, or removed as soon
+  as it is created): no other process can open it, nothing is left behind even after a
+  crash, and its space is freed when the request ends. It is then mapped and sent from the
+  page cache, which the kernel writes back and drops under memory pressure, so a large
+  size (`100m`, say, for uploads) does not cost that much memory per client. Put the
+  directory on a disk: `/tmp` is often a tmpfs, which lives in memory (and swap). A file
+  that cannot be written (disk full) is a 500. `conduit_request_bodies_buffered_total{where}`
+  counts bodies held in `memory` and in a `file`.
 - A body whose `Content-Length` is above the size is not buffered: it streams as before. A
   body without a length (chunked, or HTTP/2 without `content-length`) is read until the
   size; if more follows, what was read goes first and the rest streams.
@@ -985,6 +994,7 @@ sites:
 | `hsts` | unset | `Strict-Transport-Security` value added to every HTTPS response. |
 | `max_body_size` | `defaults.max_body_size` | Largest request body; `0`: unlimited. |
 | `request_buffering` | `defaults.request_buffering` | Read a request body up to this size before connecting to the upstream; `off`: stream ([Request buffering](#request-buffering)). |
+| `request_body_memory` | `defaults.request_body_memory` | Past this, a buffered body goes to a temporary file. |
 | `connect_timeout` | `defaults.connect_timeout` | |
 | `read_timeout` | `defaults.read_timeout` | |
 | `write_timeout` | `defaults.write_timeout` | |
@@ -2456,7 +2466,7 @@ Metrics:
 | `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | `real_ip` (top level, or per site) |
 | `root`, `alias`, `index`, `try_files`, `autoindex`, `gzip_static` | `files:` (`root`, `strip_prefix`, `index`, `try_files`, `browse`, `precompressed`) |
 | `client_max_body_size` | `max_body_size` |
-| `proxy_request_buffering on;` with `client_body_buffer_size` | `request_buffering: <size>` (memory only); `proxy_request_buffering off;`: the default |
+| `proxy_request_buffering on;` with `client_body_buffer_size` and `client_body_temp_path` | `request_buffering: <size>` with `request_body_memory` and `request_body_temp_dir`; `proxy_request_buffering off;`: the default |
 | `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout` | `connect_timeout`, `read_timeout`, `write_timeout` |
 | `proxy_http_version 1.1; proxy_set_header Upgrade ...` | nothing for WebSocket; `upgrade: any` for other protocols |
 | `gzip on;` | `compression` (on by default). `gzip_types` has no counterpart: the text-like types of [section 14](#14-compression) are compressed, never `text/event-stream`, and streams are flushed piece by piece |
@@ -2476,7 +2486,7 @@ Metrics:
   | | nginx | conduit |
   |---|---|---|
   | request body limit | 1m | 2000m |
-  | request body buffering | on (memory, then temporary files) | off (`request_buffering`, memory only) |
+  | request body buffering | on (memory, then temporary files) | off (`request_buffering`: memory up to `request_body_memory`, then temporary files) |
   | connect timeout | 60s | 10s |
   | read / send timeouts | 60s | 90s |
   | `Host` to upstream | `$proxy_host` (the upstream's name) | the client's `Host` |

@@ -22,7 +22,7 @@ const LAYOUT: Record<string, Group[]> = {
     { title: "Headers and upgrades", about: "What reaches the backend", keys: ["upstream_host", "upgrade", "upgrade_idle_timeout", "forwarded_for"], folded: true },
     { title: "Files", about: "Serve requests from a directory", keys: ["files"], folded: true },
     { title: "Cache", keys: ["cache", "cache.default_ttl", "cache.stale_if_error", "cache.match"], folded: true },
-    { title: "Limits and timeouts", keys: ["max_body_size", "request_buffering", "connect_timeout", "read_timeout", "write_timeout", "compression"], folded: true },
+    { title: "Limits and timeouts", keys: ["max_body_size", "request_buffering", "request_body_memory", "connect_timeout", "read_timeout", "write_timeout", "compression"], folded: true },
     { title: "Client address", about: "Which address counts as the client", keys: ["real_ip_header", "real_ip"], folded: true },
     { title: "Block page", about: "What a refused client sees", keys: ["block_page.enabled", "block_page.contact", "block_page.language"], folded: true },
   ],
@@ -41,7 +41,7 @@ const LAYOUT: Record<string, Group[]> = {
   cache: [{ title: "Shared cache", keys: ["max_size", "max_object_size", "lock_timeout"] }],
   defaults: [
     { title: "Timeouts", keys: ["connect_timeout", "read_timeout", "write_timeout", "upstream_idle_timeout", "keepalive_timeout"] },
-    { title: "Requests and responses", keys: ["max_body_size", "request_buffering", "compression", "server_header", "forwarded_for"] },
+    { title: "Requests and responses", keys: ["max_body_size", "request_buffering", "request_body_memory", "request_body_temp_dir", "compression", "server_header", "forwarded_for"] },
     { title: "Block page", about: "What a refused client sees", keys: ["block_page.enabled", "block_page.contact", "block_page.language", "block_page.template"] },
   ],
   listen: [

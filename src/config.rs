@@ -1272,8 +1272,15 @@ pub struct Defaults {
     pub keepalive_timeout: Dur,
     pub max_body_size: Size,
     /// How much of a request body conduit reads before it connects to the upstream
-    /// (nginx's `proxy_request_buffering`, held in memory). Default `off`: the body streams.
+    /// (nginx's `proxy_request_buffering`). Default `off`: the body streams.
     pub request_buffering: RequestBuffering,
+    /// A buffered body larger than this goes to a file in `request_body_temp_dir` instead of
+    /// memory (nginx's `client_body_buffer_size`). `0`: always memory.
+    pub request_body_memory: Size,
+    /// Where those files go (nginx's `client_body_temp_path`). Default: the system's
+    /// temporary directory (`$TMPDIR`, else `/tmp`). The files have no name: nothing is left
+    /// behind, even after a crash.
+    pub request_body_temp_dir: Option<String>,
     /// gzip text-like responses the upstream left uncompressed.
     pub compression: bool,
     /// `Server` header of every response, sent exactly as written (no version is added). It
@@ -1426,6 +1433,8 @@ impl Default for Defaults {
             keepalive_timeout: Dur(Duration::from_secs(75)),
             max_body_size: Size(Some(2000 << 20)),
             request_buffering: RequestBuffering::default(),
+            request_body_memory: Size(Some(1 << 20)),
+            request_body_temp_dir: None,
             compression: true,
             server_header: ServerHeader::default(),
             forwarded_for: ForwardedFor::Append,
@@ -1748,6 +1757,9 @@ pub struct SiteConfig {
     /// Overrides `defaults.request_buffering` for this site.
     #[serde(default)]
     pub request_buffering: Option<RequestBuffering>,
+    /// Overrides `defaults.request_body_memory` for this site.
+    #[serde(default)]
+    pub request_body_memory: Option<Size>,
     #[serde(default)]
     pub connect_timeout: Option<Dur>,
     #[serde(default)]
@@ -1795,7 +1807,8 @@ pub struct SiteConfig {
 }
 
 /// `request_buffering`: `off` (or `false`, `0`), or a size such as `1m`. A request body up to
-/// that size is read whole before the upstream is connected; a larger one is sent from where
+/// that size is read whole before the upstream is connected (in memory up to
+/// `request_body_memory`, beyond that in a temporary file); a larger one is sent from where
 /// the reading stopped, streamed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestBuffering(pub Option<u64>);
@@ -3445,8 +3458,10 @@ sites:
         // the default is the site's read_timeout
         assert_eq!(grafana.upgrade_idle_timeout, grafana.read_timeout);
         let academy = built.runtime.router.lookup("academy.example.com").unwrap();
-        assert_eq!(academy.request_buffering, Some(2 << 20));
-        assert_eq!(grafana.request_buffering, None);
+        let b = academy.request_buffering.as_ref().unwrap();
+        assert_eq!((b.size, b.memory), (2 << 20, Some(1 << 20)));
+        assert!(b.spills());
+        assert!(grafana.request_buffering.is_none());
         // 3 named pools, 11 written in sites and 2 in proxy rules
         assert_eq!(built.runtime.pools.len(), 16);
         let w: Vec<_> = built

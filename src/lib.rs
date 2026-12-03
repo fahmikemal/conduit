@@ -38,6 +38,7 @@ pub mod replace;
 pub mod route;
 pub mod rules;
 pub mod runtime;
+pub mod spool;
 #[cfg(feature = "management")]
 pub mod summary;
 pub mod timefmt;

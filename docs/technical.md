@@ -46,8 +46,10 @@ scope.
 - Force HTTPS, HSTS, body size limits, timeouts per site, a default page for unknown hosts, an
   ACME webroot.
 - Request buffering (`request_buffering: <size>`, per site or in `defaults`, off by default):
-  the body is read into memory before an upstream is chosen, so a slow upload holds no
-  upstream connection (nginx's `proxy_request_buffering`). Pingora sends the bytes first on
+  the body is read before an upstream is chosen, so a slow upload holds no upstream
+  connection (nginx's `proxy_request_buffering`). Past `request_body_memory` (1m) it goes to
+  an unnamed file in `request_body_temp_dir` (`O_TMPFILE`), mapped and sent from the page
+  cache (`src/spool.rs`). Pingora sends the bytes first on
   every attempt (`pingora-request-body-buffer.patch`); a body over the size streams from where
   the reading stopped. `Expect: 100-continue` is answered locally; gRPC and upgrades are never
   buffered; a 60-second pause in the body is 408. Upstream's `early_body_buffer` is not in a
@@ -548,7 +550,7 @@ mutation checks and, where it applies, interop and gateway evidence.
 | 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
-On 3 December the source passed 253 unit tests (2 measurements ignored), 49 end-to-end
+On 3 December the source passed 256 unit tests (2 measurements ignored), 49 end-to-end
 tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
 integration tests, and the fork's `pingora-proxy` its 68 unit tests; clippy `-D warnings` and rustfmt clean. The four ACME runs against Pebble
 pass: HTTP-01 with renewal under load, and DNS-01 through a Cloudflare-shaped API, through
@@ -1135,8 +1137,8 @@ are implemented: see the [management guide](management.md), its
 - **Open:** a 24-hour soak host again (the last 24-hour result is `a0e31c4`; production has
   since run one process for 84 hours, see [the production observation](audit/PRODUCTION_OBSERVATION_20261127.md)),
   Safari and a screen-reader pass for the console. Request buffering, open until
-  2 December, is done (`request_buffering`, memory only; nginx's spill to temporary files
-  is not done).
+  2 December, is done (`request_buffering`, with nginx's spill to temporary files since
+  3 December).
 - **Deferred:** session ticket keys shared between processes, OCSP, OpenTelemetry,
   CrowdSec captcha. CrowdSec and AppSec are not developed
   further; what exists stays, and is optional during migration. Distribution packages

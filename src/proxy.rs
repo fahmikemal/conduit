@@ -700,11 +700,13 @@ fn is_grpc(req: &RequestHeader) -> bool {
 /// connected, so a slow upload holds no upstream connection (nginx's
 /// `proxy_request_buffering`). Pingora sends the bytes first on every attempt and then
 /// streams whatever is still unread. A body whose declared length is over the size, a
-/// protocol upgrade and gRPC are not buffered.
+/// protocol upgrade and gRPC are not buffered. Past `request_body_memory` the body goes to
+/// a temporary file ([crate::spool]).
 async fn buffer_body(session: &mut Session, site: &Site) -> Result<Buffered> {
-    let Some(limit) = site.request_buffering else {
+    let Some(plan) = &site.request_buffering else {
         return Ok(Buffered::No);
     };
+    let limit = plan.size;
     let req = session.req_header();
     let declared = content_length(req);
     let skip = declared.is_some_and(|n| n > limit) || is_grpc(req);
@@ -720,7 +722,11 @@ async fn buffer_body(session: &mut Session, site: &Site) -> Result<Buffered> {
             .map_err(client_gone)?;
     }
     let max = site.max_body;
-    let mut buf = Vec::with_capacity(declared.unwrap_or(0).min(limit) as usize);
+    let first = declared
+        .unwrap_or(0)
+        .min(limit)
+        .min(plan.memory.unwrap_or(u64::MAX));
+    let mut buf = crate::spool::Spool::new(first as usize);
     // Each refusal here is the client's doing (too slow, too big, gone): answered and logged
     // in the access log, not written to the journal as an ERROR.
     let complete = loop {
@@ -737,7 +743,8 @@ async fn buffer_body(session: &mut Session, site: &Site) -> Result<Buffered> {
         let Some(chunk) = chunk else {
             break true;
         };
-        buf.extend_from_slice(&chunk);
+        buf.push(&chunk, plan.memory, &plan.temp_dir)
+            .map_err(|e| spool_error(&plan.temp_dir, e))?;
         if max.is_some_and(|max| buf.len() as u64 > max) {
             return Err(Error::explain(
                 ErrorType::HTTPStatus(413),
@@ -749,13 +756,27 @@ async fn buffer_body(session: &mut Session, site: &Site) -> Result<Buffered> {
             break session.is_body_done();
         }
     };
-    let body = Bytes::from(buf);
+    metrics::BODIES_BUFFERED
+        .with_label_values(&[if buf.in_file() { "file" } else { "memory" }])
+        .inc();
+    let body = buf
+        .into_bytes()
+        .map_err(|e| spool_error(&plan.temp_dir, e))?;
     session.set_buffered_request_body(body.clone());
     Ok(if complete {
         Buffered::Whole(body)
     } else {
         Buffered::Start
     })
+}
+
+/// The temporary file of a buffered body could not be written (disk full, directory gone):
+/// conduit's own failure, a 500 and an ERROR line, as nginx's.
+fn spool_error(dir: &std::path::Path, e: std::io::Error) -> Box<Error> {
+    Error::explain(
+        ErrorType::HTTPStatus(500),
+        format!("request body temporary file in {}: {e}", dir.display()),
+    )
 }
 
 /// CrowdSec AppSec, for sites that ask for it: the request's headers and, when it can be held
