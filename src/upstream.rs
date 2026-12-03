@@ -1286,6 +1286,12 @@ impl HealthCheck for Probe {
                 self.pool
             );
         }
+        let (pool, backend) = (self.pool.to_string(), addr);
+        crate::notify::emit(if healthy {
+            crate::notify::Event::BackendUp { pool, backend }
+        } else {
+            crate::notify::Event::BackendDown { pool, backend }
+        });
     }
 
     fn health_threshold(&self, success: bool) -> usize {

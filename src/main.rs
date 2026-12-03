@@ -95,6 +95,11 @@ enum Cmd {
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
     },
+    /// Send a test message to every `notify` target, then exit
+    NotifyTest {
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
     /// Accounts, API tokens, configuration revisions, audit and backups (`admin.management`)
     #[cfg(feature = "management")]
     Manage {
@@ -138,6 +143,7 @@ fn main() -> ExitCode {
             upgrade,
         } => run(&config, daemon, upgrade),
         Cmd::Check { config } => check(&config),
+        Cmd::NotifyTest { config } => notify_test(&config),
         #[cfg(feature = "management")]
         Cmd::Manage { config, cmd } => conduit::management::cli::run(&config, cmd),
     };
@@ -148,6 +154,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn notify_test(path: &Path) -> Result<(), String> {
+    let cfg = config::load(path)?;
+    let section = cfg
+        .notify
+        .as_ref()
+        .ok_or_else(|| format!("{}: no notify section", path.display()))?;
+    let plan = conduit::notify::Plan::build(section, &mut Vec::new())?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(plan.send_test())
 }
 
 fn check(path: &Path) -> Result<(), String> {
@@ -364,6 +384,10 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
     server.add_service(background_service(
         "crowdsec",
         crowdsec::Service::new(shared.clone()),
+    ));
+    server.add_service(background_service(
+        "notify",
+        conduit::notify::Service::new(shared.clone()),
     ));
     server.add_service(background_service(
         "reload",

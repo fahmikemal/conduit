@@ -26,6 +26,13 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   408, a body over `max_body_size` is refused before the upstream hears of it, and a dead
   backend's successor gets the same body. gRPC and upgrades are never buffered. Through a
   small Pingora patch, since upstream's `early_body_buffer` is not released.
+- `notify:` messages to a person, POSTed as JSON, to an ntfy topic or to a Slack-style chat
+  (Slack, Mattermost, Rocket.Chat, Discord): a backend that fails its health checks or
+  recovers, a reload that fails, an ACME order that fails (1st, 2nd, 4th... time in a row), a
+  certificate with less than `certificate_expiry` left (once a day). Events within two
+  seconds go as one message; three tries each; per-target event filter; `url_file` and
+  `token_file` keep secrets out of the configuration. `conduit notify-test` sends a test
+  message; `conduit_notify_messages_total{result}` counts them.
 - CrowdSec scenarios in `deploy/crowdsec/` that ban scanners from conduit's access log:
   `conduit/block-exploits` (five requests refused by `block_exploits` within a few minutes)
   and `conduit/unknown-host` (five requests for host names no site serves, with

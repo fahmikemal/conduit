@@ -22,7 +22,7 @@ Contents:
 1. [The configuration file](#1-the-configuration-file)
 2. [How a request is handled](#2-how-a-request-is-handled)
 3. [Global sections](#3-global-sections): `server`, `listen`, `admin`, `defaults`,
-   `access_log`, `real_ip`, `tls`, `default_site`, `crowdsec`, `cache`
+   `access_log`, `real_ip`, `tls`, `default_site`, `crowdsec`, `cache`, `resolver`, `notify`
 4. [Upstream pools](#4-upstream-pools)
 5. [Sites](#5-sites)
 6. [Match conditions](#6-match-conditions)
@@ -659,6 +659,70 @@ follows CNAME records within an answer. Names are asked as written: no search do
 Docker, or a full name). Answers are checked against the question (id, name and type).
 Record TTLs are not used: a pool's [`resolve_interval`](#backends-and-dns) says how often it
 asks. The resolver applies at load and reload too, so every backend name goes to it.
+
+### `notify`
+
+Messages to a person when something needs one, POSTed to a webhook, an
+[ntfy](https://ntfy.sh) topic or a Slack-style chat. Nothing is sent without this section.
+
+```yaml
+notify:
+  name: gateway                     # in every message; the host name by default
+  certificate_expiry: 14d
+  targets:
+    - url: https://ntfy.example.com/conduit-ops
+      format: ntfy
+      token_file: /etc/conduit/ntfy.token
+    - url_file: /etc/conduit/slack-webhook   # the URL is the secret
+      format: slack
+      events: [backend_down, reload_failed, certificate_order_failed, certificate_expiring]
+    - url: https://ops.example.com/hooks/conduit   # JSON, every event
+```
+
+| Event | When |
+|-------|------|
+| `backend_down` | a backend fails its [health check](#active-health-checks) `fall` times in a row. Only pools with `health_check`; passive ejection is not reported (it is short and comes back by itself). |
+| `backend_up` | it passes `rise` times again. |
+| `reload_failed` | a changed file or SIGHUP did not load: the running configuration is kept. The message carries the error. |
+| `certificate_order_failed` | an ACME order failed, after the 1st, 2nd, 4th, 8th... failure in a row (the tries themselves grow apart, up to six hours). |
+| `certificate_expiring` | a certificate has less than `certificate_expiry` left (or has expired): checked 10 seconds after start and every hour, reported once a day until the certificate is replaced. With ACME, renewal starts long before, so this means renewal is not working. |
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `name` | the host name | This conduit's name, at the start of every title. |
+| `certificate_expiry` | `14d` | See `certificate_expiring`. |
+| `ca_file` | system store | CA certificate (PEM) for `https://` targets. |
+| `targets` | required | One or more: |
+| `targets[].url` | | Where to POST, `http://` or `https://`. |
+| `targets[].url_file` | | Instead of `url`: a file holding it, for a URL that is itself the secret (Slack, Discord, Mattermost webhooks). The configuration (and the console) then never shows it. |
+| `targets[].format` | `json` | `json`, `ntfy` or `slack` (below). |
+| `targets[].events` | all | Only these events. |
+| `targets[].token_file` | | Sent as `Authorization: Bearer <token>` (an ntfy access token, an API token). |
+| `targets[].headers` | | Further headers, `{ Name: value }`. |
+
+Events that come within two seconds of each other go out as one message (a host with several
+backends going down is one message, not one each), at most 50 in one. A message is tried three
+times (again after 5 and 30 seconds); after that it is dropped with a warning in the journal.
+A target never slows requests. Logs and errors name a target by scheme and host only.
+
+The formats:
+
+- `json`: `{"name": "gateway", "title": "gateway: Backend down", "events": [{"event":
+  "backend_down", "time": "2026-12-03T08:00:00Z", "severity": "warning", "title": "Backend
+  down", "message": "pool app: backend 10.0.0.2:8080 failed its health checks", "pool": "app",
+  "backend": "10.0.0.2:8080"}]}`. `severity` is `info` for `backend_up`, otherwise `warning`.
+  Other fields: `error` (`reload_failed`); `site`, `hosts`, `error`, `failures`,
+  `retry_in_seconds` (`certificate_order_failed`); `certificate`, `names`, `not_after`
+  (`certificate_expiring`).
+- `ntfy`: the message as the body, `Title`, `Priority` (`high`, or `default` when every event is
+  a backend coming back) and `Tags` (`warning` or `white_check_mark`). The URL is the topic URL.
+- `slack`: `{"text": "*title*\nmessage"}`, which Slack, Mattermost, Rocket.Chat and Discord (its
+  webhook URL with `/slack` at the end) take.
+
+A burst is one title, `gateway: 3 events`, and one line per event. `conduit notify-test -c
+<config>` sends a test message to every target, tried once, prints a line for each and fails
+if one did not take it. `conduit_notify_messages_total{result}` counts `sent`, `failed` and
+`dropped` (more than 256 events waiting).
 
 ## 4. Upstream pools
 

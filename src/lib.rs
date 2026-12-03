@@ -27,6 +27,7 @@ pub mod logger;
 #[cfg(feature = "management")]
 pub mod management;
 pub mod metrics;
+pub mod notify;
 pub mod pathnorm;
 pub mod plugin;
 pub mod proxy;

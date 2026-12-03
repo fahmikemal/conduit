@@ -723,6 +723,16 @@ impl Manager {
                             site.hosts.join(", "),
                             backoff(st.failures).as_secs()
                         );
+                        // 1, 2, 4, 8... failures: as the pauses between tries grow.
+                        if st.failures.is_power_of_two() {
+                            crate::notify::emit(crate::notify::Event::CertificateOrderFailed {
+                                site: site.id.to_string(),
+                                hosts: site.hosts.join(", "),
+                                error: e.clone(),
+                                failures: st.failures,
+                                retry_in: backoff(st.failures),
+                            });
+                        }
                         status.last_error = Some(e);
                         status.retry_at = Some(unix(t));
                         next = next.min(t);

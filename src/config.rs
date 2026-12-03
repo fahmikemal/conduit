@@ -44,6 +44,10 @@ pub struct Config {
     /// `resolver`).
     #[serde(default)]
     pub resolver: Option<ResolverSection>,
+    /// Messages to a person about events that need one: a backend down or back, a failed
+    /// reload, a failed certificate order, a certificate close to expiry.
+    #[serde(default)]
+    pub notify: Option<NotifySection>,
     /// Named backend pools that sites refer to by name.
     #[serde(default, deserialize_with = "or_default")]
     pub upstreams: BTreeMap<String, PoolConfig>,
@@ -2039,6 +2043,70 @@ pub struct PoolConfig {
     /// names are resolved when the configuration loads.
     #[serde(default)]
     pub resolve_interval: Option<Dur>,
+}
+
+/// `notify:` where messages about events go.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotifySection {
+    /// This conduit's name in messages; the machine's host name by default.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// A certificate with less than this left is reported (once a day until it is replaced).
+    #[serde(default = "notify_certificate_expiry")]
+    pub certificate_expiry: Dur,
+    /// CA certificate (PEM) for `https://` targets, instead of the system store.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    pub targets: Vec<NotifyTarget>,
+}
+
+fn notify_certificate_expiry() -> Dur {
+    Dur(Duration::from_secs(14 * 86_400))
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyTarget {
+    /// Where messages are POSTed. `url_file` instead keeps a URL that is itself a secret (a
+    /// Slack or Discord webhook) out of the configuration.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub url_file: Option<String>,
+    #[serde(default)]
+    pub format: NotifyFormat,
+    /// Only these events; every event when empty.
+    #[serde(default)]
+    pub events: Vec<NotifyEvent>,
+    /// Sent as `Authorization: Bearer <token>` (an ntfy access token, for one).
+    #[serde(default)]
+    pub token_file: Option<String>,
+    /// Further request headers.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyFormat {
+    /// `{"name": ..., "events": [{"event": ..., "title": ..., "message": ..., ...}]}`.
+    #[default]
+    Json,
+    /// An ntfy topic URL: the message as the body, `Title`, `Priority` and `Tags` headers.
+    Ntfy,
+    /// `{"text": ...}`: Slack, Mattermost, Rocket.Chat, Discord's `/slack` endpoint.
+    Slack,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyEvent {
+    BackendDown,
+    BackendUp,
+    ReloadFailed,
+    CertificateOrderFailed,
+    CertificateExpiring,
 }
 
 /// `resolver:` DNS servers asked for backend host names.

@@ -8996,3 +8996,271 @@ sites:
         assert_eq!(last_seen("retry.test").len, body.len());
     }
 }
+
+/// One request a notify target received: its path, headers (lower-case names) and body.
+#[derive(Clone, Debug)]
+struct Hook {
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+/// A notify target: records every request and answers 200.
+fn hook_server() -> (u16, Arc<Mutex<Vec<Hook>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let keep = keep.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim_end().split_once(':') {
+                        headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let len = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                keep.lock().unwrap().push(Hook {
+                    path,
+                    headers,
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                });
+                let mut stream = stream;
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// An upstream whose `/health` answers 200 or 503 as `healthy` says.
+fn switchable_upstream(healthy: Arc<AtomicBool>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let healthy = healthy.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        let status = if healthy.load(Ordering::SeqCst) {
+                            "200 OK"
+                        } else {
+                            "503 Service Unavailable"
+                        };
+                        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\nok");
+                        if stream.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn notify() {
+    let dir = test_dir("notify");
+    let (hook, seen) = hook_server();
+    let healthy = Arc::new(AtomicBool::new(true));
+    let backend = switchable_upstream(healthy.clone());
+    let (http_port, admin) = (free_port(), free_port());
+    // Valid for 30 days: inside a 45-day certificate_expiry.
+    let (cert, key) = self_signed(&dir, "app", &["app.notify.test"]);
+    std::fs::write(dir.join("ntfy.token"), "tk_e2e\n").unwrap();
+    let config = |targets: &str| {
+        format!(
+            r#"
+server:
+  threads: 1
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+tls:
+  certs:
+    - {{ name: app, cert: {cert}, key: {key} }}
+notify:
+  name: e2e-gw
+  certificate_expiry: 45d
+  targets:
+{targets}
+upstreams:
+  app:
+    backends: [http://127.0.0.1:{backend}]
+    health_check: {{ path: /health, interval: 200ms, timeout: 200ms, rise: 1, fall: 1 }}
+sites:
+  - id: app
+    hosts: [app.notify.test]
+    upstream: app
+"#,
+            d = dir.display(),
+            cert = cert.display(),
+            key = key.display(),
+        )
+    };
+    let targets = format!(
+        "    - url: http://127.0.0.1:{hook}/json\n    \
+         - {{ url: http://127.0.0.1:{hook}/ntfy, format: ntfy, token_file: {d}/ntfy.token, events: [backend_down, backend_up] }}\n    \
+         - {{ url: http://127.0.0.1:{hook}/slack, format: slack, events: [reload_failed] }}",
+        d = dir.display()
+    );
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(&cfg_path, config(&targets)).unwrap();
+
+    // `conduit notify-test`: a message to every target, a line for each.
+    let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .args(["notify-test", "-c"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        stdout.matches("http://127.0.0.1: sent (HTTP 200)").count(),
+        3,
+        "{stdout}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    let dead = dir.join("dead.yaml");
+    std::fs::write(
+        &dead,
+        config(&format!("    - url: http://127.0.0.1:{}/x", free_port())),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .args(["notify-test", "-c"])
+        .arg(&dead)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not delivered to http://127.0.0.1"));
+    seen.lock().unwrap().clear();
+
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    let received = |path: &str, needle: &str| -> Vec<Hook> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|h| h.path == path && h.body.contains(needle))
+            .cloned()
+            .collect()
+    };
+    let wait = |path: &str, needle: &str| -> Hook {
+        wait_until(&format!("{path} {needle}"), Duration::from_secs(30), || {
+            !received(path, needle).is_empty()
+        });
+        received(path, needle).remove(0)
+    };
+
+    // 1. The certificate with less than certificate_expiry left, shortly after start.
+    let m = wait("/json", "certificate_expiring");
+    let v: serde_json::Value = serde_json::from_str(&m.body).unwrap();
+    assert_eq!(m.headers["content-type"], "application/json");
+    assert_eq!(v["name"], "e2e-gw");
+    let e = &v["events"][0];
+    assert_eq!(e["certificate"], "app");
+    assert_eq!(e["names"][0], "app.notify.test");
+    assert!(
+        e["message"].as_str().unwrap().contains("in 29 days")
+            || e["message"].as_str().unwrap().contains("in 30 days"),
+        "{e}"
+    );
+
+    // 2. The backend fails its health check: JSON and ntfy hear of it, Slack (reloads
+    // only) does not.
+    healthy.store(false, Ordering::SeqCst);
+    let label = format!("127.0.0.1:{backend}");
+    let m = wait("/json", "backend_down");
+    let v: serde_json::Value = serde_json::from_str(&m.body).unwrap();
+    assert_eq!(v["events"][0]["pool"], "app");
+    assert_eq!(v["events"][0]["backend"], label.as_str());
+    assert_eq!(v["events"][0]["severity"], "warning");
+    let m = wait("/ntfy", "failed its health checks");
+    assert_eq!(m.headers["title"], "e2e-gw: Backend down");
+    assert_eq!(m.headers["priority"], "high");
+    assert_eq!(m.headers["authorization"], "Bearer tk_e2e");
+    assert_eq!(
+        m.body,
+        format!("pool app: backend {label} failed its health checks")
+    );
+
+    // 3. Back again.
+    healthy.store(true, Ordering::SeqCst);
+    wait("/json", "backend_up");
+    let m = wait("/ntfy", "healthy again");
+    assert_eq!(m.headers["priority"], "default");
+    assert_eq!(m.headers["tags"], "white_check_mark");
+
+    // 4. A reload that fails: the running configuration is kept, and said so.
+    std::fs::write(&cfg_path, config(&targets) + "bogus_key: 1\n").unwrap();
+    signal(_proxy.child.id(), "-HUP");
+    let m = wait("/slack", "Reload failed");
+    let v: serde_json::Value = serde_json::from_str(&m.body).unwrap();
+    let text = v["text"].as_str().unwrap();
+    assert!(text.starts_with("*e2e-gw: Reload failed*\n"), "{text}");
+    assert!(
+        text.contains("bogus_key") && text.ends_with("the running configuration is kept"),
+        "{text}"
+    );
+    wait("/json", "reload_failed");
+    assert_eq!(http(http_port, "app.notify.test", "/", &[]).status, 200);
+
+    // Each target got only what it asked for, and every message is counted.
+    let all = seen.lock().unwrap().clone();
+    assert!(
+        all.iter()
+            .filter(|h| h.path == "/slack")
+            .all(|h| h.body.contains("Reload failed"))
+    );
+    assert!(
+        all.iter()
+            .filter(|h| h.path == "/ntfy")
+            .all(|h| h.body.contains("backend"))
+    );
+    let m = http(admin, "localhost", "/metrics", &[]).body;
+    assert_eq!(
+        metric(&m, "conduit_notify_messages_total", &["result=\"sent\""]),
+        Some(all.len() as f64),
+        "{all:?}"
+    );
+}

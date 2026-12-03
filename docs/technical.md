@@ -383,6 +383,9 @@ bouncer
   keeps being served. File stamps are taken before reading, so a key that arrives later triggers
   the next reload.
 - `conduit check` validates a config. Unknown keys are refused, so typos fail in `check`.
+- `notify:` sends a message to a webhook, ntfy or a Slack-style chat when a backend fails its
+  health checks or recovers, a reload fails, an ACME order fails or a certificate is close to
+  expiry; bursts go as one message, three tries each. `conduit notify-test` checks the targets.
 
 ## Phase 1 targets
 
@@ -545,7 +548,7 @@ mutation checks and, where it applies, interop and gateway evidence.
 | 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
-On 2 December the source passed 248 unit tests (2 measurements ignored), 48 end-to-end
+On 3 December the source passed 253 unit tests (2 measurements ignored), 49 end-to-end
 tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
 integration tests, and the fork's `pingora-proxy` its 68 unit tests; clippy `-D warnings` and rustfmt clean. The four ACME runs against Pebble
 pass: HTTP-01 with renewal under load, and DNS-01 through a Cloudflare-shaped API, through
@@ -966,6 +969,7 @@ scripts/soak/deploy.sh HOST [HOURS]  # soak test of dist/conduit on a disposable
 fuzz/run.sh [SECONDS]         # all fuzz targets in parallel, default 300 seconds (needs nightly + cargo-fuzz)
 
 conduit check -c conduit.yaml
+conduit notify-test -c conduit.yaml   # a test message to every notify target
 conduit run -c conduit.yaml [-d] [-u]
 scripts/parity.py CONFIG NPM_IP CONDUIT_IP --http-port 80,18080 --https-port 443,18443
 ```

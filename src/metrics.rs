@@ -130,6 +130,11 @@ lazy!(CERT_EXPIRY: IntGaugeVec = register_int_gauge_vec!(
     "notAfter of each configured certificate",
     &["name"]
 ));
+lazy!(NOTIFY_MESSAGES: IntCounterVec = register_int_counter_vec!(
+    "conduit_notify_messages_total",
+    "Messages to notify targets: sent, failed (after three tries), dropped (the queue was full)",
+    &["result"]
+));
 lazy!(ACME_ORDERS: IntCounterVec = register_int_counter_vec!(
     "conduit_acme_orders_total",
     "Certificate orders to the ACME CA by result",

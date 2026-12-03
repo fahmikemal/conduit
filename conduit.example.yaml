@@ -186,6 +186,20 @@ cache:
                                     # first fetch instead of all going upstream (restart to
                                     # change)
 
+# Messages to a person: backend down or up (pools with health_check), a failed reload, a
+# failed ACME order, a certificate with less than certificate_expiry left. Test the targets
+# with `conduit notify-test -c <config>`.
+# notify:
+#   name: gateway                   # the host name by default
+#   certificate_expiry: 14d
+#   targets:
+#     - url: https://ntfy.example.com/conduit-ops
+#       format: ntfy                # json (default), ntfy or slack
+#       token_file: /etc/conduit/ntfy.token
+#     - url_file: /etc/conduit/slack-webhook
+#       format: slack
+#       events: [backend_down, reload_failed, certificate_order_failed, certificate_expiring]
+
 # Named backend pools. A site may also write a URL, or a pool definition, as its upstream.
 # Host names resolve when the config loads; each address becomes a backend. A pool whose
 # definition is unchanged keeps its health state across reloads. With resolve_interval a

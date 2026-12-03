@@ -303,6 +303,9 @@ impl Gate<'_> {
                         Some(reason) => {
                             o.load_failed(file_sha.as_ref(), reason, why);
                             warn!("{reason}; kept the running configuration");
+                            crate::notify::emit(crate::notify::Event::ReloadFailed {
+                                error: reason.clone(),
+                            });
                             record(&core.shared, Some(reason.clone()));
                         }
                     }
@@ -314,6 +317,9 @@ impl Gate<'_> {
                 let paths: Vec<PathBuf> = before.keys().cloned().collect();
                 *core.stamps.lock().unwrap() = recorded(&paths);
                 error!("reload after {why} failed, keeping the running config: {e}");
+                crate::notify::emit(crate::notify::Event::ReloadFailed {
+                    error: format!("reload after {why} failed: {e}"),
+                });
                 if let Some(o) = observer {
                     o.load_failed(file_sha.as_ref(), &e, why);
                 }

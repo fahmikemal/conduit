@@ -409,6 +409,8 @@ pub struct Runtime {
     pub acme: Option<Arc<AcmePlan>>,
     /// The `crowdsec:` section; the bouncer service pulls decisions while it is set.
     pub crowdsec: Option<Arc<crowdsec::Plan>>,
+    /// The `notify:` section; events go nowhere without it.
+    pub notify: Option<Arc<crate::notify::Plan>>,
     /// Whether any site asks for client certificates; without, handshakes skip the lookup.
     pub mtls: bool,
     pub cache: CacheSection,
@@ -670,6 +672,11 @@ pub fn build(
         .as_ref()
         .map(|c| crowdsec::Plan::build(c, &mut watched).map(Arc::new))
         .transpose()?;
+    let notify = cfg
+        .notify
+        .as_ref()
+        .map(|c| crate::notify::Plan::build(c, &mut watched).map(Arc::new))
+        .transpose()?;
     let mut exact = HashMap::with_hasher(foldhash::fast::RandomState::default());
     let mut wildcard = Vec::new();
     let mut sites = Vec::new();
@@ -876,6 +883,7 @@ pub fn build(
             acme_webroot,
             acme: acme.map(Arc::new),
             crowdsec,
+            notify,
             mtls: !trusts.is_empty(),
             cache: cfg.cache,
             upstream_idle_timeout: cfg.defaults.upstream_idle_timeout.0,
