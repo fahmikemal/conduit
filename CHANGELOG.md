@@ -26,6 +26,11 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   408, a body over `max_body_size` is refused before the upstream hears of it, and a dead
   backend's successor gets the same body. gRPC and upgrades are never buffered. Through a
   small Pingora patch, since upstream's `early_body_buffer` is not released.
+- CrowdSec scenarios in `deploy/crowdsec/` that ban scanners from conduit's access log:
+  `conduit/block-exploits` (five requests refused by `block_exploits` within a few minutes)
+  and `conduit/unknown-host` (five requests for host names no site serves, with
+  `default_site.hosts`). The parser now also reads `blocked_by`. Tested against a real
+  CrowdSec.
 
 ### Fixed
 - An HTTP/2 request body that ends with an empty frame (browsers send one after a `fetch`

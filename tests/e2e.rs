@@ -1973,6 +1973,13 @@ impl CrowdSec {
         let parser =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/crowdsec/conduit-logs.yaml");
         let mount = |src: &Path, dst: &str| format!("{}:{dst}:ro", src.display());
+        let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/crowdsec");
+        let scenario = |name: &str| {
+            mount(
+                &deploy.join(name),
+                &format!("/etc/crowdsec/scenarios/{name}"),
+            )
+        };
         docker(&[
             "run",
             "-d",
@@ -2011,6 +2018,10 @@ impl CrowdSec {
             ),
             "-v",
             &mount(&parser, "/etc/crowdsec/parsers/s01-parse/conduit-logs.yaml"),
+            "-v",
+            &scenario("conduit-block-exploits.yaml"),
+            "-v",
+            &scenario("conduit-unknown-host.yaml"),
             "-p",
             &format!("127.0.0.1:{}:8080", cs.lapi),
             "-p",
@@ -2100,6 +2111,8 @@ crowdsec:
   appsec:
     url: http://127.0.0.1:{appsec}
     timeout: 1s
+default_site:
+  hosts: [unknown.cs.test]
 sites:
   - id: app
     hosts: [app.cs.test]
@@ -2111,6 +2124,11 @@ sites:
     upstream: http://127.0.0.1:{upstream}
     plugins:
       - crowdsec:
+  - id: guarded
+    hosts: [guarded.cs.test]
+    upstream: http://127.0.0.1:{upstream}
+    plugins:
+      - block_exploits:
 "#,
             d = dir.display(),
             lapi = cs.lapi,
@@ -2293,6 +2311,67 @@ sites:
     );
     let alerts = cs.cscli(&["alerts", "list", "-o", "json"]);
     assert!(alerts.contains("crowdsecurity/http-probing"), "{alerts}");
+
+    // 7. The scenarios in deploy/crowdsec. A client asking again and again for host names
+    // no site serves (closed with 444, as default_site.hosts says) is banned...
+    let banned = |ip: &str, scenario: &str| {
+        let t = Instant::now();
+        wait_until(scenario, Duration::from_secs(60), || {
+            get("app.cs.test", "/", ip).status == 403
+        });
+        eprintln!(
+            "crowdsec: {scenario} banned {ip} {:.1}s after its last request",
+            t.elapsed().as_secs_f64()
+        );
+        let alerts = cs.cscli(&["alerts", "list", "--ip", ip, "-o", "json"]);
+        assert!(alerts.contains(scenario), "{alerts}");
+    };
+    let unknown = |host: &str, ip: &str| {
+        exchange(
+            http_port,
+            format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nX-Real-IP: {ip}\r\nUser-Agent: e2e/1\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+    };
+    // ...but four are not enough, and a name in default_site.hosts never counts.
+    for _ in 0..4 {
+        assert!(unknown("scan.example.net", "203.0.113.81").is_none());
+    }
+    for _ in 0..8 {
+        assert_eq!(
+            unknown("unknown.cs.test", "203.0.113.82").unwrap().status,
+            404
+        );
+    }
+    for _ in 0..6 {
+        assert!(unknown("203.0.113.1", "203.0.113.80").is_none());
+    }
+    banned("203.0.113.80", "conduit/unknown-host");
+    assert_eq!(get("app.cs.test", "/", "203.0.113.81").status, 200);
+    assert_eq!(get("app.cs.test", "/", "203.0.113.82").status, 200);
+
+    // 8. So is a client that block_exploits refuses again and again; four refusals are not
+    // enough.
+    for i in 0..4 {
+        let r = get(
+            "guarded.cs.test",
+            &format!("/x?id={i}+union+select+1,2"),
+            "203.0.113.91",
+        );
+        assert_eq!(r.status, 403);
+    }
+    for i in 0..6 {
+        let r = get(
+            "guarded.cs.test",
+            &format!("/x?id={i}+union+select+1,2"),
+            "203.0.113.90",
+        );
+        assert_eq!(r.status, 403);
+    }
+    banned("203.0.113.90", "conduit/block-exploits");
+    assert_eq!(get("app.cs.test", "/", "203.0.113.91").status, 200);
 
     let log = std::fs::read_to_string(dir.join("log/access.log")).unwrap();
     assert!(log.contains("\"blocked_by\":\"appsec\""));

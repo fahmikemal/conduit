@@ -52,3 +52,7 @@ statics:
     expression: trimPrefix(evt.Unmarshaled.conduit.proto, 'HTTP/')
   - meta: conduit_site
     expression: evt.Unmarshaled.conduit.site
+  # Which check refused the request (`block_exploits:sqli`, `rate_limit`, ...); unset when
+  # none did. Read by the conduit/block-exploits scenario.
+  - meta: conduit_blocked_by
+    expression: evt.Unmarshaled.conduit.blocked_by

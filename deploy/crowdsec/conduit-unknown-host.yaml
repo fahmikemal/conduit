@@ -1,0 +1,31 @@
+# CrowdSec scenario: a client that keeps asking for host names no site serves (the bare
+# address, a name someone else pointed at it, a guessed subdomain) is scanning; ban it.
+#
+# Counts requests that conduit closed with 444 because no site matched, so it needs
+# `default_site: { hosts: [...] }` (or `close: true`): without it unknown hosts get the
+# default page or 404, which the stock http-probing scenario already watches. Requests for
+# the names in `default_site.hosts` are never counted.
+#
+# Install as /etc/crowdsec/scenarios/conduit-unknown-host.yaml, next to the parser
+# (conduit-logs.yaml). Five such requests within a few minutes ban the client. Make sure
+# the addresses of a CDN or proxy in front of conduit are whitelisted (and in `real_ip`),
+# or a ban could land on the proxy instead of the visitor.
+type: leaky
+name: conduit/unknown-host
+description: "Requests for host names conduit does not serve, again and again"
+filter: >-
+  evt.Meta.log_type == 'http_access-log' && evt.Meta.http_status == '444' &&
+  evt.Meta.conduit_site == '' && !(evt.Meta.http_path startsWith '/.well-known/acme-challenge/')
+groupby: evt.Meta.source_ip
+capacity: 4
+leakspeed: 1m
+blackhole: 5m
+labels:
+  service: http
+  confidence: 2
+  spoofable: 0
+  classification:
+    - attack.T1595
+  behavior: "http:scan"
+  label: "Scanning for host names conduit does not serve"
+  remediation: true

@@ -97,7 +97,8 @@ rather than imitating nginx.
   a YAML editor and forms, audit and access. Single sign-on with any OIDC provider (tested
   with Authentik and ZITADEL), next to local accounts.
 - A JSON access log, one line per request, with upstream timings and request IDs, plus a
-  CrowdSec parser for it.
+  CrowdSec parser for it and scenarios that ban scanners (repeated exploit attempts,
+  host names no site serves).
 - `conduit check` validates a config. Unknown keys are errors.
 
 ## Performance
@@ -171,7 +172,7 @@ conduit run -c conduit.yaml          # foreground; -d daemonizes, -u takes over 
 
 Every option is described in [`conduit.example.yaml`](conduit.example.yaml), and in depth, with
 examples, in the [configuration reference](docs/configuration.md). A systemd unit and
-a logrotate file are in [`deploy/`](deploy/), and the CrowdSec parser is in
+a logrotate file are in [`deploy/`](deploy/), and the CrowdSec parser and scenarios are in
 [`deploy/crowdsec/`](deploy/crowdsec/).
 
 ### HTTP/2 upstream

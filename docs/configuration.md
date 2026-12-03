@@ -2282,7 +2282,19 @@ and nothing on the request path touches the disk. Within one write interval line
 by worker thread rather than strictly in completion order; `ts` orders them. When the writer
 falls behind and a thread's buffer is full (`queue_capacity`), new lines are dropped and
 counted rather than slowing traffic. CrowdSec can read the log with
-`deploy/crowdsec/conduit-logs.yaml`.
+`deploy/crowdsec/conduit-logs.yaml`; the hub's stock `http-*` scenarios then work on it as on
+nginx's log. Two scenarios of conduit's own, in the same folder, ban scanners from what
+only conduit's log shows:
+
+| Scenario | Bans a client after | Needs |
+|----------|---------------------|-------|
+| `conduit/block-exploits` (`conduit-block-exploits.yaml`) | five requests refused by `block_exploits` within a few minutes (`blocked_by` is `block_exploits:<category>`); a single false positive does not | `block_exploits` on the sites |
+| `conduit/unknown-host` (`conduit-unknown-host.yaml`) | five requests within a few minutes for host names no site serves: the bare address, a name someone else points at it, a guessed subdomain (closed with 444, no `site`). Names in `default_site.hosts` and ACME challenges never count | `default_site: { hosts: [...] }` or `close: true`; without either, unknown hosts get the page or 404, which the stock `http-probing` already watches |
+
+Copy them to `/etc/crowdsec/scenarios/` and reload CrowdSec. The ban lasts as long as the
+CrowdSec profile says (4 hours by default), and is enforced by conduit's `crowdsec` plugin
+(or `drop_connections`) and by any other bouncer, such as the firewall's. Whitelist the
+addresses of a CDN or proxy in front of conduit, or a ban could land on the proxy.
 
 ## 17. Admin endpoints and metrics
 
