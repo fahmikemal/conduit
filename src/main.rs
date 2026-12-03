@@ -368,6 +368,7 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         settings.enable_h2();
         tls::ask_client_certs(&mut settings, shared.clone());
         conduit::tickets::attach(&mut settings);
+        conduit::ocsp::attach(&mut settings);
         proxy.add_listener(listener(addr, write_buffer, keepalive).tls(settings));
     }
     server.add_service(proxy).add_dependency(&bootstrap);
@@ -432,6 +433,10 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
             s.upstream.join(", ")
         );
     }
+    server.add_service(background_service(
+        "ocsp",
+        conduit::ocsp::Service::new(shared.clone()),
+    ));
     server.add_service(background_service(
         "tls tickets",
         conduit::tickets::Service::new(tickets.clone()),

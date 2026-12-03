@@ -99,6 +99,15 @@ impl CertKey {
             .map_or(0, |d| i64::from(d.days) * 86_400 + i64::from(d.secs))
     }
 
+    pub fn leaf(&self) -> &X509 {
+        &self.leaf
+    }
+
+    /// The certificate that issued the leaf: the first of the chain.
+    pub fn issuer_cert(&self) -> Option<&X509> {
+        self.chain.first()
+    }
+
     /// The issuer's organization, or its common name.
     pub fn issuer(&self) -> Option<String> {
         let name = self.leaf.issuer_name();

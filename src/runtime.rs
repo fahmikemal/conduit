@@ -429,6 +429,8 @@ pub struct Runtime {
     pub notify: Option<Arc<crate::notify::Plan>>,
     /// The `opentelemetry:` section; requests are not traced without it.
     pub otel: Option<Arc<crate::otel::Plan>>,
+    /// `tls.ocsp_stapling`.
+    pub ocsp_stapling: bool,
     /// `streams:` by id: the listeners look theirs up for every connection.
     pub streams: HashMap<String, Arc<crate::streams::Plan>>,
     /// Whether any site asks for client certificates; without, handshakes skip the lookup.
@@ -936,6 +938,7 @@ pub fn build(
             crowdsec,
             notify,
             otel,
+            ocsp_stapling: cfg.tls.ocsp_stapling,
             streams,
             mtls: !trusts.is_empty(),
             cache: cfg.cache,

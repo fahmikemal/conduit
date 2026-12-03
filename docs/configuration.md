@@ -578,6 +578,7 @@ and when it is left on the default `X-Real-IP`.
 | `acme` | unset | Automatic certificates for sites with `acme: true`. See [section 11](#acme). |
 | `session_tickets.dir` | `$STATE_DIRECTORY/tls-tickets`, else none | Where the session ticket keys are kept, shared by every conduit process on the host. See below. Read at start. |
 | `session_tickets.rotate` | `12h` | A new ticket key this often. Read at start. |
+| `ocsp_stapling` | `true` | Staple OCSP answers for certificates that name an OCSP responder. See below. |
 
 **Session tickets.** A client that has been here before resumes its TLS session with a
 ticket instead of a full handshake (one round trip less, and no certificate signature for
@@ -595,6 +596,18 @@ can decrypt recorded sessions that used those tickets, which is why keys are rot
 ones dropped. `conduit_tls_ticket_resumptions_total{key}` counts tickets presented
 (`current_key`, `older_key`, `unknown_key`); `conduit_tls_ticket_key_rotations_total` the keys
 this process added.
+
+**OCSP stapling.** For a certificate whose Authority Information Access names an OCSP
+responder, conduit asks the responder for the certificate's status (shortly after start, then
+halfway through each answer's validity, at least an hour before it expires) and sends the
+answer in the handshake to clients that ask for one, so they need not ask the CA themselves.
+An answer is used only when it is signed by the issuer (the first certificate of the chain
+after the leaf, or a responder it delegated to), is about this certificate and is in date (5
+minutes of clock skew allowed). A failed refresh keeps the answer held until it expires; an
+answer saying *revoked* is stapled as it is (clients refuse the certificate either way) and
+logged as a warning. Certificates without a responder, such as Let's Encrypt's since 2025,
+are left alone. `conduit_tls_ocsp_fetches_total{result}`, `conduit_tls_ocsp_staples` (valid
+answers held) and `conduit_tls_ocsp_stapled_total` (handshakes that carried one) show it.
 
 ### `default_site`
 

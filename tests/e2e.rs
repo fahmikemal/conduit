@@ -10152,3 +10152,219 @@ tls:
         drop(new);
     }
 }
+
+fn run_openssl(dir: &Path, args: &[&str]) {
+    let out = Command::new("openssl")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// OCSP stapling against `openssl ocsp` as the CA's responder: a certificate naming the
+/// responder gets its answer stapled, one without a responder gets none.
+#[test]
+fn ocsp_stapling() {
+    use openssl::ocsp::{OcspCertId, OcspCertStatus, OcspResponse};
+    use openssl::ssl::StatusType;
+    let dir = test_dir("ocsp");
+    let (ocsp_port, https_port, http_port, admin) =
+        (free_port(), free_port(), free_port(), free_port());
+    let (upstream, _) = echo_upstream();
+    // A CA, and a leaf that names the CA's OCSP responder.
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Test OCSP CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign,digitalSignature",
+        ],
+    );
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-keyout",
+            "leaf.key",
+            "-out",
+            "leaf.csr",
+            "-subj",
+            "/CN=ocsp.test",
+        ],
+    );
+    std::fs::write(
+        dir.join("leaf.ext"),
+        format!("subjectAltName=DNS:ocsp.test\nauthorityInfoAccess=OCSP;URI:http://127.0.0.1:{ocsp_port}\n"),
+    )
+    .unwrap();
+    run_openssl(
+        &dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-set_serial",
+            "0x1234",
+            "-days",
+            "2",
+            "-extfile",
+            "leaf.ext",
+            "-out",
+            "leaf.crt",
+        ],
+    );
+    let chain = std::fs::read_to_string(dir.join("leaf.crt")).unwrap()
+        + &std::fs::read_to_string(dir.join("ca.crt")).unwrap();
+    std::fs::write(dir.join("chain.pem"), chain).unwrap();
+    let (plain_cert, plain_key) = self_signed(&dir, "plain", &["plain.test"]);
+    let leaf = X509::from_pem(&std::fs::read(dir.join("leaf.crt")).unwrap()).unwrap();
+    let ca = X509::from_pem(&std::fs::read(dir.join("ca.crt")).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("index.txt"),
+        "V\t301231235959Z\t\t1234\tunknown\t/CN=ocsp.test\n",
+    )
+    .unwrap();
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+    let _responder = Kill(
+        Command::new("openssl")
+            .current_dir(&dir)
+            .args([
+                "ocsp",
+                "-index",
+                "index.txt",
+                "-port",
+                &ocsp_port.to_string(),
+                "-rsigner",
+                "ca.crt",
+                "-rkey",
+                "ca.key",
+                "-CA",
+                "ca.crt",
+                "-nmin",
+                "60",
+            ])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("responder.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    // Not wait_for_port: `openssl ocsp` serves one connection at a time and an empty one
+    // stalls it.
+    let rlog = dir.join("responder.log");
+    wait_until("the OCSP responder", Duration::from_secs(10), || {
+        std::fs::read_to_string(&rlog).is_ok_and(|l| l.contains("waiting for OCSP client"))
+    });
+
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 2
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+  https: ["127.0.0.1:{https_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+tls:
+  certs:
+    - {{ name: ocsp, cert: {d}/chain.pem, key: {d}/leaf.key }}
+    - {{ name: plain, cert: {pc}, key: {pk} }}
+sites:
+  - id: app
+    hosts: [ocsp.test, plain.test]
+    upstream: http://127.0.0.1:{upstream}
+"#,
+            d = dir.display(),
+            pc = plain_cert.display(),
+            pk = plain_key.display(),
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(https_port);
+    // The stapled answer a client asking for one gets, if any.
+    let staple = |sni: &str| -> Option<Vec<u8>> {
+        let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+        b.set_verify(SslVerifyMode::NONE);
+        let connector = b.build();
+        let mut ssl = connector
+            .configure()
+            .unwrap()
+            .verify_hostname(false)
+            .into_ssl(sni)
+            .unwrap();
+        ssl.set_status_type(StatusType::OCSP).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", https_port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut s = SslStream::new(ssl, tcp).unwrap();
+        s.connect().unwrap();
+        let got = s.ssl().ocsp_status().map(<[u8]>::to_vec);
+        let _ = s.shutdown();
+        got
+    };
+    wait_until("a stapled answer", Duration::from_secs(20), || {
+        staple("ocsp.test").is_some()
+    });
+    let der = staple("ocsp.test").unwrap();
+    let resp = OcspResponse::from_der(&der).unwrap();
+    let basic = resp.basic().unwrap();
+    let id = OcspCertId::from_cert(MessageDigest::sha1(), &leaf, &ca).unwrap();
+    let status = basic
+        .find_status(&id)
+        .expect("an answer about this certificate");
+    assert_eq!(status.status, OcspCertStatus::GOOD);
+    assert!(status.next_update().is_some());
+    // No responder named: nothing stapled.
+    assert!(staple("plain.test").is_none());
+    let m = http(admin, "localhost", "/metrics", &[]).body;
+    assert_eq!(metric(&m, "conduit_tls_ocsp_staples", &[]), Some(1.0));
+    assert!(metric(&m, "conduit_tls_ocsp_stapled_total", &[]).unwrap() >= 2.0);
+    let journal = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(
+        journal.contains("OCSP: stapling an answer for certificate \"ocsp\""),
+        "{journal}"
+    );
+}

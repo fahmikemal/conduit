@@ -1510,6 +1510,8 @@ pub struct TlsSection {
     /// Session ticket keys shared by the processes of a graceful upgrade (and kept across
     /// restarts), so clients resume their TLS sessions instead of a full handshake.
     pub session_tickets: SessionTickets,
+    /// Staple OCSP answers for certificates that name an OCSP responder.
+    pub ocsp_stapling: bool,
 }
 
 /// `tls.session_tickets`.
@@ -1541,6 +1543,7 @@ impl Default for TlsSection {
             watch_interval: Dur(Duration::from_secs(60)),
             acme: None,
             session_tickets: SessionTickets::default(),
+            ocsp_stapling: true,
         }
     }
 }

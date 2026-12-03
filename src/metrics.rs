@@ -136,6 +136,19 @@ lazy!(BODIES_BUFFERED: IntCounterVec = register_int_counter_vec!(
      they were held: memory, or file (past request_body_memory)",
     &["where"]
 ));
+lazy!(OCSP_FETCHES: IntCounterVec = register_int_counter_vec!(
+    "conduit_tls_ocsp_fetches_total",
+    "OCSP answers asked of certificates' responders, by result (ok, failed)",
+    &["result"]
+));
+lazy!(OCSP_STAPLES: IntGauge = register_int_gauge!(
+    "conduit_tls_ocsp_staples",
+    "Certificates with a valid OCSP answer to staple"
+));
+lazy!(OCSP_STAPLED: IntCounter = register_int_counter!(
+    "conduit_tls_ocsp_stapled_total",
+    "Handshakes that carried a stapled OCSP answer"
+));
 lazy!(TICKET_ROTATIONS: IntCounter = register_int_counter!(
     "conduit_tls_ticket_key_rotations_total",
     "TLS session ticket keys this process added (tls.session_tickets.rotate)"

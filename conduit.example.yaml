@@ -142,6 +142,8 @@ tls:
   # acme_webroot: /var/lib/conduit/webroot  # files of an outside ACME client (certbot
   #                                 # --webroot), served at /.well-known/acme-challenge/
   watch_interval: 60s               # config, certificates and served files are re-read on change
+  ocsp_stapling: true               # staple OCSP answers for certificates naming a responder
+  # session_tickets: { dir: /var/lib/conduit/tls-tickets, rotate: 12h }  # default under systemd
   # Certificates for sites with `acme: true`, without certbot: issued on first start, renewed
   # in the window the CA suggests (ARI) or when a third of the lifetime is left, and swapped
   # in without dropping a connection. conduit answers HTTP-01 itself on listen.http, so port

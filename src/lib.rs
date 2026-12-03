@@ -28,6 +28,7 @@ pub mod logger;
 pub mod management;
 pub mod metrics;
 pub mod notify;
+pub mod ocsp;
 pub mod otel;
 pub mod pathnorm;
 pub mod plugin;

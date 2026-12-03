@@ -388,6 +388,9 @@ bouncer
   keeps being served. File stamps are taken before reading, so a key that arrives later triggers
   the next reload.
 - `conduit check` validates a config. Unknown keys are refused, so typos fail in `check`.
+- OCSP stapling (`tls.ocsp_stapling`, on by default) for certificates that name a responder:
+  answers checked against the issuer, refreshed halfway through their validity
+  (`src/ocsp.rs`).
 - TLS session ticket keys shared between processes (`tls.session_tickets`, by default in
   systemd's state directory): returning clients resume their sessions across graceful upgrades
   and restarts; keys rotate every 12 hours, two generations accepted (`src/tickets.rs`, through
@@ -564,7 +567,7 @@ mutation checks and, where it applies, interop and gateway evidence.
 | 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
-On 3 December the source passed 263 unit tests (2 measurements ignored), 53 end-to-end
+On 3 December the source passed 263 unit tests (2 measurements ignored), 54 end-to-end
 tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
 integration tests, and the fork's `pingora-proxy` its 68 unit tests; clippy `-D warnings` and rustfmt clean. The four ACME runs against Pebble
 pass: HTTP-01 with renewal under load, and DNS-01 through a Cloudflare-shaped API, through
@@ -1153,8 +1156,7 @@ are implemented: see the [management guide](management.md), its
   Safari and a screen-reader pass for the console. Request buffering, open until
   2 December, is done (`request_buffering`, with nginx's spill to temporary files since
   3 December).
-- **Deferred:** OCSP,
-  CrowdSec captcha. CrowdSec and AppSec are not developed
+- **Deferred:** CrowdSec captcha. CrowdSec and AppSec are not developed
   further; what exists stays, and is optional during migration. Distribution packages
   (`.deb` and runnable containers) remain separate from the current source and documentation validation.
 - **Optional:** an HTTP/1→HTTP/1 fast path in the Pingora fork, in case parity with nginx is ever

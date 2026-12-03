@@ -30,6 +30,9 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
   cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
   can be buffered too. `conduit_request_bodies_buffered_total{where}`.
+- OCSP stapling (`tls.ocsp_stapling`, on by default) for certificates that name an OCSP
+  responder: the answer is checked against the issuer, refreshed halfway through its
+  validity, and kept on a failed refresh until it expires. `conduit_tls_ocsp_*` metrics.
 - TLS session tickets survive graceful upgrades and restarts: the ticket keys are shared by
   every conduit process through `tls.session_tickets.dir` (default
   `$STATE_DIRECTORY/tls-tickets`, so `/var/lib/conduit/tls-tickets` under the shipped systemd
