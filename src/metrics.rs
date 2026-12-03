@@ -136,6 +136,16 @@ lazy!(BODIES_BUFFERED: IntCounterVec = register_int_counter_vec!(
      they were held: memory, or file (past request_body_memory)",
     &["where"]
 ));
+lazy!(TICKET_ROTATIONS: IntCounter = register_int_counter!(
+    "conduit_tls_ticket_key_rotations_total",
+    "TLS session ticket keys this process added (tls.session_tickets.rotate)"
+));
+lazy!(TICKET_RESUMPTIONS: IntCounterVec = register_int_counter_vec!(
+    "conduit_tls_ticket_resumptions_total",
+    "Session tickets presented by clients: current_key and older_key resume (older_key also \
+     gets a new ticket), unknown_key (expired, or from another server) means a full handshake",
+    &["key"]
+));
 lazy!(L4_CONNECTIONS: IntCounterVec = register_int_counter_vec!(
     "conduit_l4_connections_total",
     "TCP connections and UDP sessions of streams: ok, refused (allow, or a stream turned \

@@ -43,6 +43,7 @@ pub mod spool;
 pub mod streams;
 #[cfg(feature = "management")]
 pub mod summary;
+pub mod tickets;
 pub mod timefmt;
 pub mod tls;
 pub mod units;

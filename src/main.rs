@@ -308,6 +308,16 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
     // Bootstrap (taking over listeners from the old process on upgrade) runs after the fork.
     let bootstrap = server.bootstrap_as_a_service();
 
+    // Session ticket keys before the first handshake: the shared ones, or (when the directory
+    // cannot be used) this process's own, as before.
+    let tickets = conduit::tickets::Store::new(&cfg.tls.session_tickets);
+    match tickets.refresh() {
+        Ok(()) => match tickets.dir() {
+            Some(d) => info!("TLS session ticket keys shared in {}", d.display()),
+            None => info!("TLS session ticket keys in memory (tls.session_tickets.dir unset)"),
+        },
+        Err(e) => warn!("TLS session ticket keys: {e}; using keys of this process only"),
+    }
     let mut proxy = http_proxy_service_with_name(
         &server.configuration,
         Conduit::new(shared.clone()),
@@ -357,6 +367,7 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
             .map_err(|e| format!("tls settings: {e}"))?;
         settings.enable_h2();
         tls::ask_client_certs(&mut settings, shared.clone());
+        conduit::tickets::attach(&mut settings);
         proxy.add_listener(listener(addr, write_buffer, keepalive).tls(settings));
     }
     server.add_service(proxy).add_dependency(&bootstrap);
@@ -421,6 +432,10 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
             s.upstream.join(", ")
         );
     }
+    server.add_service(background_service(
+        "tls tickets",
+        conduit::tickets::Service::new(tickets.clone()),
+    ));
     server.add_service(background_service(
         "opentelemetry",
         conduit::otel::Service::new(shared.clone()),

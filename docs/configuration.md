@@ -576,6 +576,25 @@ and when it is left on the default `X-Real-IP`.
 | `acme_webroot` | unset | Directory served at `/.well-known/acme-challenge/` on every host, for an external ACME client (certbot `--webroot`). Only file names of letters, digits, `-` and `_` (up to 256) are served. |
 | `watch_interval` | `60s` | How often watched files are checked for changes ([section 1](#when-changes-take-effect)). Must be positive and fit the runtime clock. Read at start only. |
 | `acme` | unset | Automatic certificates for sites with `acme: true`. See [section 11](#acme). |
+| `session_tickets.dir` | `$STATE_DIRECTORY/tls-tickets`, else none | Where the session ticket keys are kept, shared by every conduit process on the host. See below. Read at start. |
+| `session_tickets.rotate` | `12h` | A new ticket key this often. Read at start. |
+
+**Session tickets.** A client that has been here before resumes its TLS session with a
+ticket instead of a full handshake (one round trip less, and no certificate signature for
+conduit to make). OpenSSL's own ticket keys are random per process, so every graceful upgrade
+and restart used to turn every returning client into a full handshake. conduit keeps the keys
+in a file in `session_tickets.dir` instead (directory mode 0700, file 0600, written under a
+lock) that the old and the new process of an upgrade share: tickets from before the upgrade
+resume after it, over TLS 1.2 and 1.3. Under systemd with `StateDirectory=conduit` (as in
+[`deploy/conduit.service`](../deploy/conduit.service)) the directory defaults to
+`/var/lib/conduit/tls-tickets` and nothing needs setting. A new key is added every `rotate`;
+tickets under the previous key still resume and get a new ticket, so a ticket lasts up to two
+rotations, and at most three keys are kept. Without a directory the keys stay in memory and
+rotate the same way (the old behaviour across upgrades). The file is a secret: whoever holds it
+can decrypt recorded sessions that used those tickets, which is why keys are rotated and old
+ones dropped. `conduit_tls_ticket_resumptions_total{key}` counts tickets presented
+(`current_key`, `older_key`, `unknown_key`); `conduit_tls_ticket_key_rotations_total` the keys
+this process added.
 
 ### `default_site`
 

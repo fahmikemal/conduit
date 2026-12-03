@@ -1507,6 +1507,29 @@ pub struct TlsSection {
     pub watch_interval: Dur,
     /// Certificates obtained and renewed automatically for sites with `acme: true`.
     pub acme: Option<AcmeSection>,
+    /// Session ticket keys shared by the processes of a graceful upgrade (and kept across
+    /// restarts), so clients resume their TLS sessions instead of a full handshake.
+    pub session_tickets: SessionTickets,
+}
+
+/// `tls.session_tickets`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SessionTickets {
+    /// Where the keys are kept (created, mode 0700). Default `$STATE_DIRECTORY/tls-tickets`
+    /// under systemd's `StateDirectory=`; without either, the keys stay in memory.
+    pub dir: Option<String>,
+    /// A new key this often; tickets under the previous one still resume.
+    pub rotate: Dur,
+}
+
+impl Default for SessionTickets {
+    fn default() -> Self {
+        SessionTickets {
+            dir: None,
+            rotate: Dur(Duration::from_secs(12 * 3600)),
+        }
+    }
 }
 
 impl Default for TlsSection {
@@ -1517,6 +1540,7 @@ impl Default for TlsSection {
             acme_webroot: None,
             watch_interval: Dur(Duration::from_secs(60)),
             acme: None,
+            session_tickets: SessionTickets::default(),
         }
     }
 }

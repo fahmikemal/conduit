@@ -30,6 +30,11 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
   cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
   can be buffered too. `conduit_request_bodies_buffered_total{where}`.
+- TLS session tickets survive graceful upgrades and restarts: the ticket keys are shared by
+  every conduit process through `tls.session_tickets.dir` (default
+  `$STATE_DIRECTORY/tls-tickets`, so `/var/lib/conduit/tls-tickets` under the shipped systemd
+  unit), rotated every 12 hours with the previous key still accepted. Before, every upgrade
+  cost every returning client a full handshake. `conduit_tls_ticket_*` metrics.
 - `streams:` TCP and UDP ports forwarded to a backend, as Nginx Proxy Manager's streams:
   upstream lists with failover, `allow`, idle timeouts, PROXY protocol v1 to the backend,
   per-client UDP sessions. TCP listeners are handed over on graceful upgrades; upstreams and

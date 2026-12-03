@@ -10033,3 +10033,122 @@ sites: []
     assert_eq!(ask(&c3, b"after"), b"UA:after");
     drop(new);
 }
+
+/// Sessions resumed across a graceful upgrade, as `tls.session_tickets` promises; with
+/// `dir` unset (and no STATE_DIRECTORY) each process has its own keys and they are not.
+#[test]
+fn session_tickets_survive_upgrades() {
+    for shared in [true, false] {
+        let dir = test_dir(if shared {
+            "tickets-shared"
+        } else {
+            "tickets-own"
+        });
+        let (upstream, _) = echo_upstream();
+        let (https_port, http_port) = (free_port(), free_port());
+        let (cert, key) = self_signed(&dir, "app", &["app.tickets.test"]);
+        let tickets = if shared {
+            format!("  session_tickets: {{ dir: {}/tickets }}\n", dir.display())
+        } else {
+            String::new()
+        };
+        let cfg_path = dir.join("conduit.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+server:
+  threads: 2
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+  https: ["127.0.0.1:{https_port}"]
+tls:
+  certs:
+    - {{ name: app, cert: {cert}, key: {key} }}
+{tickets}sites:
+  - id: app
+    hosts: [app.tickets.test]
+    upstream: http://127.0.0.1:{upstream}
+"#,
+                d = dir.display(),
+                cert = cert.display(),
+                key = key.display(),
+            ),
+        )
+        .unwrap();
+        let mut old = Proxy {
+            child: Command::new(env!("CARGO_BIN_EXE_conduit"))
+                .die_with_tests()
+                .args(["run", "-c"])
+                .arg(&cfg_path)
+                .env_remove("STATE_DIRECTORY")
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join("old.log")).unwrap())
+                .spawn()
+                .unwrap(),
+            dir: dir.clone(),
+        };
+        wait_for_port(https_port);
+        let get = |v: SslVersion, s: Option<&SslSession>| {
+            mtls_get(
+                https_port,
+                "app.tickets.test",
+                "app.tickets.test",
+                v,
+                None,
+                s,
+                &[],
+            )
+        };
+        let versions = [SslVersion::TLS1_2, SslVersion::TLS1_3];
+        let sessions: Vec<SslSession> = versions
+            .iter()
+            .map(|v| {
+                let first = get(*v, None);
+                assert_eq!(first.resp.status, 200);
+                // Resumes on the same process either way.
+                let again = get(*v, Some(&first.session));
+                assert!(again.reused, "{v:?} on the same process");
+                again.session
+            })
+            .collect();
+        if shared {
+            let mode = std::fs::metadata(dir.join("tickets/keys")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        }
+
+        let new = Proxy {
+            child: Command::new(env!("CARGO_BIN_EXE_conduit"))
+                .die_with_tests()
+                .args(["run", "-c"])
+                .arg(&cfg_path)
+                .arg("--upgrade")
+                .env_remove("STATE_DIRECTORY")
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join("new.log")).unwrap())
+                .spawn()
+                .unwrap(),
+            dir: dir.clone(),
+        };
+        let sock = dir.join("upgrade.sock");
+        wait_until("the upgrade socket", Duration::from_secs(5), || {
+            sock.exists()
+        });
+        signal(old.child.id(), "-QUIT");
+        let status = wait_exit(&mut old.child, Duration::from_secs(20));
+        assert!(status.success(), "old process exited with {status}");
+        for (v, s) in versions.iter().zip(&sessions) {
+            let after = get(*v, Some(s));
+            assert_eq!(after.resp.status, 200);
+            assert_eq!(
+                after.reused, shared,
+                "{v:?} after the upgrade, shared keys {shared}"
+            );
+        }
+        drop(new);
+    }
+}
