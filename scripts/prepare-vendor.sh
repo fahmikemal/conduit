@@ -53,6 +53,9 @@ series_applied() (
     patch --batch --reverse --silent --no-backup-if-mismatch -p1 -d "$tmp" \
       < "${patches[$i]}" >/dev/null 2>&1 || exit 1
   done
+  # Without git metadata (the release build's container copy drops vendor/**/.git), the whole
+  # series reversing cleanly, last patch first, is the evidence.
+  git -C "$tree" rev-parse --git-dir >/dev/null 2>&1 || exit 0
   for f in $files; do
     if git -C "$tree" cat-file -e "HEAD:$f" 2>/dev/null; then
       git -C "$tree" show "HEAD:$f" | cmp -s - "$tmp/$f" || exit 1
