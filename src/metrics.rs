@@ -136,6 +136,12 @@ lazy!(BODIES_BUFFERED: IntCounterVec = register_int_counter_vec!(
      they were held: memory, or file (past request_body_memory)",
     &["where"]
 ));
+lazy!(OTEL_SPANS: IntCounterVec = register_int_counter_vec!(
+    "conduit_otel_spans_total",
+    "OpenTelemetry spans: sent to the collector, failed (the batch was refused or not \
+     delivered), dropped (the queue was full)",
+    &["result"]
+));
 lazy!(NOTIFY_MESSAGES: IntCounterVec = register_int_counter_vec!(
     "conduit_notify_messages_total",
     "Messages to notify targets: sent, failed (after three tries), dropped (the queue was full)",

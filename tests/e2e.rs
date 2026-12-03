@@ -9547,3 +9547,234 @@ sites:
     let journal = std::fs::read_to_string(dir.join("on.log")).unwrap();
     assert!(!journal.contains("ERROR"), "{journal}");
 }
+
+#[test]
+fn opentelemetry() {
+    let dir = test_dir("opentelemetry");
+    let (collector, posts) = hook_server();
+    let (up, heads) = upgrade_upstream();
+    let (http_port, admin, dead) = (free_port(), free_port(), free_port());
+    let cfg_path = dir.join("conduit.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  threads: 2
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+opentelemetry:
+  endpoint: http://127.0.0.1:{collector}
+  headers: {{ x-api-key: e2e-key }}
+  resource: {{ deployment.environment: e2e }}
+sites:
+  - id: app
+    hosts: [app.test]
+    upstream: http://127.0.0.1:{up}
+  - id: dead
+    hosts: [dead.test]
+    upstream: http://127.0.0.1:{dead}
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(http_port);
+    // Every span the collector got, with its resource's attributes.
+    let spans = || -> Vec<serde_json::Value> {
+        posts
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|h| {
+                assert_eq!(h.path, "/v1/traces");
+                assert_eq!(h.headers["content-type"], "application/json");
+                assert_eq!(h.headers["x-api-key"], "e2e-key");
+                let v: serde_json::Value = serde_json::from_str(&h.body).unwrap();
+                let rs = &v["resourceSpans"][0];
+                let res = rs["resource"]["attributes"].to_string();
+                assert!(
+                    res.contains(r#"{"key":"service.name","value":{"stringValue":"conduit"}}"#),
+                    "{res}"
+                );
+                assert!(
+                    res.contains(
+                        r#"{"key":"deployment.environment","value":{"stringValue":"e2e"}}"#
+                    ),
+                    "{res}"
+                );
+                rs["scopeSpans"][0]["spans"].as_array().unwrap().clone()
+            })
+            .collect()
+    };
+    let attr = |span: &serde_json::Value, key: &str| -> Option<String> {
+        span["attributes"]
+            .as_array()?
+            .iter()
+            .find(|a| a["key"] == key)
+            .map(|a| {
+                let v = &a["value"];
+                v["stringValue"]
+                    .as_str()
+                    .or(v["intValue"].as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+    };
+    let of_trace = |trace: &str| -> Vec<serde_json::Value> {
+        spans()
+            .into_iter()
+            .filter(|s| s["traceId"] == trace)
+            .collect()
+    };
+    let upstream_traceparent = |path: &str| {
+        heads
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|h| h.starts_with(&format!("GET {path} ")))
+            .and_then(|h| head_value(h, "traceparent"))
+    };
+
+    // 1. A new trace: the upstream gets conduit's CLIENT span as its parent.
+    assert_eq!(
+        http(
+            http_port,
+            "app.test",
+            "/first?q=1",
+            &[("User-Agent", "e2e/1")]
+        )
+        .status,
+        200
+    );
+    let tp = upstream_traceparent("/first?q=1").expect("traceparent upstream");
+    let parts: Vec<&str> = tp.split('-').collect();
+    assert_eq!((parts[0], parts[3]), ("00", "01"), "{tp}");
+    let (trace, client_span) = (parts[1].to_string(), parts[2].to_string());
+    wait_until("the first trace", Duration::from_secs(10), || {
+        of_trace(&trace).len() == 2
+    });
+    let t = of_trace(&trace);
+    let server = t.iter().find(|s| s["kind"] == 2).unwrap();
+    let client = t.iter().find(|s| s["kind"] == 3).unwrap();
+    assert!(server.get("parentSpanId").is_none(), "{server}");
+    assert_eq!(server["name"], "GET app");
+    assert_eq!(client["spanId"], client_span.as_str());
+    assert_eq!(client["parentSpanId"], server["spanId"]);
+    for (k, v) in [
+        ("http.request.method", "GET"),
+        ("url.path", "/first"),
+        ("url.query", "q=1"),
+        ("url.scheme", "http"),
+        ("server.address", "app.test"),
+        ("http.response.status_code", "200"),
+        ("conduit.site", "app"),
+        ("user_agent.original", "e2e/1"),
+        ("client.address", "127.0.0.1"),
+        ("network.protocol.version", "1.1"),
+    ] {
+        assert_eq!(attr(server, k).as_deref(), Some(v), "{k}: {server}");
+    }
+    assert_eq!(attr(client, "server.address").as_deref(), Some("127.0.0.1"));
+    assert_eq!(attr(client, "server.port"), Some(up.to_string()));
+    assert_eq!(
+        attr(client, "http.response.status_code").as_deref(),
+        Some("200")
+    );
+    let n = |s: &serde_json::Value, k: &str| s[k].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(n(server, "startTimeUnixNano") <= n(client, "startTimeUnixNano"));
+    assert!(n(client, "startTimeUnixNano") < n(client, "endTimeUnixNano"));
+    assert!(server.get("status").is_none());
+
+    // 2. A sampled traceparent from the client: its trace, under its span.
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    assert_eq!(
+        http(
+            http_port,
+            "app.test",
+            "/joined",
+            &[("traceparent", incoming)]
+        )
+        .status,
+        200
+    );
+    let tp = upstream_traceparent("/joined").unwrap();
+    assert!(
+        tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+        "{tp}"
+    );
+    assert!(!tp.contains("00f067aa0ba902b7"), "{tp}");
+    wait_until("the joined trace", Duration::from_secs(10), || {
+        of_trace("4bf92f3577b34da6a3ce929d0e0e4736").len() == 2
+    });
+    let t = of_trace("4bf92f3577b34da6a3ce929d0e0e4736");
+    let server = t.iter().find(|s| s["kind"] == 2).unwrap();
+    assert_eq!(server["parentSpanId"], "00f067aa0ba902b7");
+
+    // 3. An unsampled one is followed: nothing recorded, the header passes on untouched.
+    let unsampled = "00-11111111111111111111111111111111-2222222222222222-00";
+    assert_eq!(
+        http(
+            http_port,
+            "app.test",
+            "/quiet",
+            &[("traceparent", unsampled)]
+        )
+        .status,
+        200
+    );
+    assert_eq!(upstream_traceparent("/quiet").as_deref(), Some(unsampled));
+
+    // 4. A dead backend: both spans are errors.
+    assert_eq!(http(http_port, "dead.test", "/", &[]).status, 502);
+    wait_until("the 502's spans", Duration::from_secs(10), || {
+        spans()
+            .iter()
+            .any(|s| attr(s, "conduit.site").as_deref() == Some("dead"))
+    });
+    let all = spans();
+    let server = all
+        .iter()
+        .find(|s| attr(s, "conduit.site").as_deref() == Some("dead"))
+        .unwrap();
+    assert_eq!(server["status"]["code"], 2);
+    assert_eq!(
+        attr(server, "http.response.status_code").as_deref(),
+        Some("502")
+    );
+    assert!(attr(server, "error.type").is_some());
+    let trace = server["traceId"].as_str().unwrap();
+    wait_until("the 502's client span", Duration::from_secs(10), || {
+        of_trace(trace).len() == 2
+    });
+    let client = of_trace(trace)
+        .into_iter()
+        .find(|s| s["kind"] == 3)
+        .unwrap();
+    assert_eq!(client["status"]["code"], 2);
+    assert_eq!(attr(&client, "server.port"), Some(dead.to_string()));
+
+    // Nothing of the unsampled trace, and every span is counted as sent.
+    thread::sleep(Duration::from_millis(2500));
+    let all = spans();
+    assert!(
+        all.iter()
+            .all(|s| s["traceId"] != "11111111111111111111111111111111")
+    );
+    let m = http(admin, "localhost", "/metrics", &[]).body;
+    assert_eq!(
+        metric(&m, "conduit_otel_spans_total", &["result=\"sent\""]),
+        Some(all.len() as f64)
+    );
+    let journal = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(!journal.contains("WARN conduit::otel"), "{journal}");
+}

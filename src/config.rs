@@ -48,6 +48,10 @@ pub struct Config {
     /// reload, a failed certificate order, a certificate close to expiry.
     #[serde(default)]
     pub notify: Option<NotifySection>,
+    /// Traces to an OpenTelemetry collector (OTLP/HTTP): a span per request and one for its
+    /// upstream request, with W3C trace context in and out.
+    #[serde(default)]
+    pub opentelemetry: Option<OpenTelemetrySection>,
     /// Named backend pools that sites refer to by name.
     #[serde(default, deserialize_with = "or_default")]
     pub upstreams: BTreeMap<String, PoolConfig>,
@@ -2060,6 +2064,42 @@ pub struct PoolConfig {
     /// names are resolved when the configuration loads.
     #[serde(default)]
     pub resolve_interval: Option<Dur>,
+}
+
+/// `opentelemetry:` where traces go and which requests are traced.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTelemetrySection {
+    /// The collector's OTLP/HTTP address (`http://collector:4318`); `/v1/traces` is added
+    /// when it has no path of its own.
+    pub endpoint: String,
+    #[serde(default = "otel_service_name")]
+    pub service_name: String,
+    /// The share of requests traced when the client sent no sampling decision of its own
+    /// (a `traceparent`, whose decision is followed). 0 to 1.
+    #[serde(default = "otel_sample")]
+    pub sample: f64,
+    /// Send the upstream a `traceparent` naming conduit's span, so the application's spans
+    /// join the trace.
+    #[serde(default = "yes")]
+    pub propagate: bool,
+    /// Request headers for the collector (an API key, for one).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Further resource attributes (`deployment.environment: production`).
+    #[serde(default)]
+    pub resource: BTreeMap<String, String>,
+    /// CA certificate (PEM) for an `https://` collector, instead of the system store.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+}
+
+fn otel_service_name() -> String {
+    "conduit".into()
+}
+
+fn otel_sample() -> f64 {
+    1.0
 }
 
 /// `notify:` where messages about events go.

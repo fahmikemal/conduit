@@ -427,6 +427,8 @@ pub struct Runtime {
     pub crowdsec: Option<Arc<crowdsec::Plan>>,
     /// The `notify:` section; events go nowhere without it.
     pub notify: Option<Arc<crate::notify::Plan>>,
+    /// The `opentelemetry:` section; requests are not traced without it.
+    pub otel: Option<Arc<crate::otel::Plan>>,
     /// Whether any site asks for client certificates; without, handshakes skip the lookup.
     pub mtls: bool,
     pub cache: CacheSection,
@@ -718,6 +720,11 @@ pub fn build(
         .as_ref()
         .map(|c| crate::notify::Plan::build(c, &mut watched).map(Arc::new))
         .transpose()?;
+    let otel = cfg
+        .opentelemetry
+        .as_ref()
+        .map(|c| crate::otel::Plan::build(c).map(Arc::new))
+        .transpose()?;
     let mut exact = HashMap::with_hasher(foldhash::fast::RandomState::default());
     let mut wildcard = Vec::new();
     let mut sites = Vec::new();
@@ -925,6 +932,7 @@ pub fn build(
             acme: acme.map(Arc::new),
             crowdsec,
             notify,
+            otel,
             mtls: !trusts.is_empty(),
             cache: cfg.cache,
             upstream_idle_timeout: cfg.defaults.upstream_idle_timeout.0,

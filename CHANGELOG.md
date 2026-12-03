@@ -30,6 +30,10 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
   cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
   can be buffered too. `conduit_request_bodies_buffered_total{where}`.
+- `opentelemetry:` traces over OTLP/HTTP (JSON): a SERVER span per request and a CLIENT span
+  for its upstream request, with OpenTelemetry's HTTP attributes; W3C `traceparent` followed
+  from clients and sent upstream; ratio sampling for the rest. No SDK in the binary; tested
+  against the OpenTelemetry Collector. `conduit_otel_spans_total{result}`.
 - `listen.h2_websocket` (off by default): WebSocket over HTTP/2 (RFC 8441). Browsers open
   WebSockets as streams of their HTTP/2 connection instead of new HTTP/1.1 connections;
   conduit passes each to the upstream as an ordinary HTTP/1.1 upgrade. Tested with Chromium.

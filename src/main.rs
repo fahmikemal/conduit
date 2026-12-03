@@ -392,6 +392,10 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         crowdsec::Service::new(shared.clone()),
     ));
     server.add_service(background_service(
+        "opentelemetry",
+        conduit::otel::Service::new(shared.clone()),
+    ));
+    server.add_service(background_service(
         "notify",
         conduit::notify::Service::new(shared.clone()),
     ));

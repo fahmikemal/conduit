@@ -22,7 +22,8 @@ Contents:
 1. [The configuration file](#1-the-configuration-file)
 2. [How a request is handled](#2-how-a-request-is-handled)
 3. [Global sections](#3-global-sections): `server`, `listen`, `admin`, `defaults`,
-   `access_log`, `real_ip`, `tls`, `default_site`, `crowdsec`, `cache`, `resolver`, `notify`
+   `access_log`, `real_ip`, `tls`, `default_site`, `crowdsec`, `cache`, `resolver`, `notify`,
+   `opentelemetry`
 4. [Upstream pools](#4-upstream-pools)
 5. [Sites](#5-sites)
 6. [Match conditions](#6-match-conditions)
@@ -733,6 +734,52 @@ A burst is one title, `gateway: 3 events`, and one line per event. `conduit noti
 <config>` sends a test message to every target, tried once, prints a line for each and fails
 if one did not take it. `conduit_notify_messages_total{result}` counts `sent`, `failed` and
 `dropped` (more than 256 events waiting).
+
+### `opentelemetry`
+
+Traces to an [OpenTelemetry](https://opentelemetry.io) collector (or any backend that takes
+OTLP/HTTP: Jaeger, Tempo, Honeycomb, Grafana Cloud...). Nothing is traced without this
+section.
+
+```yaml
+opentelemetry:
+  endpoint: http://otel-collector:4318   # /v1/traces is added
+  sample: 0.1                            # 10% of the requests that bring no decision
+  resource: { deployment.environment: production }
+  headers: { x-honeycomb-team: "..." }   # an API key, if the backend wants one
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `endpoint` | required | The collector's OTLP/HTTP address. `/v1/traces` is added when the URL has no path of its own (as `OTEL_EXPORTER_OTLP_ENDPOINT`); a URL with a path is used as written. |
+| `sample` | `1` | The share (0 to 1) of requests traced when the client sent no `traceparent`. |
+| `propagate` | `true` | Send the upstream a `traceparent` naming conduit's span, so the application's own spans join the trace. |
+| `service_name` | `conduit` | `service.name` of the spans. |
+| `resource` | | Further resource attributes, `{ key: value }`. `service.version` and `host.name` are always set. |
+| `headers` | | Request headers for the collector. An `Authorization` value is kept out of the console and API like other secrets. |
+| `ca_file` | system store | CA certificate (PEM) for an `https://` collector. |
+
+Every traced request gives a SERVER span, named after the method and the site (`GET shop`),
+and, when it went upstream, a CLIENT span for the upstream request under it, from the moment a
+backend was chosen to the end of the response. Their attributes follow OpenTelemetry's HTTP
+conventions: `http.request.method`, `url.scheme`, `url.path`, `url.query`, `server.address`,
+`network.protocol.version`, `client.address` (the real client, after `real_ip`),
+`user_agent.original`, `http.response.status_code`, the body sizes, `error.type`; the
+CLIENT span has the backend as `server.address` and `server.port`, and
+`http.request.resend_count` after a retry. conduit adds `conduit.site`,
+`conduit.request_id` (the `X-Request-Id`, also in the access log), `conduit.blocked_by` and
+`conduit.cache`. The SERVER span is an error for a 5xx; the CLIENT span for a 4xx, a 5xx, or
+no answer.
+
+W3C Trace Context: a request with a `traceparent` joins that trace under the client's span,
+and its sampling flag decides (an unsampled request is not recorded, and its `traceparent`
+reaches the upstream untouched); `sample` applies only to requests without one.
+`tracestate` passes through as it came.
+
+Spans are sent in batches (every 2 seconds, or 512 at a time) as OTLP JSON, without an
+OpenTelemetry SDK in the binary. A collector that is down costs a warning a minute at most;
+`conduit_otel_spans_total{result}` counts `sent`, `failed` and `dropped` (more than 8,192
+waiting). A request that is not sampled costs one random number.
 
 ## 4. Upstream pools
 

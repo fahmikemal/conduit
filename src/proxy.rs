@@ -133,6 +133,8 @@ pub struct Ctx {
     /// A long-lived response (WebSocket, other upgrades, Server-Sent Events): counted in
     /// `conduit_streams_open` instead of the in-flight requests, timed apart from them.
     stream: Option<metrics::Stream>,
+    /// The request's trace, when `opentelemetry:` samples it.
+    trace: Option<crate::otel::Trace>,
 }
 
 /// The access log line of an upgraded connection, for when its task is dropped before
@@ -179,6 +181,7 @@ impl Ctx {
             upgrade_log: None,
             closed: false,
             stream: None,
+            trace: None,
         }
     }
 }
@@ -1219,6 +1222,9 @@ impl ProxyHttp for Conduit {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
         let rt = self.shared.runtime.load_full();
+        if let Some(plan) = &rt.otel {
+            ctx.trace = crate::otel::Trace::start(plan, session.req_header(), ctx.start.elapsed());
+        }
         // Pingora keeps an idle HTTP/1.1 client connection open forever, or as long as the
         // client's own Keep-Alive header asks.
         if session.get_keepalive().is_some() {
@@ -1510,6 +1516,16 @@ impl ProxyHttp for Conduit {
         }
         if h2_websocket(session.req_header()) {
             h1_websocket_handshake(up)?;
+        }
+        if let Some(trace) = &ctx.trace
+            && ctx
+                .rt
+                .as_ref()
+                .and_then(|rt| rt.otel.as_ref())
+                .is_some_and(|p| p.propagate)
+        {
+            // The upstream's spans hang under conduit's CLIENT span; `tracestate` passes on.
+            up.insert_header("traceparent", trace.traceparent())?;
         }
         if session.is_upgrade_req()
             && ctx
@@ -1956,6 +1972,39 @@ impl ProxyHttp for Conduit {
             }
             (None, Some(rt)) => record(&rt.default_metrics),
             (None, None) => record(&self.shared.runtime.load().default_metrics),
+        }
+
+        if let Some(trace) = ctx.trace.take() {
+            let req = session.req_header();
+            crate::otel::finish(
+                trace,
+                &crate::otel::Done {
+                    method: req.method.as_str(),
+                    scheme: if ctx.https { "https" } else { "http" },
+                    host: &ctx.host,
+                    uri: &String::from_utf8_lossy(request_uri(req)),
+                    proto: proto(req),
+                    status,
+                    client: ctx.client.or_else(|| {
+                        session
+                            .client_addr()
+                            .and_then(|a| a.as_inet())
+                            .map(|a| a.ip())
+                    }),
+                    user_agent: &header_str(req, header::USER_AGENT),
+                    site: ctx.site.as_ref().map(|s| &*s.id),
+                    request_id: &ctx.request_id,
+                    bytes_sent: body_bytes,
+                    bytes_received: ctx.request_body,
+                    error: e.map(|e| e.etype().as_str()),
+                    blocked_by: ctx.blocked_by,
+                    cache: ctx.cache_result,
+                    upstream: ctx.lease.as_ref().map(|l| &*l.target().label),
+                    upstream_start: ctx.upstream_start,
+                    upstream_status: ctx.upstream_status,
+                    retries: ctx.attempts.saturating_sub(1),
+                },
+            );
         }
 
         let log = &self.shared.access_log;
