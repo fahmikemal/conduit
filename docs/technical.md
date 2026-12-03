@@ -388,6 +388,10 @@ bouncer
   keeps being served. File stamps are taken before reading, so a key that arrives later triggers
   the next reload.
 - `conduit check` validates a config. Unknown keys are refused, so typos fail in `check`.
+- `streams:` forwards TCP and UDP ports to backends (NPM's streams, nginx's `stream`): TCP on
+  Pingora listening services (graceful upgrades hand them over), UDP with a session per
+  client and `SO_REUSEPORT`; failover across upstreams, `allow`, idle timeouts, PROXY v1 to
+  the backend (`src/streams.rs`).
 - `opentelemetry:` sends traces over OTLP/HTTP (JSON, batched): a SERVER span per request and a
   CLIENT span for its upstream request, W3C `traceparent` in (sampling decision followed) and
   out (`src/otel.rs`, no SDK). Checked against OpenTelemetry Collector 0.166.
@@ -556,7 +560,7 @@ mutation checks and, where it applies, interop and gateway evidence.
 | 24-hour soaks of 12–16 November | [management](audit/SOAK_MANAGEMENT_20261112.md), [`3f487e4`](audit/SOAK_RELEASE_20261113.md), [`a0e31c4`](audit/SOAK_RELEASE_20261115.md) |
 | Seven-minute local soaks of the production releases (23 and 27 November) | [SOAK_LOCAL_20261127.md](audit/SOAK_LOCAL_20261127.md) |
 
-On 3 December the source passed 259 unit tests (2 measurements ignored), 51 end-to-end
+On 3 December the source passed 261 unit tests (2 measurements ignored), 52 end-to-end
 tests (ACME, CrowdSec, slowloris and the H2 soak ignored, run explicitly) and 32 management
 integration tests, and the fork's `pingora-proxy` its 68 unit tests; clippy `-D warnings` and rustfmt clean. The four ACME runs against Pebble
 pass: HTTP-01 with renewal under load, and DNS-01 through a Cloudflare-shaped API, through

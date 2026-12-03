@@ -9778,3 +9778,258 @@ sites:
     let journal = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
     assert!(!journal.contains("WARN conduit::otel"), "{journal}");
 }
+
+/// A TCP server that answers every connection with `prefix` and then echoes; it records
+/// the first line it gets when `first_line` (a PROXY protocol header).
+fn tcp_echo(prefix: &'static str, first: Arc<Mutex<Vec<String>>>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let first = first.clone();
+            thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.write_all(prefix.as_bytes());
+                let mut buf = [0u8; 16384];
+                let mut seen_first = false;
+                while let Ok(n @ 1..) = stream.read(&mut buf) {
+                    let mut data = &buf[..n];
+                    if !seen_first {
+                        seen_first = true;
+                        if data.starts_with(b"PROXY ") {
+                            let end = data.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
+                            first
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&data[..end]).into_owned());
+                            data = &data[end..];
+                        }
+                    }
+                    if stream.write_all(data).is_err() {
+                        return;
+                    }
+                }
+                // The client finished writing: so does the echo.
+            });
+        }
+    });
+    port
+}
+
+fn udp_echo(prefix: &'static [u8]) -> u16 {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let mut reply = prefix.to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = sock.send_to(&reply, from);
+        }
+    });
+    port
+}
+
+#[test]
+fn streams() {
+    let dir = test_dir("streams");
+    let firsts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let echo_a = tcp_echo("A:", firsts.clone());
+    let echo_b = tcp_echo("B:", firsts.clone());
+    let udp_a = udp_echo(b"UA:");
+    let dead = free_port();
+    let (http_port, admin) = (free_port(), free_port());
+    let (tcp_port, both_port, failover_port, denied_port, pp_port, idle_port) = (
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+    );
+    let cfg_path = dir.join("conduit.yaml");
+    let config = |tcp_upstream: u16| {
+        format!(
+            r#"
+server:
+  threads: 2
+  shutdown_grace: 1s
+  pid_file: {d}/conduit.pid
+  upgrade_sock: {d}/upgrade.sock
+listen:
+  http: ["127.0.0.1:{http_port}"]
+admin:
+  listen: "127.0.0.1:{admin}"
+streams:
+  - id: plain
+    listen: ["127.0.0.1:{tcp_port}"]
+    upstream: 127.0.0.1:{tcp_upstream}
+  - id: both
+    listen: ["127.0.0.1:{both_port}"]
+    upstream: 127.0.0.1:{udp_a}
+    protocol: udp
+  - id: failover
+    listen: ["127.0.0.1:{failover_port}"]
+    upstream: ["127.0.0.1:{dead}", "127.0.0.1:{echo_b}"]
+    connect_timeout: 2s
+  - id: denied
+    listen: ["127.0.0.1:{denied_port}"]
+    upstream: 127.0.0.1:{echo_a}
+    allow: [10.0.0.0/8]
+  - id: proxied
+    listen: ["127.0.0.1:{pp_port}"]
+    upstream: 127.0.0.1:{echo_a}
+    proxy_protocol: true
+  - id: idle
+    listen: ["127.0.0.1:{idle_port}"]
+    upstream: 127.0.0.1:{echo_a}
+    idle_timeout: 1s
+sites: []
+"#,
+            d = dir.display()
+        )
+    };
+    std::fs::write(&cfg_path, config(echo_a)).unwrap();
+    let proxy = Proxy {
+        child: spawn(&cfg_path, &[], "conduit.log"),
+        dir: dir.clone(),
+    };
+    wait_for_port(tcp_port);
+    let open = |port: u16| {
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    };
+    let read_n = |s: &mut TcpStream, n: usize| {
+        let mut got = vec![0u8; n];
+        s.read_exact(&mut got).unwrap();
+        got
+    };
+
+    // TCP both ways, 1 MB, and a half-close that the backend sees and answers.
+    let mut s = open(tcp_port);
+    assert_eq!(read_n(&mut s, 2), b"A:");
+    let big: Vec<u8> = (0..1_000_000u32).map(|i| (i % 253) as u8).collect();
+    let writer = {
+        let mut w = s.try_clone().unwrap();
+        let big = big.clone();
+        thread::spawn(move || {
+            w.write_all(&big).unwrap();
+            w.shutdown(std::net::Shutdown::Write).unwrap();
+        })
+    };
+    let mut back = Vec::new();
+    s.read_to_end(&mut back).unwrap();
+    writer.join().unwrap();
+    assert_eq!(back.len(), big.len());
+    assert!(back == big);
+
+    // UDP: each client its own session, replies to the right one.
+    let c1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for c in [&c1, &c2] {
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+    let ask = |c: &std::net::UdpSocket, msg: &[u8]| {
+        let mut buf = [0u8; 2048];
+        // The listener may not be bound yet right after start.
+        for _ in 0..20 {
+            c.send_to(msg, ("127.0.0.1", both_port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            if let Ok(n) = c.recv(&mut buf) {
+                return buf[..n].to_vec();
+            }
+        }
+        panic!("no UDP reply");
+    };
+    assert_eq!(ask(&c1, b"one"), b"UA:one");
+    assert_eq!(ask(&c2, b"two"), b"UA:two");
+    assert_eq!(ask(&c1, b"three"), b"UA:three");
+
+    // A dead first upstream: the next one answers.
+    let mut s = open(failover_port);
+    assert_eq!(read_n(&mut s, 2), b"B:");
+    s.write_all(b"ping").unwrap();
+    assert_eq!(read_n(&mut s, 4), b"ping");
+
+    // Outside allow: closed at once, the backend never connected to.
+    let mut s = open(denied_port);
+    let mut buf = [0u8; 8];
+    assert_eq!(s.read(&mut buf).unwrap_or(0), 0);
+
+    // PROXY protocol v1 to the backend, then the client's bytes.
+    let mut s = open(pp_port);
+    assert_eq!(read_n(&mut s, 2), b"A:");
+    s.write_all(b"after the header").unwrap();
+    assert_eq!(read_n(&mut s, 16), b"after the header");
+    let local = s.local_addr().unwrap();
+    assert_eq!(
+        firsts.lock().unwrap().last().unwrap(),
+        &format!(
+            "PROXY TCP4 127.0.0.1 127.0.0.1 {} {pp_port}\r\n",
+            local.port()
+        )
+    );
+
+    // Idle for longer than idle_timeout: closed.
+    let mut s = open(idle_port);
+    assert_eq!(read_n(&mut s, 2), b"A:");
+    let t = Instant::now();
+    assert_eq!(s.read(&mut buf).unwrap_or(0), 0);
+    let waited = t.elapsed();
+    assert!(
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
+
+    // A reload moves new connections to another upstream; the listeners stay.
+    std::fs::write(&cfg_path, config(echo_b)).unwrap();
+    signal(proxy.child.id(), "-HUP");
+    wait_until("the new upstream", Duration::from_secs(10), || {
+        let mut s = open(tcp_port);
+        read_n(&mut s, 2) == b"B:"
+    });
+
+    let m = http(admin, "localhost", "/metrics", &[]).body;
+    let l4 = |labels: &[&str]| metric(&m, "conduit_l4_connections_total", labels).unwrap_or(0.0);
+    assert!(l4(&["stream=\"plain\"", "result=\"ok\""]) >= 2.0);
+    assert_eq!(
+        l4(&["stream=\"both\"", "protocol=\"udp\"", "result=\"ok\""]),
+        2.0
+    );
+    assert_eq!(l4(&["stream=\"denied\"", "result=\"refused\""]), 1.0);
+    assert!(
+        metric(
+            &m,
+            "conduit_l4_bytes_total",
+            &["stream=\"plain\"", "direction=\"in\""]
+        )
+        .unwrap()
+            >= 1_000_000.0
+    );
+    let journal = std::fs::read_to_string(dir.join("conduit.log")).unwrap();
+    assert!(!journal.contains("ERROR"), "{journal}");
+
+    // A graceful upgrade hands the TCP listeners over; the UDP ones are bound again
+    // (SO_REUSEPORT) by the new process. Both keep answering once the old one is gone.
+    let mut old = proxy;
+    let new = Proxy {
+        child: spawn(&cfg_path, &["--upgrade"], "new.log"),
+        dir: dir.clone(),
+    };
+    let sock = dir.join("upgrade.sock");
+    wait_until("the upgrade socket", Duration::from_secs(5), || {
+        sock.exists()
+    });
+    signal(old.child.id(), "-QUIT");
+    let status = wait_exit(&mut old.child, Duration::from_secs(20));
+    assert!(status.success(), "old process exited with {status}");
+    let mut s = open(tcp_port);
+    assert_eq!(read_n(&mut s, 2), b"B:");
+    s.write_all(b"new process").unwrap();
+    assert_eq!(read_n(&mut s, 11), b"new process");
+    let c3 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(ask(&c3, b"after"), b"UA:after");
+    drop(new);
+}

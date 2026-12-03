@@ -429,6 +429,8 @@ pub struct Runtime {
     pub notify: Option<Arc<crate::notify::Plan>>,
     /// The `opentelemetry:` section; requests are not traced without it.
     pub otel: Option<Arc<crate::otel::Plan>>,
+    /// `streams:` by id: the listeners look theirs up for every connection.
+    pub streams: HashMap<String, Arc<crate::streams::Plan>>,
     /// Whether any site asks for client certificates; without, handshakes skip the lookup.
     pub mtls: bool,
     pub cache: CacheSection,
@@ -461,7 +463,7 @@ pub struct Built {
     pub tls_swaps: Vec<TlsSwap>,
 }
 
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
@@ -720,6 +722,7 @@ pub fn build(
         .as_ref()
         .map(|c| crate::notify::Plan::build(c, &mut watched).map(Arc::new))
         .transpose()?;
+    let streams = crate::streams::build_all(&cfg.streams)?;
     let otel = cfg
         .opentelemetry
         .as_ref()
@@ -933,6 +936,7 @@ pub fn build(
             crowdsec,
             notify,
             otel,
+            streams,
             mtls: !trusts.is_empty(),
             cache: cfg.cache,
             upstream_idle_timeout: cfg.defaults.upstream_idle_timeout.0,

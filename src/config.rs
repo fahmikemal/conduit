@@ -57,6 +57,10 @@ pub struct Config {
     pub upstreams: BTreeMap<String, PoolConfig>,
     #[serde(default, deserialize_with = "or_default")]
     pub sites: Vec<SiteConfig>,
+    /// TCP and UDP ports forwarded as they are to a backend (Nginx Proxy Manager's streams,
+    /// nginx's `stream` module).
+    #[serde(default, deserialize_with = "or_default")]
+    pub streams: Vec<StreamConfig>,
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
@@ -2100,6 +2104,71 @@ fn otel_service_name() -> String {
 
 fn otel_sample() -> f64 {
     1.0
+}
+
+/// One `streams:` entry: connections (TCP) or datagrams (UDP) on `listen` go to `upstream`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StreamConfig {
+    pub id: String,
+    /// `ip:port` addresses, as the HTTP listeners.
+    pub listen: Vec<String>,
+    /// `host:port`, or several: tried in turn from a rotating start, the next on a failed
+    /// connection (TCP).
+    #[serde(deserialize_with = "one_or_many")]
+    pub upstream: Vec<String>,
+    #[serde(default)]
+    pub protocol: StreamProtocol,
+    /// Only these clients (addresses or CIDR ranges); every client when empty.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Without a byte either way for this long, a TCP connection or a UDP session ends.
+    /// Default 10 minutes for TCP (nginx's `proxy_timeout`), 30 seconds for UDP.
+    #[serde(default)]
+    pub idle_timeout: Option<Dur>,
+    #[serde(default = "stream_connect_timeout")]
+    pub connect_timeout: Dur,
+    /// TCP: send the backend a PROXY protocol v1 line first, with the client's address
+    /// (nginx's `proxy_protocol on` in `stream`).
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn stream_connect_timeout() -> Dur {
+    Dur(Duration::from_secs(10))
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamProtocol {
+    #[default]
+    Tcp,
+    Udp,
+    Both,
+}
+
+impl StreamProtocol {
+    pub fn tcp(self) -> bool {
+        matches!(self, StreamProtocol::Tcp | StreamProtocol::Both)
+    }
+    pub fn udp(self) -> bool {
+        matches!(self, StreamProtocol::Udp | StreamProtocol::Both)
+    }
+}
+
+fn one_or_many<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Raw::deserialize(d)? {
+        Raw::One(s) => vec![s],
+        Raw::Many(v) => v,
+    })
 }
 
 /// `notify:` where messages about events go.

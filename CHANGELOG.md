@@ -30,6 +30,10 @@ and the validation records in [docs/audit/](docs/audit/README.md).
   than the memory size goes to a file without a name (`O_TMPFILE`) and is sent from the page
   cache, as nginx's `client_body_buffer_size` and `client_body_temp_path`, so large uploads
   can be buffered too. `conduit_request_bodies_buffered_total{where}`.
+- `streams:` TCP and UDP ports forwarded to a backend, as Nginx Proxy Manager's streams:
+  upstream lists with failover, `allow`, idle timeouts, PROXY protocol v1 to the backend,
+  per-client UDP sessions. TCP listeners are handed over on graceful upgrades; upstreams and
+  the rest follow reloads. `conduit_l4_*` metrics.
 - `opentelemetry:` traces over OTLP/HTTP (JSON): a SERVER span per request and a CLIENT span
   for its upstream request, with OpenTelemetry's HTTP attributes; W3C `traceparent` followed
   from clients and sent upstream; ratio sampling for the rest. No SDK in the binary; tested

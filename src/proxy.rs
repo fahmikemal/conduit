@@ -56,6 +56,8 @@ pub struct Shared {
     pub admin: AdminSection,
     pub server: ServerSection,
     pub access_log_settings: AccessLogSection,
+    /// The stream listeners opened at start (ids, protocols, addresses).
+    pub stream_listeners: Vec<(String, crate::config::StreamProtocol, Vec<String>)>,
     pub started: SystemTime,
     pub last_reload: Mutex<ReloadStatus>,
     /// Set by the ACME service after storing a certificate; the reloader picks it up.

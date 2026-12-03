@@ -40,6 +40,7 @@ pub mod route;
 pub mod rules;
 pub mod runtime;
 pub mod spool;
+pub mod streams;
 #[cfg(feature = "management")]
 pub mod summary;
 pub mod timefmt;

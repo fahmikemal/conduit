@@ -204,6 +204,16 @@ cache:
 #       format: slack
 #       events: [backend_down, reload_failed, certificate_order_failed, certificate_expiring]
 
+# TCP and UDP ports forwarded as they are (NPM's streams, nginx's stream module).
+# streams:
+#   - id: ssh
+#     listen: ["0.0.0.0:2222"]
+#     upstream: 10.0.0.5:22           # or a list, tried in turn
+#     protocol: tcp                   # tcp, udp or both
+#     allow: [10.0.0.0/8]             # everyone when empty
+#     # idle_timeout: 10m             # 30s for UDP
+#     # proxy_protocol: true          # PROXY v1 line to the backend (TCP)
+
 # Traces to an OpenTelemetry collector (OTLP/HTTP): a span per request and one for its upstream
 # request; a client's traceparent is followed, and the upstream gets one.
 # opentelemetry:

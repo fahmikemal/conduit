@@ -261,6 +261,7 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         admin: cfg.admin.clone(),
         server: cfg.server.clone(),
         access_log_settings: cfg.access_log.clone(),
+        stream_listeners: conduit::streams::listeners(&cfg.streams),
         started: SystemTime::now(),
         last_reload: Mutex::new(ReloadStatus {
             at: SystemTime::now(),
@@ -391,6 +392,35 @@ fn run(path: &Path, daemon: bool, upgrade: bool) -> Result<(), String> {
         "crowdsec",
         crowdsec::Service::new(shared.clone()),
     ));
+    for s in cfg.streams.iter().filter(|s| s.enabled) {
+        if s.protocol.tcp() {
+            let mut svc = pingora::services::listening::Service::new(
+                format!("stream {}", s.id),
+                conduit::streams::TcpApp::new(shared.clone(), s.id.clone()),
+            );
+            for addr in &s.listen {
+                svc.add_tcp_with_settings(addr, socket_options(addr, keepalive));
+            }
+            server.add_service(svc).add_dependency(&bootstrap);
+        }
+        if s.protocol.udp() {
+            server.add_service(background_service(
+                &format!("stream {} udp", s.id),
+                conduit::streams::UdpService::new(shared.clone(), s.id.clone(), s.listen.clone()),
+            ));
+        }
+        info!(
+            "stream {}: {} on {} to {}",
+            s.id,
+            match s.protocol {
+                conduit::config::StreamProtocol::Tcp => "tcp",
+                conduit::config::StreamProtocol::Udp => "udp",
+                conduit::config::StreamProtocol::Both => "tcp and udp",
+            },
+            s.listen.join(", "),
+            s.upstream.join(", ")
+        );
+    }
     server.add_service(background_service(
         "opentelemetry",
         conduit::otel::Service::new(shared.clone()),

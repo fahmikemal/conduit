@@ -23,7 +23,7 @@ Contents:
 2. [How a request is handled](#2-how-a-request-is-handled)
 3. [Global sections](#3-global-sections): `server`, `listen`, `admin`, `defaults`,
    `access_log`, `real_ip`, `tls`, `default_site`, `crowdsec`, `cache`, `resolver`, `notify`,
-   `opentelemetry`
+   `opentelemetry`, `streams`
 4. [Upstream pools](#4-upstream-pools)
 5. [Sites](#5-sites)
 6. [Match conditions](#6-match-conditions)
@@ -780,6 +780,56 @@ Spans are sent in batches (every 2 seconds, or 512 at a time) as OTLP JSON, with
 OpenTelemetry SDK in the binary. A collector that is down costs a warning a minute at most;
 `conduit_otel_spans_total{result}` counts `sent`, `failed` and `dropped` (more than 8,192
 waiting). A request that is not sampled costs one random number.
+
+### `streams`
+
+TCP and UDP ports forwarded as they are, as Nginx Proxy Manager's streams and nginx's
+`stream` module: no HTTP and no TLS on conduit's side, the bytes pass both ways untouched.
+
+```yaml
+streams:
+  - id: ssh
+    listen: ["0.0.0.0:2222"]
+    upstream: 10.0.0.5:22
+    allow: [10.0.0.0/8]        # only these clients
+  - id: dns
+    listen: ["0.0.0.0:53", "[::]:53"]
+    upstream: [10.0.0.53:53, 10.0.0.54:53]
+    protocol: both             # tcp (default), udp or both
+  - id: mail
+    listen: ["0.0.0.0:25"]
+    upstream: mail.internal:25
+    proxy_protocol: true       # the backend learns the client's address
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `id` | required | Letters, digits, `.`, `-`, `_`; in metrics and logs. |
+| `listen` | required | `ip:port` addresses. Not the HTTP listeners' ports (for the same protocol). |
+| `upstream` | required | `host:port`, or a list: each connection starts at the next one in turn and, for TCP, moves on when one does not connect within `connect_timeout`. A UDP session uses the first address its name resolves to. |
+| `protocol` | `tcp` | `tcp`, `udp` or `both`. |
+| `allow` | everyone | Addresses or CIDR ranges; any other client's TCP connection is closed at once, its datagrams dropped. |
+| `idle_timeout` | `10m` (TCP), `30s` (UDP) | A TCP connection with no byte either way for this long is closed (nginx's `proxy_timeout`); a UDP session without a datagram either way ends. |
+| `connect_timeout` | `10s` | Per upstream, for TCP. |
+| `proxy_protocol` | `false` | TCP: a PROXY protocol v1 line with the client's address goes to the backend first (nginx's `proxy_protocol on` in `stream`). |
+| `enabled` | `true` | |
+
+TCP: one side ending its writing (a half-close) is passed on, and the other direction goes
+on until it ends too. The listeners belong to Pingora, as the HTTP ones, so a graceful upgrade
+hands them to the new process; connections still open when the old process exits are closed.
+
+UDP: each client address gets a session with a socket of its own to the backend, whose
+replies go back to the client from the address it wrote to; up to 8,192 sessions per stream
+(datagrams from more clients are dropped). The UDP sockets are bound with `SO_REUSEPORT`, so
+during a graceful upgrade both processes receive for a moment.
+
+The listeners (`id`, `protocol`, `listen`) are opened at start: changing them needs a restart
+or a graceful upgrade, as `listen:`. Everything else (upstreams, `allow`, timeouts,
+`proxy_protocol`, `enabled: false` to refuse new connections) follows a reload. Metrics:
+`conduit_l4_connections_total{stream,protocol,result}` (`ok`, `refused`, `failed`),
+`conduit_l4_bytes_total{stream,protocol,direction}` and `conduit_l4_open{stream,protocol}`.
+Connections are not in the access log; TLS on a stream port is not ended (pass it through to a
+backend that speaks it).
 
 ## 4. Upstream pools
 
@@ -2563,6 +2613,7 @@ Metrics:
 - **No equivalent** for: variables and `map`, `if`, `error_page` and
   `proxy_intercept_errors` (conduit's error pages are fixed, except the
   [block page](#block-page), which takes a `template`), `satisfy any`
-  (plugins all have to pass), per-location certificates, streams (TCP and UDP proxying), and
-  Lua or njs scripting. Cleartext HTTP/2 to clients (`listen 80 http2`) is
+  (plugins all have to pass), per-location certificates, and Lua or njs scripting. Streams
+  (`stream { server { listen ...; proxy_pass ...; } }`) are [`streams:`](#streams), without
+  TLS termination. Cleartext HTTP/2 to clients (`listen 80 http2`) is
   [`listen.h2c`](#listen), with prior knowledge only.

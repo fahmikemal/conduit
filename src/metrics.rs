@@ -136,6 +136,22 @@ lazy!(BODIES_BUFFERED: IntCounterVec = register_int_counter_vec!(
      they were held: memory, or file (past request_body_memory)",
     &["where"]
 ));
+lazy!(L4_CONNECTIONS: IntCounterVec = register_int_counter_vec!(
+    "conduit_l4_connections_total",
+    "TCP connections and UDP sessions of streams: ok, refused (allow, or a stream turned \
+     off), failed (no upstream answered)",
+    &["stream", "protocol", "result"]
+));
+lazy!(L4_BYTES: IntCounterVec = register_int_counter_vec!(
+    "conduit_l4_bytes_total",
+    "Bytes through streams: in (from clients), out (to clients)",
+    &["stream", "protocol", "direction"]
+));
+lazy!(L4_OPEN: IntGaugeVec = register_int_gauge_vec!(
+    "conduit_l4_open",
+    "Open TCP connections and UDP sessions of streams",
+    &["stream", "protocol"]
+));
 lazy!(OTEL_SPANS: IntCounterVec = register_int_counter_vec!(
     "conduit_otel_spans_total",
     "OpenTelemetry spans: sent to the collector, failed (the batch was refused or not \

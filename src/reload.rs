@@ -148,6 +148,9 @@ pub fn pending_restart(cfg: &Config, shared: &Shared, current: &Runtime) -> Vec<
     if cfg.cache.lock_timeout != current.cache.lock_timeout {
         out.push("cache.lock_timeout".to_string());
     }
+    if crate::streams::listeners(&cfg.streams) != shared.stream_listeners {
+        out.push("streams (ids, protocols, listen)".to_string());
+    }
     out
 }
 
@@ -283,8 +286,8 @@ impl Gate<'_> {
             let s = &core.shared;
             if !pending_restart(&cfg, s, &current).is_empty() {
                 warn!(
-                    "server, listen, admin, access_log or cache.lock_timeout changed; that \
-                     part applies after a restart or graceful upgrade"
+                    "server, listen, admin, access_log, cache.lock_timeout or a stream's \
+                     listeners changed; that part applies after a restart or graceful upgrade"
                 );
             }
             let mut built = runtime::build(&cfg, Some(path.clone()), Some(&current))?;

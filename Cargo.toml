@@ -74,6 +74,8 @@ bcrypt = "0.19"
 # Last-Modified / If-Modified-Since dates for the file server.
 httpdate = "1"
 base64 = "0.22"
+# UDP streams bind with SO_REUSEPORT. Already in the tree through tokio and pingora.
+socket2 = "0.6"
 # Management storage (feature `management`): SQLite compiled in, no system library.
 rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 # Line diffs of configuration revisions in the management API.
