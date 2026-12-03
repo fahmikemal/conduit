@@ -200,10 +200,23 @@ without dropping a connection, and TLS sessions resume across it. If the new pro
 start, the package is still installed, a warning says so and the old process keeps serving.
 Removing the package stops conduit; `/etc/conduit`, `/var/lib/conduit` (certificates, keys,
 management database) and `/var/log/conduit` are kept, purge included.
-`scripts/deb-check.sh` runs all of that under systemd in an Ubuntu 22.04 container. A host
-installed by hand from `deploy/` moves to the package by installing it, then removing
-`/etc/systemd/system/conduit.service` and `/usr/local/bin/conduit` and running
-`systemctl daemon-reload && systemctl reload conduit`.
+`scripts/deb-check.sh` runs all of that under systemd in an Ubuntu 22.04 container.
+
+A host installed by hand from `deploy/` (binary in `/usr/local/bin`, unit in
+`/etc/systemd/system`) moves to the package with one graceful handover and no downtime:
+
+```sh
+cp /etc/systemd/system/conduit.service /root/conduit.service.pre-deb
+rm /etc/systemd/system/conduit.service      # it would override the packaged unit
+dpkg -i conduit_<version>_amd64.deb         # reloads: /usr/bin/conduit takes the listeners over
+ln -sf /usr/bin/conduit /usr/local/bin/conduit   # /usr/local/bin comes first in PATH
+```
+
+The existing user, `/etc/conduit` (permissions included) and state are used as they are. Put
+local changes to the old unit in a drop-in (`systemctl edit conduit`). To go back, restore the
+old unit and binary and run `systemctl daemon-reload && systemctl reload conduit`; never
+`dpkg -r` on a live host, which stops the service. `scripts/deb-check.sh` also checks this move
+(`MIGRATE_FROM=path/to/old/conduit` for the binary running before).
 
 The image runs as the unprivileged user `conduit`, binds 80 and 443 through a file capability,
 and keeps its state on a volume:

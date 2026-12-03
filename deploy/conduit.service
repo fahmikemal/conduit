@@ -44,6 +44,10 @@ StateDirectoryMode=0700
 LimitNOFILE=65536
 
 ProtectSystem=strict
+# admin.management writes conduit.yaml (temporary file and rename in /etc/conduit). Whether it
+# may is up to the directory's permissions: the package creates it root:conduit 0750 (read
+# only); make it group-writable to let the console and `conduit manage` apply changes.
+ReadWritePaths=/etc/conduit
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

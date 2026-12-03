@@ -116,4 +116,55 @@ x 'dpkg -P conduit >/dev/null 2>&1' || fail "purge"
 x 'test ! -e /etc/logrotate.d/conduit && test -e /var/lib/conduit/tls-tickets/keys && test -e /etc/conduit/conduit.yaml' \
   || fail "purge drops conffiles, keeps state and the config"
 ok "remove stops and keeps state; purge drops the logrotate file, keeps /etc/conduit and /var/lib/conduit"
+"$engine" rm -f -t 0 "$name" >/dev/null
+
+# 6. Moving a host installed by hand from deploy/ (binary in /usr/local/bin, unit in
+#    /etc/systemd/system) to the package, under steady traffic, as README describes.
+"$engine" run -d --name "$name" --systemd=always --security-opt label=disable \
+  -v "$work:/debs:ro" -v "$PWD/deploy:/deploy:ro" -v "$(realpath "${MIGRATE_FROM:-$bin}"):/old:ro" \
+  "$image" >/dev/null
+for _ in $(seq 50); do
+  x 'systemctl is-system-running 2>/dev/null' | grep -qE 'running|degraded' && break
+  sleep 0.2
+done
+x 'useradd --system --user-group --home-dir /home/conduit --shell /usr/sbin/nologin conduit
+   install -d -m 0770 -o conduit -g conduit /etc/conduit
+   install -m 0755 /old /usr/local/bin/conduit
+   sed /ReadWritePaths=/d /deploy/conduit.service > /etc/systemd/system/conduit.service
+   echo "ReadWritePaths=/etc/conduit" >> /etc/systemd/system/conduit.service
+   install -m 0644 /deploy/conduit.logrotate /etc/logrotate.d/conduit
+   mkdir -p /srv/origin && echo hello > /srv/origin/index.html
+   printf "[Service]\nExecStart=/usr/bin/python3 -m http.server 9000 --bind 127.0.0.1 --directory /srv/origin\n" \
+     > /etc/systemd/system/origin.service
+   printf "server:\n  shutdown_grace: 2s\nlisten:\n  http: [\"127.0.0.1:8080\"]\nsites:\n  - id: app\n    hosts: [app.test]\n    upstream: http://127.0.0.1:9000\n" \
+     > /etc/conduit/conduit.yaml
+   chown conduit:conduit /etc/conduit/conduit.yaml
+   systemctl daemon-reload && systemctl start origin && systemctl enable --now conduit' >/dev/null 2>&1 \
+  || fail "manual install starts"
+x 'for i in $(seq 50); do curl -sf -H "Host: app.test" http://127.0.0.1:8080/ >/dev/null && exit 0; sleep 0.2; done; exit 1' \
+  || fail "manual install serves"
+pid1=$(x 'systemctl show -p MainPID --value conduit')
+x 'rm -f /tmp/load; (end=$((SECONDS+12)); while [ $SECONDS -lt $end ]; do
+     curl -s -o /dev/null -w "%{http_code}\n" -H "Host: app.test" http://127.0.0.1:8080/ >>/tmp/load
+     sleep 0.02; done) >/dev/null 2>&1 &'
+sleep 2
+msg=$(x "cp /etc/systemd/system/conduit.service /root/conduit.service.pre-deb
+         rm /etc/systemd/system/conduit.service
+         dpkg -i /debs/$v1 </dev/null 2>&1
+         ln -sf /usr/bin/conduit /usr/local/bin/conduit") || fail "migration steps"
+sleep 11
+pid2=$(x 'systemctl show -p MainPID --value conduit')
+[ "$pid1" != "$pid2" ] || fail "one handover during the migration"
+exe=$(x 'tr "\\0" " " </proc/$(systemctl show -p MainPID --value conduit)/cmdline | cut -d" " -f1')
+[ "$exe" = /usr/bin/conduit ] || fail "the packaged binary serves after the migration (got $exe)"
+x 'systemctl show -p FragmentPath --value conduit' | grep -q '^/lib/systemd/system/conduit.service$\|^/usr/lib/systemd/system/conduit.service$' \
+  || fail "the packaged unit is in use"
+total=$(x 'wc -l </tmp/load'); bad=$(x 'grep -vc "^200$" /tmp/load || true')
+[ "$total" -gt 100 ] && [ "$bad" = 0 ] || fail "migration under load: $bad of $total requests failed"
+[ "$(x 'stat -c %a:%U /etc/conduit')" = "770:conduit" ] || fail "/etc/conduit left as it was"
+x 'systemctl reload conduit' || fail "reload after the migration"
+grep -q "overrides the packaged unit" <<<"$msg" && fail "no override warning expected"
+x 'systemctl show -p ReadWritePaths --value conduit' | grep -q /etc/conduit \
+  || fail "the packaged unit lets management write /etc/conduit"
+ok "manual install → package: PID $pid1 → $pid2, $total requests during it, 0 failed, packaged unit and binary in use"
 echo "deb check passed: $(basename "$base")"
